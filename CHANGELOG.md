@@ -8,6 +8,23 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-28
+
+### A new Markie for Apple Silicon Macs
+
+- **Markie on Apple Silicon is now a native app.** It was rebuilt from the
+  ground up in Rust, with no web browser inside. It looks and works like the
+  Markie you know, and it updates itself into place: your documents,
+  settings, sign-in and Library carry over, and it stays at
+  `/Applications/Markie.app`.
+- **Much faster with big files.** A 100 MB Markdown file opens in about a
+  third of a second and saves in about a tenth, roughly four to five times
+  faster than before. The app itself is a fraction of the old size.
+- **Intel Macs keep the Markie they have**, now called Markie for Intel Macs.
+  It updates itself as before, and the download page has its own button for
+  it.
+- **Windows and Linux** carry the changes below.
+
 ### Added
 
 - **Markdown styles.** Settings, Appearance now has a Markdown style beside
@@ -1086,7 +1103,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Desktop navigation made dependable across platforms, and Windows installers
   carry the correct native modules.
 
-[Unreleased]: https://github.com/zvndev/markie/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/zvndev/markie/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/zvndev/markie/compare/v0.9.7...v0.10.0
 [0.3.2]: https://github.com/zvndev/markie/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/zvndev/markie/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/zvndev/markie/compare/v0.2.11...v0.3.0

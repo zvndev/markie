@@ -444,6 +444,13 @@ function platformStatusLabel(available: boolean) {
   return available ? null : "Coming soon";
 }
 
+// The web app lives at /app on the marketing site, which proxies it to this
+// server (server/src/web-app.ts). A self-hosted server has no marketing site,
+// so its own origin serves /app.
+function webAppHref(siteUrl: string): string {
+  return `${(siteUrl || "").replace(/\/+$/, "")}/app`;
+}
+
 export function renderDownloadPage(opts: {
   siteUrl: string;
   selectedPlatform?: DownloadPlatform;
@@ -513,8 +520,13 @@ export function renderDownloadPage(opts: {
       </section>`;
         })
         .join("")}
+      <section class="platform-card">
+        <h2>On the web</h2>
+        <p>Read and edit your Markie Cloud documents in any browser. Nothing to install.</p>
+        <a class="btn primary" href="${esc(webAppHref(siteUrl))}">Open Markie on the web</a>
+      </section>
     </div>
-    <p class="download-note">The macOS and Windows builds are signed. Every build updates itself once installed.</p>
+    <p class="download-note">The macOS and Windows builds are signed. Every build updates itself once installed. A phone app for iPhone and Android is in testing.</p>
   </main>
 </body></html>`;
 }

@@ -48,7 +48,7 @@
       "os": "macos",
       "arch": "arm64",
       "status": "public",
-      "description": "For Macs with an M1 chip or newer.",
+      "description": "The native Markie, rebuilt for Macs with an M1 chip or newer.",
       "artifactPattern": "Markie-*-arm64.dmg",
       "feed": {
         "type": "electron-builder-mac-yml",

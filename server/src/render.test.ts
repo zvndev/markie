@@ -50,6 +50,20 @@ test("renderDownloadPage lists public and planned platforms", () => {
   assert.match(page, /\/download\/windows/);
 });
 
+test("the download page offers every track: each desktop build, the web app, and the phone note", () => {
+  const page = renderDownloadPage({
+    siteUrl: "https://markie.example.com/",
+    offered: new Set(["linux-x64", "linux-x64-deb"]),
+  });
+
+  for (const href of ["/download/mac", "/download/mac-intel", "/download/windows", "/download/linux", "/download/linux-deb"]) {
+    assert.match(page, new RegExp(`href="${href}"`));
+  }
+  assert.match(page, /Markie for Intel Macs/);
+  assert.match(page, /href="https:\/\/markie\.example\.com\/app"/);
+  assert.match(page, /phone app for iPhone and Android is in testing/);
+});
+
 test("the download page is written for a visitor, not for the release process", () => {
   // It used to print the artifact filename and the internal route on every
   // card, chip each one "Published", and close by explaining that signing and

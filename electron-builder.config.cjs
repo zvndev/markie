@@ -28,6 +28,7 @@ const publishPath = path.posix.dirname(macPlatform.feed.path);
 // a generated config of their own, the way Windows and Linux do.
 const macIntelPlatform = releaseManifest.platforms.find((platform) => platform.id === "mac-x64");
 const macCutover = releaseManifest.macCutover ?? null;
+const macBuildArchs = macCutover ? ["x64"] : ["arm64", "x64"];
 
 if (macCutover && !macIntelPlatform?.feed?.path) {
   throw new Error("the Mac cutover needs an Intel updater feed path in the release manifest");
@@ -100,9 +101,13 @@ module.exports = {
     category: "public.app-category.developer-tools",
     icon: "build/icon.icns",
     artifactName: "${productName}-${version}-${arch}.${ext}",
+    // Under the Mac cutover Electron ships for Intel only: Apple Silicon gets
+    // Markie RS. An explicit arch list here wins over the CLI's --x64, so the
+    // list itself has to drop arm64, or the release runner's x64-only build
+    // still produces an arm64 app and stops (scripts/release.mjs).
     target: [
-      { target: "dmg", arch: ["arm64", "x64"] },
-      { target: "zip", arch: ["arm64", "x64"] },
+      { target: "dmg", arch: macBuildArchs },
+      { target: "zip", arch: macBuildArchs },
     ],
     darkModeSupport: true,
     hardenedRuntime: true,

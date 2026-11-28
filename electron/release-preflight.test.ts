@@ -89,8 +89,8 @@ describe("release preflight", () => {
         "electron:smoke:linux",
       ]),
       mac: expect.arrayContaining([
-        { target: "dmg", arch: expect.arrayContaining(["arm64", "x64"]) },
-        { target: "zip", arch: expect.arrayContaining(["arm64", "x64"]) },
+        { target: "dmg", arch: ["x64"] },
+        { target: "zip", arch: ["x64"] },
       ]),
       win: expect.arrayContaining([
         { target: "nsis", arch: expect.arrayContaining(["x64"]) },

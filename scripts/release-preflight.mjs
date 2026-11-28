@@ -506,8 +506,17 @@ export function validatePackagingMatrix(rootDir) {
     }
   }
 
-  assert(hasTarget(builder.mac, "dmg", "arm64"), "macOS matrix must include arm64 dmg");
-  assert(hasTarget(builder.mac, "zip", "arm64"), "macOS matrix must include arm64 zip");
+  // Under the Mac cutover Apple Silicon ships Markie RS, so the Electron Mac
+  // matrix is Intel only. An arm64 entry would make the release runner's x64
+  // build produce an arm64 app too: an explicit arch list beats --x64.
+  const { macCutover } = readJson(rootDir, "server/download-manifest.json");
+  if (macCutover) {
+    assert(!hasTarget(builder.mac, "dmg", "arm64"), "under the Mac cutover the macOS matrix must not include an arm64 dmg");
+    assert(!hasTarget(builder.mac, "zip", "arm64"), "under the Mac cutover the macOS matrix must not include an arm64 zip");
+  } else {
+    assert(hasTarget(builder.mac, "dmg", "arm64"), "macOS matrix must include arm64 dmg");
+    assert(hasTarget(builder.mac, "zip", "arm64"), "macOS matrix must include arm64 zip");
+  }
   assert(hasTarget(builder.mac, "dmg", "x64"), "macOS matrix must include Intel x64 dmg");
   assert(hasTarget(builder.mac, "zip", "x64"), "macOS matrix must include Intel x64 zip");
   assert(hasTarget(builder.win, "nsis", "x64"), "Windows matrix must include x64 nsis");

@@ -176,6 +176,17 @@ describe("the Intel bridge after the Rust version moves past Intel's", () => {
   });
 });
 
+describe("the Electron Mac build under the cutover", () => {
+  it("lists x64 only in its Mac targets, because an explicit arch list beats the CLI's --x64", () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const config = require("../electron-builder.config.cjs") as {
+      mac: { target: { target: string; arch: string[] }[] };
+    };
+    expect(currentManifest().macCutover).toBeTruthy();
+    for (const target of config.mac.target) expect(target.arch).toEqual(["x64"]);
+  });
+});
+
 describe("refusing an Electron arm64 build under the cutover", () => {
   const rustFiles = rust("0.10.0").files;
 

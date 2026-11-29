@@ -312,6 +312,7 @@ pub fn restart(cx: &mut App) {
         let _ = relaunch_command(std::process::id(), &plan.target).spawn();
     }
     crate::instance::release(&paths::data_dir());
+    crate::reports::mark_clean_exit();
     cx.quit();
 }
 

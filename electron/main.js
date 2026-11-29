@@ -59,9 +59,8 @@ const {
   writeBetaOptIn,
 } = require("./update-channel");
 const {
-  crashDsn,
+  createCrashReporter,
   readCrashConsent,
-  sendCrash,
   writeCrashConsent,
 } = require("./crash-reporting");
 const { createCrashLog } = require("./crash-log");
@@ -235,47 +234,76 @@ function snapshotBeforeWrite(filePath, nextContent) {
   }
 }
 
-// Shape a (kind, detail) pair into the record sentry-envelope reads. Version
-// and platform come from main, never from the renderer: a crashing renderer is
-// the least trustworthy narrator of what build it is.
-function crashRecord(kind, detail) {
-  const record = {
-    at: new Date().toISOString(),
-    source: "main",
-    message: String(kind),
-    version: app.getVersion(),
-    platform: `${process.platform}/${process.arch}`,
+// Crash and error reports to Little Friend (electron/crash-reporting.js).
+// Everything a report says about the build comes from main, never from the
+// renderer: a crashing renderer is the least trustworthy narrator of what
+// build it is. Lazy, like the crash log: userData is only real once the app
+// is ready, and a failure before then still reaches the log.
+const OS_NAMES = { darwin: "macOS", win32: "Windows", linux: "Linux" };
+function crashReportContext() {
+  const version = app.getVersion();
+  const userData = app.getPath("userData");
+  const environment = !app.isPackaged || isDesktopPreview
+    ? "development"
+    : privateReleaseConfig
+      ? "nightly"
+      : readChannelPrefs(userData).optedIn ? "early" : "stable";
+  return {
+    release: version,
+    environment,
+    os: { darwin: "macos", win32: "windows", linux: "linux" }[process.platform] ?? "other",
+    arch: process.arch,
+    home: app.getPath("home"),
+    // In a dev build the app is the repo folder; packaged, it is app.asar.
+    roots: [app.getAppPath()],
+    // Dev builds, previews and CI runs are test traffic: Little Friend shows
+    // them in the install check and keeps them out of every report.
+    test: environment === "development" || !!process.env.CI || process.env.MARKIE_CRASH_TEST === "1",
+    userAgent: `Markie/${version} (${OS_NAMES[process.platform] ?? process.platform})`,
+    // Little Friend has an app platform for macOS only. Windows and Linux
+    // builds send no app block; the project's any-origin rule admits them.
+    app: process.platform === "darwin" ? { i: "com.zvn.markie", p: "macos", d: "desktop", v: version } : null,
   };
-  if (detail && typeof detail === "object") {
-    for (const key of ["source", "message", "stack", "componentStack"]) {
-      if (typeof detail[key] === "string" && detail[key]) record[key] = detail[key];
-    }
-    if (detail instanceof Error) {
-      record.message = detail.message || record.message;
-      if (typeof detail.stack === "string") record.stack = detail.stack;
-    }
-  } else if (typeof detail === "string" && detail) {
-    record.stack = detail;
-  }
-  return record;
 }
 
-// Consent-gated, DSN-gated, and allowed to fail silently: reporting a crash
-// must never cause one, and "no consent" or "no DSN" means it never leaves
-// the machine at all.
+let _crashReporter = null;
+function crashReporterInstance() {
+  if (!_crashReporter) {
+    _crashReporter = createCrashReporter({ dir: app.getPath("userData"), context: crashReportContext });
+  }
+  return _crashReporter;
+}
+
+// Sent only when it is a crash or an uncaught error and the user has not
+// turned reports off. Never allowed to throw.
+const _earlyCrashes = [];
 function uploadCrash(kind, detail) {
   try {
-    if (!readCrashConsent(app.getPath("userData"))) return;
-    const dsn = crashDsn();
-    if (!dsn) return;
-    void sendCrash(crashRecord(kind, detail), {
-      dsn,
-      home: app.getPath("home"),
-      environment: app.isPackaged ? "production" : "development",
-      clientVersion: app.getVersion(),
-    });
+    if (!app.isReady()) {
+      // userData may not be final yet. A main-process failure this early is
+      // kept and reported once the app is ready.
+      if (_earlyCrashes.length < 10) _earlyCrashes.push([kind, detail]);
+      return;
+    }
+    crashReporterInstance().capture(kind, detail);
   } catch {
     // Never let the reporter become the crash.
+  }
+}
+
+// At launch: report a native main-process crash the last session left behind,
+// take any failure from before ready, and send what the outbox holds. Late
+// enough not to compete with the first window.
+function startCrashReports() {
+  try {
+    const reporter = crashReporterInstance();
+    let dumpsDir;
+    try { dumpsDir = app.getPath("crashDumps"); } catch { dumpsDir = undefined; }
+    reporter.startSession({ dumpsDir, version: app.getVersion() });
+    for (const [kind, detail] of _earlyCrashes.splice(0)) reporter.capture(kind, detail);
+    setTimeout(() => { void reporter.flush(); }, 5000).unref?.();
+  } catch {
+    // Reporting is never worth a broken launch.
   }
 }
 
@@ -341,9 +369,11 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-// Native crash dumps, kept on the machine. Markie has no crash server and is
-// not getting one: uploadToServer stays false, and the dumps live next to the
-// crash log so a bug report can include both. Must run before app ready.
+// Native crash dumps, kept on the machine. A minidump holds memory, so it is
+// never uploaded: uploadToServer stays false, and the dumps live next to the
+// crash log so a bug report can include both. The next launch reports only
+// that a main-process crash happened (startCrashReports). Must run before
+// app ready.
 try {
   crashReporter.start({ submitURL: "", uploadToServer: false });
 } catch (err) {
@@ -3612,22 +3642,22 @@ ipcMain.on("log-renderer-error", (_event, detail) => {
   logCrash("renderer", sanitizeRendererDetail(detail));
 });
 
-// Crash-report consent. Fail closed on both: an unreadable consent file must
-// read as "no", and an unresolvable DSN as "don't offer the switch at all".
+// The "Send crash and error reports" switch. On unless the user turned it
+// off; an unreadable choice reads as off (electron/crash-reporting.js).
 handle(
   "crash-consent-get",
-  () => ({
-    enabled: readCrashConsent(app.getPath("userData")),
-    available: Boolean(crashDsn()),
-  }),
-  { onFailure: () => ({ enabled: false, available: false }) }
+  () => ({ enabled: readCrashConsent(app.getPath("userData")) }),
+  { onFailure: () => ({ enabled: false }) }
 );
 handle(
   "crash-consent-set",
   (_e, enabled) => {
-    const saved = writeCrashConsent(app.getPath("userData"), enabled === true);
+    const send = enabled === true;
+    const saved = writeCrashConsent(app.getPath("userData"), send);
+    // Off takes effect at once: what was waiting to be sent is deleted too.
+    if (saved && !send) crashReporterInstance().discard();
     return saved
-      ? { ok: true, enabled: enabled === true }
+      ? { ok: true, enabled: send }
       : { ok: false, error: "Couldn't save that preference." };
   },
   // The settings UI truth-tests res.ok; the default { error } shape would
@@ -4066,6 +4096,7 @@ if (!gotLock) {
     // The menu is built after the first file may already have been opened.
     refreshRevertMenuItem();
     createWindow();
+    startCrashReports();
     setupAutoUpdate();
     seedWorkspaceExamples();
     startAgentBridge();
@@ -4111,6 +4142,8 @@ app.on("will-quit", () => {
 // will-quit. Signals only; the preview's watchdog does the rest.
 process.on("exit", () => {
   try { liveDocsRunner.stopNow(); } catch { /* best effort */ }
+  // Any exit that runs JavaScript is not a native crash.
+  try { _crashReporter?.endSession(); } catch { /* best effort */ }
 });
 
 app.on("window-all-closed", () => {

@@ -1,4 +1,4 @@
-// Account, server, appearance, version, and sign out.
+// Account, server, appearance, privacy, version, and sign out.
 import { useEffect, useState } from "react";
 import { App } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
@@ -10,6 +10,7 @@ import { haptics } from "../lib/native";
 import type { ThemeMode } from "../lib/theme-mode";
 import type { PushController, PushState } from "../lib/push";
 import { Screen } from "../components/screen";
+import { CrashReportsSetting } from "../components/crash-reports-setting";
 
 interface SettingsProps {
   session: StoredSession;
@@ -170,6 +171,8 @@ export function SettingsScreen({ session, api, themeMode, onThemeMode, push, onS
           <p className="m-group-footer">Documents you open are kept on this phone so they open with no connection. Signing out removes them.</p>
         </>
       ) : null}
+
+      <CrashReportsSetting />
 
       <h2 className="m-group-heading">About</h2>
       <div className="m-group">

@@ -133,7 +133,7 @@ async function main() {
   crashLogFile = path.join(userDataDir, "markie-crash.log");
   tempPaths.push(userDataDir);
 
-  // Stand in for Sentry's ingest endpoint, so "what actually leaves the
+  // Stand in for Little Friend's collector, so "what actually leaves the
   // machine" is something this check can read rather than assume.
   const ingest = [];
   const ingestPort = await pickPort();
@@ -141,14 +141,14 @@ async function main() {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
-      ingest.push({ url: req.url, auth: req.headers["x-sentry-auth"], body });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end("{}");
+      ingest.push({ url: req.url, origin: req.headers.origin, ua: req.headers["user-agent"], body });
+      res.writeHead(202, { "Content-Type": "application/json" });
+      res.end('{"accepted":1,"dropped":0}');
     });
   });
   await new Promise((r) => ingestServer.listen(ingestPort, "127.0.0.1", r));
   servers.push(ingestServer);
-  const dsn = `http://testkey@127.0.0.1:${ingestPort}/4242`;
+  const endpoint = `http://127.0.0.1:${ingestPort}/v1/e`;
 
   const devPort = await pickPort();
   const debugPort = await pickPort();
@@ -166,7 +166,7 @@ async function main() {
       HOME: homeDir,
       NODE_ENV: "development",
       MARKIE_E2E: "1", MARKIE_DEV_URL: devOrigin,
-      MARKIE_SENTRY_DSN: dsn,
+      MARKIE_CRASH_ENDPOINT: endpoint,
     },
     log: path.join(artifactDir, "electron.log"),
   });
@@ -234,60 +234,49 @@ async function main() {
     rendered?.slice(0, 160) ?? "no react record"
   );
   check("the report carries a stack", !!rendered && /"stack":"/.test(rendered));
-  // version/platform live on the uploaded envelope (asserted below), not in
-  // the local text log — main stamps them at upload time.
+  // version/platform live on the sent report (asserted below), not in the
+  // local text log: main stamps them when it builds the report.
   check(
     "the crash log holds no document content",
     !/documentContent|"content":/.test(afterRender)
   );
 
-  // ── Opt-in reporting ───────────────────────────────────────────────────
-  // The whole privacy posture rests on the default. Everything above already
-  // crashed the app several times; none of it may have left the machine.
-  check(
-    "nothing is sent anywhere while reporting is off",
-    ingest.length === 0,
-    `${ingest.length} request(s) to the ingest endpoint`
-  );
+  // ── Reporting ──────────────────────────────────────────────────────────
+  // On by default: the crashes above were reported, and each one only once.
   const consent = await cdp.ev(`window.electronAPI.crashConsentGet().then(JSON.stringify)`);
-  check("reporting is off by default", JSON.parse(consent).enabled === false, consent);
-  check("a configured build offers the setting", JSON.parse(consent).available === true);
+  check("reporting is on by default", JSON.parse(consent).enabled === true, consent);
+  await waitFor("the first reports", () => ingest.length > 0, 15000).catch(() => false);
+  check("the crashes above reached the endpoint", ingest.length > 0, `${ingest.length} request(s)`);
+  const events = () => ingest.flatMap((r) => JSON.parse(r.body).e ?? []);
+  check("every request is a Little Friend batch of $error events", events().every((e) => e.n === "$error"));
+  check("no request carries an Origin header", ingest.every((r) => r.origin === undefined));
+  check("the user agent names the app", ingest.every((r) => /^Markie\/\S+ \(/.test(r.ua ?? "")), ingest[0]?.ua);
 
-  await cdp.ev(`window.electronAPI.crashConsentSet(true)`);
-  const afterOptIn = await cdp.ev(`window.electronAPI.crashConsentGet().then(JSON.stringify)`);
-  check("opting in persists", JSON.parse(afterOptIn).enabled === true);
-
-  // Crash again, this time with the user's real home directory in the message,
-  // which is what a filesystem error actually looks like.
+  // A crash with the user's real home directory in the message, which is what
+  // a filesystem error actually looks like.
+  const beforePath = events().length;
   await cdp.ev(`window.dispatchEvent(new ErrorEvent("error", {
     error: new Error("ENOENT: " + ${JSON.stringify(process.env.HOME)} + "/Desktop/Q3 salary review.md"),
     message: "probe with a path" })), true`);
-  await waitFor("upload", () => ingest.length > 0, 10000);
-
-  check("an opted-in crash reaches the endpoint", ingest.length > 0);
+  await waitFor("the path report", () => events().length > beforePath, 10000).catch(() => false);
   const sent = ingest[ingest.length - 1];
-  check("it posts to the project's envelope route", sent.url === "/api/4242/envelope/", sent.url);
-  check("it authenticates with the DSN public key", /sentry_key=testkey/.test(sent.auth ?? ""));
+  check("it posts to /v1/e", sent?.url === "/v1/e", sent?.url);
+  check("the user's home directory never leaves the machine", !sent?.body.includes(process.env.HOME ?? "__no_home__"));
+  check("the document's name never leaves the machine", !sent?.body.includes("salary"));
+  const event = events().at(-1);
+  check("the report names the build", !!event?.p?.rel, `rel=${event?.p?.rel}`);
+  check("the report carries frames", typeof event?.p?.stk === "string");
+  check("a dev build is marked as test traffic", JSON.parse(sent?.body ?? "{}").d === 1);
 
-  check(
-    "the user's home directory never leaves the machine",
-    !sent.body.includes(process.env.HOME ?? "__no_home__"),
-  );
-  check(
-    "the document's folder never leaves the machine",
-    !sent.body.includes("Desktop"),
-  );
-  const event = JSON.parse(sent.body.trim().split("\n")[2]);
-  check("the report names the build", !!event.release, `release=${event.release}`);
-  check("the report carries frames Sentry can group on", Array.isArray(event.exception?.values?.[0]?.stacktrace?.frames));
-
-  // And turning it back off must actually stop it.
+  // And turning it off must stop it at once.
   await cdp.ev(`window.electronAPI.crashConsentSet(false)`);
+  const afterOff = await cdp.ev(`window.electronAPI.crashConsentGet().then(JSON.stringify)`);
+  check("turning reports off persists", JSON.parse(afterOff).enabled === false);
   const before = ingest.length;
   await cdp.ev(`window.dispatchEvent(new ErrorEvent("error", {
     error: new Error("probe: after opting out"), message: "after opting out" })), true`);
   await new Promise((r) => setTimeout(r, 1500));
-  check("opting back out stops the sending", ingest.length === before, `${ingest.length - before} extra`);
+  check("turning reports off stops the sending", ingest.length === before, `${ingest.length - before} extra`);
 
   // ── Recovery ───────────────────────────────────────────────────────────
   await cdp.ev(clickReload());

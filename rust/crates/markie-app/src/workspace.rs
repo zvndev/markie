@@ -176,6 +176,10 @@ pub struct Workspace {
     doc: Option<OpenDoc>,
     document_failure: Option<document_failure::DocumentFailure>,
     mode: Mode,
+    /// The mode the person last chose for a Markdown document, which every
+    /// Markdown file opens in. A plain-text, large or CSV file shows in the
+    /// mode it must without touching it, as Electron's `mode` outlives them.
+    markdown_mode: Mode,
     /// In Split, the pane whose text is newest: the source editor (true) or
     /// the rich editor (false). Electron's `lastPane`.
     split_source_latest: bool,
@@ -400,6 +404,7 @@ impl Workspace {
             doc: None,
             document_failure: None,
             mode: Mode::View,
+            markdown_mode: Mode::View,
             split_source_latest: false,
             split_echo: None,
             dirty: false,
@@ -871,19 +876,13 @@ impl Workspace {
                         }
                     }
                 };
-                if doc.format == FormatKind::Csv {
-                    // A newly opened CSV starts as its table, whatever its size.
-                    self.mode = Mode::View;
-                } else if large || (!matches!(doc.format, FormatKind::Markdown | FormatKind::Html)
-                    && matches!(kind, DocKind::Text { .. }))
-                {
-                    self.mode = Mode::Source;
-                } else if doc.format == FormatKind::Markdown && self.doc.is_none() {
-                    self.mode = Mode::View;
-                }
-                if !mode_allowed(doc.format, large, self.mode) {
-                    self.mode = Mode::View;
-                }
+                self.mode = opening_mode(
+                    doc.format,
+                    large,
+                    matches!(kind, DocKind::Text { .. }),
+                    self.mode,
+                    self.markdown_mode,
+                );
                 self.split_source_latest = false;
                 self.split_echo = None;
                 if let Some(old) = &self.doc {
@@ -1411,7 +1410,22 @@ impl Workspace {
     /// ⌘E: Source from View or Split, View from Source.
     fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = if self.mode == Mode::Source { Mode::View } else { Mode::Source };
-        self.set_mode(next, window, cx);
+        self.choose_mode(next, window, cx);
+    }
+
+    /// A mode the person asked for (⌘1, ⌘2, ⌘3, ⌘E, the View menu, the
+    /// palette). On a Markdown document it becomes the mode every Markdown
+    /// file opens in. Switches the app makes itself (a heading jump falling
+    /// back to Source, Back and Forward restoring a place) go straight to
+    /// `set_mode` and leave that choice alone.
+    fn choose_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(mode, window, cx);
+        if let Some(doc) = &self.doc
+            && doc.format == FormatKind::Markdown
+            && self.mode == mode
+        {
+            self.markdown_mode = mode;
+        }
     }
 
     /// ⌘1, ⌘2 and ⌘3. Like Electron's `requestMode`, a large or literal
@@ -1818,6 +1832,23 @@ fn parse_appearance(value: &str) -> Option<(f32, f32)> {
 /// Source mode's rows: CodeMirror's 1.4, 19.6 pt at 14 pt, as Electron draws them.
 const SOURCE_LINE_HEIGHT: f32 = 1.4;
 
+/// The mode a document opens in. A CSV starts as its table, whatever its
+/// size. Large and literal text documents edit only as source. A Markdown
+/// file opens in `markdown_mode`, the mode last chosen for Markdown, so a
+/// plain-text file in between never leaves the next one in Source.
+fn opening_mode(format: FormatKind, large: bool, text: bool, current: Mode, markdown_mode: Mode) -> Mode {
+    let mode = if format == FormatKind::Csv {
+        Mode::View
+    } else if large || (text && !matches!(format, FormatKind::Markdown | FormatKind::Html)) {
+        Mode::Source
+    } else if format == FormatKind::Markdown {
+        markdown_mode
+    } else {
+        current
+    };
+    if mode_allowed(format, large, mode) { mode } else { Mode::View }
+}
+
 /// May `format` show in `mode`? Electron's `requestMode`: large and literal
 /// text documents only edit as source, and only Markdown splits. A CSV has
 /// two views of one pane, its table (View) and its text (Source), at any size.
@@ -1831,7 +1862,28 @@ fn mode_allowed(format: FormatKind, large: bool, mode: Mode) -> bool {
 
 #[cfg(test)]
 mod mode_tests {
-    use super::{FormatKind, Mode, mode_allowed};
+    use super::{FormatKind, Mode, mode_allowed, opening_mode};
+
+    #[test]
+    fn markdown_opens_in_the_mode_last_chosen_for_markdown() {
+        for chosen in [Mode::View, Mode::Source, Mode::Split] {
+            // Whatever a plain-text file left the pane in.
+            assert_eq!(opening_mode(FormatKind::Markdown, false, true, Mode::Source, chosen), chosen, "{chosen:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_file_shows_as_source_and_the_next_markdown_file_is_rich_again() {
+        let after_txt = opening_mode(FormatKind::Text, false, true, Mode::View, Mode::View);
+        assert_eq!(after_txt, Mode::Source);
+        assert_eq!(opening_mode(FormatKind::Markdown, false, true, after_txt, Mode::View), Mode::View);
+    }
+
+    #[test]
+    fn large_markdown_and_csv_keep_their_own_modes() {
+        assert_eq!(opening_mode(FormatKind::Markdown, true, true, Mode::View, Mode::View), Mode::Source);
+        assert_eq!(opening_mode(FormatKind::Csv, false, true, Mode::Source, Mode::Source), Mode::View);
+    }
 
     #[test]
     fn markdown_takes_every_mode() {

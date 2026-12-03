@@ -117,8 +117,9 @@ impl Workspace {
             self.mode = Mode::View;
         } else if literal {
             self.mode = Mode::Source;
-        } else if !super::mode_allowed(format, false, self.mode) {
-            self.mode = Mode::View;
+        } else {
+            // A new Markdown document starts in the mode last chosen for Markdown.
+            self.mode = if super::mode_allowed(format, false, self.markdown_mode) { self.markdown_mode } else { Mode::View };
         }
         self.split_source_latest = false;
         self.split_echo = None;

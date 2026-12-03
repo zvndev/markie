@@ -89,9 +89,9 @@ pub(super) fn commands_for(ctx: PaletteContext) -> Vec<PaletteCommand> {
         // The "Export as" rows follow here (palette_results, export_as_commands).
     ]);
     list.extend([
-        cmd("Rich Mode", "View", Some("⌘1"), "preview rich wysiwyg formatted view", Rc::new(|ws, w, cx| ws.set_mode(Mode::View, w, cx))),
-        cmd("Source Mode", "View", Some("⌘2"), "source raw markdown edit", Rc::new(|ws, w, cx| ws.set_mode(Mode::Source, w, cx))),
-        cmd("Split Mode", "View", Some("⌘3"), "both side by side", Rc::new(|ws, w, cx| ws.set_mode(Mode::Split, w, cx))),
+        cmd("Rich Mode", "View", Some("⌘1"), "preview rich wysiwyg formatted view", Rc::new(|ws, w, cx| ws.choose_mode(Mode::View, w, cx))),
+        cmd("Source Mode", "View", Some("⌘2"), "source raw markdown edit", Rc::new(|ws, w, cx| ws.choose_mode(Mode::Source, w, cx))),
+        cmd("Split Mode", "View", Some("⌘3"), "both side by side", Rc::new(|ws, w, cx| ws.choose_mode(Mode::Split, w, cx))),
         cmd("Statistics", "View", Some("⇧⌘I"), "words count reading", action(ToggleStats)),
         cmd("Command Palette", "View", Some("⌘K"), "", Rc::new(|_, _, _| {})),
         cmd("Find…", "View", Some("⌘F"), "search find text", action(super::source::EditFind)),

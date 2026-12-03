@@ -8,6 +8,13 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Claude Code plugin finds Markie on Apple Silicon Macs.** Agents set
+  up with the Markie plugin said "Markie isn't running" when asked to put a
+  document in Markie Cloud, even with Markie open. They now reach the app.
+  Agents set up from Markie's Agents dialog were not affected.
+
 ## [0.10.1] - 2026-12-02
 
 Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on

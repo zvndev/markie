@@ -27,7 +27,8 @@
 # notarizing, the ZIP and the DMG are scripts/public-release.sh;
 # docs/rust-port/PUBLIC.md is the runbook.
 #
-# CARGO_TARGET_DIR is honoured: the binary is taken from its release folder.
+# The binary is taken from wherever cargo put it: CARGO_TARGET_DIR, or a
+# build.target-dir in a .cargo/config.toml above the checkout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -89,7 +90,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # the Mac app, as Electron's, because Squirrel.Mac names the installed app
 # after it; "markie-rs" for the dev build. The cargo binary keeps its name.
 EXEC="$(node scripts/mac-info-plist.mjs --executable "$VARIANT")"
-cp "${CARGO_TARGET_DIR:-target}/release/markie-rs" "$APP/Contents/MacOS/$EXEC"
+# Asked of cargo, not assumed: a shared build folder set in ../.worktrees/.cargo
+# sent the 0.10.1 build there, and a copy from target/ failed.
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+[[ -n "$TARGET_DIR" ]] || { echo "bundle-mac: cargo did not report its target folder" >&2; exit 1; }
+cp "$TARGET_DIR/release/markie-rs" "$APP/Contents/MacOS/$EXEC"
 if [[ "$VARIANT" == public ]]; then
   # Contents/Resources/mcp/markie-mcp.mjs, the path in people's agent
   # settings, hands over to the adapter; Electron's server, from a pinned

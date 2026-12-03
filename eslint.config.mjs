@@ -30,6 +30,9 @@ export default defineConfig([
     // Agent worktrees are whole checkouts of the repo; linting them from here
     // fails a release on code that is not part of it.
     ".claude/**",
+    // Gitignored evidence that check scripts write, including throwaway proof
+    // scripts; linting them failed the 0.10.0 and 0.10.1 prepares.
+    ".autoloop/**",
     "dist-windows/**",
     "dist-linux/**",
   ]),

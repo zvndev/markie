@@ -31,6 +31,7 @@ import {
   resolveSoakDays,
   setHold,
 } from "./lib/early-state.mjs";
+import { createRetryingFetch } from "./lib/fetch-retry.mjs";
 import {
   MAC_RELEASE_PLAN_FILE,
   artifactVersion,
@@ -51,6 +52,12 @@ import {
 } from "./linux-build-evidence.mjs";
 
 export { expectedLinuxArtifacts };
+
+// Every request in this file goes through it: Backblaze drops idle keep-alive
+// sockets, and a reused dead one fails a publish after its uploads landed.
+// It looks globalThis.fetch up on every call, so a test that stubs fetch after
+// this module loads is still the one answering.
+const fetch = createRetryingFetch((url, options) => globalThis.fetch(url, options));
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const builderConfigPath = path.join(rootDir, "electron-builder.config.cjs");

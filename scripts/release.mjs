@@ -55,7 +55,9 @@ export { expectedLinuxArtifacts };
 
 // Every request in this file goes through it: Backblaze drops idle keep-alive
 // sockets, and a reused dead one fails a publish after its uploads landed.
-const fetch = createRetryingFetch(globalThis.fetch);
+// It looks globalThis.fetch up on every call, so a test that stubs fetch after
+// this module loads is still the one answering.
+const fetch = createRetryingFetch((url, options) => globalThis.fetch(url, options));
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const builderConfigPath = path.join(rootDir, "electron-builder.config.cjs");

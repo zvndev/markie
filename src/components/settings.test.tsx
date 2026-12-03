@@ -141,6 +141,20 @@ describe("Settings — sections", () => {
     expect(toggle).toBeChecked();
   });
 
+  it("always shows the crash reports switch, on by default, and says what is never sent", async () => {
+    const user = userEvent.setup();
+    const bridge = installBridge();
+    renderSettings({ initialSection: "advanced" });
+    const toggle = await screen.findByRole("checkbox", { name: "Send crash and error reports" });
+    await vi.waitFor(() => expect(toggle).toBeChecked());
+    expect(
+      screen.getByText(/It never sends your documents, their text, their names or file paths, or anything about your account\./)
+    ).toBeInTheDocument();
+    await user.click(toggle);
+    expect(bridge.crashConsentSet).toHaveBeenCalledWith(false);
+    expect(toggle).not.toBeChecked();
+  });
+
   it("opens straight into the section it was asked for", () => {
     renderSettings({ initialSection: "appearance" });
     expect(screen.getByRole("radiogroup", { name: "Style templates" })).toBeInTheDocument();

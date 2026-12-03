@@ -1174,6 +1174,19 @@ textarea:not(.m-editor-text):focus-visible {
   flex: none;
 }
 
+/* A label long enough to wrap beside a switch. */
+.m-group-label-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The crash reports switch under Advanced on the sign-in screen: a bare row. */
+.m-crash-reports-inline .m-group-row {
+  padding-left: 0;
+  padding-right: 0;
+  font-size: 15px;
+}
+
 .m-group-value {
   min-width: 0;
   overflow: hidden;

@@ -8,6 +8,14 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Crash and error reports
+
+- **Markie now tells us when it crashes.** The desktop and phone apps send a
+  short report when they crash or hit an error: the error, where in Markie's
+  own code it happened, the app version and your system. Never your
+  documents, their names or paths, or your account. To stop it, switch off
+  "Send crash and error reports" in Settings. Markie on the web sends nothing.
+
 ## [0.10.0] - 2026-11-28
 
 ### A new Markie for Apple Silicon Macs

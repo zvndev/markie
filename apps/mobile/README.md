@@ -17,6 +17,9 @@ It follows `docs/mobile/AGENT-LINKS-CONTRACT.md` ("Mobile app" and "Link contrac
 - Documents the person opens are kept on the phone so they open with no network. What is kept, where,
   what protects it and what wipes it is under "What is kept on the phone" below. The token is never
   kept with them.
+- Crash and error reports go to Little Friend through CapacitorHttp, never the web view's fetch, so
+  they carry no Origin header. On by default; Settings → Privacy, or Advanced on the sign-in
+  screen, turns them off. What is sent: `docs/CRASH-REPORTS.md`.
 - The iOS Keychain outlives an uninstall. On the first launch after an install the app clears what an
   earlier install left there (`ios/App/App/AppDelegate.swift`), so a reinstall starts signed out.
 
@@ -33,6 +36,9 @@ What is stored (`src/lib/offline-store.ts`, behind `src/lib/offline-api.ts`):
 - A public share the person opens while signed in, the same way.
 - The last Recent list (names, dates, roles; no document text).
 - Edits the server has not taken: the text, and the version it started from.
+- Crash and error reports that have not been sent yet, at most ten, already scrubbed, in the web
+  view's `localStorage` (`src/lib/crash-reports.ts`). They hold no document text, name or path.
+  Turning "Send crash and error reports" off deletes them.
 - Not stored: the session token (it stays in the Keychain or Keystore), Word, RTF and OpenDocument
   files, comments, who a document is shared with, and anything about another account.
 
@@ -502,7 +508,11 @@ Store setup:
 10. Privacy: the app collects an email address for sign-in and stores a session token on the device.
     If the person turns notifications on, the server also keeps the phone's push token until they
     sign out or turn them off. It also keeps the documents the person opens on the device, for
-    reading offline, until they sign out. It has no analytics and no tracking.
+    reading offline, until they sign out. It sends crash and error reports to Little Friend unless the
+    person turns "Send crash and error reports" off (see `docs/CRASH-REPORTS.md`). In App Store
+    Connect that is "Crash Data" and "Other Diagnostic Data"; in Play, "Crash logs" and
+    "Diagnostics". Neither is linked to the person or used for tracking. It has no other analytics
+    and no tracking.
 11. Screenshots for the listings can start from `screenshots/`, retaken on the required device sizes.
 12. Upload to TestFlight and an internal Play track first. Test sign-in, a universal link,
     an app link and a Darkmown document on real phones before any public release.

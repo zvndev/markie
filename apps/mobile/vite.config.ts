@@ -70,6 +70,9 @@ export default defineConfig(({ command, mode }) => ({
   define: {
     __MARKIE_MOBILE_VERSION__: JSON.stringify(pkg.version),
     __MARKIE_MOBILE_DEV_SERVERS__: JSON.stringify(command === "serve" || mode === "dev"),
+    // Crash reports: a development build can be made to throw one error after
+    // launch (src/main.tsx), to prove a report on a simulator. Never in a release build.
+    __MARKIE_MOBILE_CRASH_PROBE__: JSON.stringify(mode === "dev" && process.env.MARKIE_CRASH_PROBE === "1"),
   },
   resolve: {
     alias: { "@": fileURLToPath(new URL("../../src", import.meta.url)) },

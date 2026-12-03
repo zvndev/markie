@@ -591,8 +591,8 @@ export interface ElectronAPI {
   // Comments on local documents (super-nightly, src/lib/local-comments.ts).
   // Optional so an older main process still type-checks.
   localComments?: LocalCommentsBridge;
-  /** Whether crash reports may be sent, and whether a DSN is configured at all. */
-  crashConsentGet(): Promise<{ enabled: boolean; available: boolean }>;
+  /** Whether crash and error reports may be sent. On unless the user turned them off. */
+  crashConsentGet(): Promise<{ enabled: boolean }>;
   crashConsentSet(
     enabled: boolean
   ): Promise<{ ok: boolean; enabled?: boolean; error?: string }>;

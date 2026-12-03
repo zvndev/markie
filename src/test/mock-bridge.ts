@@ -294,8 +294,8 @@ export function makeBridge(overrides: Partial<ElectronAPI> = {}): ElectronAPI {
       onChanged: vi.fn(subscribe("onLocalCommentsChanged")),
     },
 
-    // Crash reporting (consent-gated; off and unavailable by default in tests)
-    crashConsentGet: vi.fn(async () => ({ enabled: false, available: false })),
+    // Crash and error reports (on unless turned off; the mock sends nothing)
+    crashConsentGet: vi.fn(async () => ({ enabled: true })),
     crashConsentSet: vi.fn(async (enabled: boolean) => ({ ok: true, enabled })),
     crashLogReveal: vi.fn(async () => ({ ok: true })),
 

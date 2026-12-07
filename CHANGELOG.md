@@ -15,6 +15,19 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   document in Markie Cloud, even with Markie open. They now reach the app.
   Agents set up from Markie's Agents dialog were not affected.
 
+## [0.10.2] - 2026-12-07
+
+Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
+0.10.0.
+
+### Fixed
+
+- **Share menus open on top.** In the Share dialog, the list of people that
+  appears as you type a name, the Viewer and Editor menu, General access and
+  each person's access menu were drawn under the rows below them, so their
+  choices were hidden and clicks could land on the wrong thing. They now
+  open over the rest of the dialog.
+
 ## [0.10.1] - 2026-12-02
 
 Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
@@ -1123,6 +1136,7 @@ Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
   carry the correct native modules.
 
 [Unreleased]: https://github.com/zvndev/markie/compare/v0.10.0...HEAD
+[0.10.2]: https://github.com/zvndev/markie/releases/tag/v0.10.2
 [0.10.1]: https://github.com/zvndev/markie/releases/tag/v0.10.1
 [0.10.0]: https://github.com/zvndev/markie/compare/v0.9.7...v0.10.0
 [0.3.2]: https://github.com/zvndev/markie/compare/v0.3.1...v0.3.2

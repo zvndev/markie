@@ -5447,7 +5447,7 @@ dependencies = [
 
 [[package]]
 name = "markie-agent"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
@@ -5465,7 +5465,7 @@ dependencies = [
 
 [[package]]
 name = "markie-app"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -5510,7 +5510,7 @@ dependencies = [
 
 [[package]]
 name = "markie-cloud"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -5538,7 +5538,7 @@ dependencies = [
 
 [[package]]
 name = "markie-core"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5560,7 +5560,7 @@ dependencies = [
 
 [[package]]
 name = "markie-editor"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "gpui-kit",
  "markie-cloud",
@@ -5582,7 +5582,7 @@ dependencies = [
 
 [[package]]
 name = "markie-export"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "base64 0.22.1",
  "html5ever 0.27.0",
@@ -5609,7 +5609,7 @@ dependencies = [
 
 [[package]]
 name = "markie-google"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5634,7 +5634,7 @@ dependencies = [
 
 [[package]]
 name = "markie-math"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "markie-rich",
  "mitex-parser",
@@ -5650,7 +5650,7 @@ dependencies = [
 
 [[package]]
 name = "markie-migrate"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "dirs 7.0.0",
  "markie-vault",
@@ -5662,7 +5662,7 @@ dependencies = [
 
 [[package]]
 name = "markie-office"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "encoding_rs",
  "html5ever 0.27.0",
@@ -5674,7 +5674,7 @@ dependencies = [
 
 [[package]]
 name = "markie-office-view"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "gpui-kit",
  "markie-core",
@@ -5684,7 +5684,7 @@ dependencies = [
 
 [[package]]
 name = "markie-rich"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "gpui-kit",
  "pulldown-cmark",
@@ -5696,7 +5696,7 @@ dependencies = [
 
 [[package]]
 name = "markie-update"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -5710,7 +5710,7 @@ dependencies = [
 
 [[package]]
 name = "markie-vault"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -5734,7 +5734,7 @@ dependencies = [
 
 [[package]]
 name = "markie-web"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "base64 0.22.1",
  "markie-export",

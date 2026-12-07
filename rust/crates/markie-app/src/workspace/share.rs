@@ -1053,7 +1053,7 @@ impl Workspace {
             .child(div().flex_1().min_w(px(128.)).ml(px(-7.6)).mr(px(-9.6)).child(Input::new(&query).appearance(false).text_size(px(13.5))));
 
         let suggestions_menu = show_menu.then(|| {
-            Self::share_menu_list(p)
+            Self::share_float(Self::share_menu_list(p)
                 .absolute()
                 .left_0()
                 .right_0()
@@ -1080,7 +1080,7 @@ impl Workspace {
                             cx.stop_propagation();
                             w.share_add_pending(&email, window, cx);
                         }))
-                }))
+                })))
         });
 
         let invite_row = inviting.then(|| {
@@ -1123,7 +1123,7 @@ impl Workspace {
                 .when(menu == Some(Menu::Row(i)), |el| {
                     let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
                     let (e1, e2) = (m.email.clone(), m.email.clone());
-                    el.child(
+                    el.child(Self::share_float(
                         Self::share_menu_list(p)
                             .absolute()
                             .right_0()
@@ -1133,7 +1133,7 @@ impl Workspace {
                             .child(Self::share_menu_item("role-editor", "Editor", r == Role::Editor, p).on_click(cx.listener(move |w, _, _, cx| w.share_member_call(k2.clone(), false, e2.clone(), Role::Editor, cx))))
                             .child(div().h(px(1.)).my(px(4.)).bg(p.border))
                             .child(Self::share_menu_item("role-remove", "Remove access", false, p).on_click(cx.listener(move |w, _, _, cx| w.share_member_call(k3.clone(), true, k3.clone(), Role::Viewer, cx)))),
-                    )
+                    ))
                 })
             } else {
                 row.child(div().flex_none().text_size(px(12.)).text_color(p.muted).child(sv::role_label(r)))
@@ -1202,7 +1202,7 @@ impl Workspace {
                     )
                     .when(public, |el| el.child(div().flex_none().text_size(px(12.)).text_color(p.muted).child("Viewer")))
                     .when(menu == Some(Menu::General), |el| {
-                        el.child(
+                        el.child(Self::share_float(
                             Self::share_menu_list(p)
                                 .absolute()
                                 .left(px(36.))
@@ -1210,7 +1210,7 @@ impl Workspace {
                                 .w(px(220.))
                                 .child(Self::share_menu_item("general-restricted", "Restricted", !public, p).on_click(cx.listener(|w, _, _, cx| w.share_set_general(false, cx))))
                                 .child(Self::share_menu_item("general-link", "Anyone with the link", public, p).on_click(cx.listener(|w, _, _, cx| w.share_set_general(true, cx)))),
-                        )
+                        ))
                     })
                     .into_any_element()
             };
@@ -1275,7 +1275,7 @@ impl Workspace {
         });
 
         let invite_menu = (menu == Some(Menu::InviteRole)).then(|| {
-            Self::share_menu_list(p)
+            Self::share_float(Self::share_menu_list(p)
                 .absolute()
                 .left_0()
                 .top(px(84.))
@@ -1293,7 +1293,7 @@ impl Workspace {
                         s.menu = None;
                     }
                     cx.notify();
-                })))
+                }))))
         });
 
         Self::share_panel(p)
@@ -1406,6 +1406,16 @@ impl Workspace {
 
     fn share_menu_list(p: &Palette) -> Div {
         super::chrome::menu_panel(p).py(px(4.8)).rounded(px(10.)).occlude()
+    }
+
+    /// A menu that opens over the rows below it. GPUI paints in tree order,
+    /// so an absolute menu drawn in place sits under every later sibling: the
+    /// invite row, the local files note, the next member, "Appearance". Its
+    /// clicks went to them too. Deferred, it keeps its place in the layout
+    /// and paints, and takes the pointer, after the whole dialog, as
+    /// Electron's `z-index: 10` menus do.
+    fn share_float(menu: Div) -> Deferred {
+        deferred(menu).with_priority(1)
     }
 
     fn share_menu_item(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {

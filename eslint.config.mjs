@@ -27,6 +27,10 @@ export default defineConfig([
     // The mobile app (apps/mobile) has its own package, tsconfig and test
     // command, and its own copies of Capacitor's generated native projects.
     "apps/**",
+    // Markie RS (rust/) is built and tested with cargo. Its Node files are
+    // bench probes, screen-scene drivers and release scripts that run on
+    // their own, and lint never covered them on this branch.
+    "rust/**",
     // Agent worktrees are whole checkouts of the repo; linting them from here
     // fails a release on code that is not part of it.
     ".claude/**",

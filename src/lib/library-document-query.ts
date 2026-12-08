@@ -17,6 +17,12 @@ export interface LibraryDocumentMetadata {
   extractedText?: string;
   tags?: readonly string[];
   collection?: string | null;
+  /**
+   * Names or emails of the people on the document, exactly as the listing
+   * already gave them (the owner of a document shared with you). Never
+   * fetched for the search.
+   */
+  people?: readonly string[];
 }
 
 export const DEFAULT_LIBRARY_DOCUMENT_QUERY: Readonly<LibraryDocumentQuery> = Object.freeze({ search: "", format: "all", sort: "default" });
@@ -34,7 +40,7 @@ export function matchesLibraryDocument(metadata: LibraryDocumentMetadata, query:
   if (!words.length) return true;
   // Only search text actually supplied by the source. Native registry rows do
   // not contain bodies, and listing/filtering must not read files or downloads.
-  const fields = [metadata.name, metadata.path ?? "", metadata.extractedText ?? "", metadata.collection ?? "", ...(metadata.tags ?? [])].map((field) => field.toLowerCase());
+  const fields = [metadata.name, metadata.path ?? "", metadata.extractedText ?? "", metadata.collection ?? "", ...(metadata.tags ?? []), ...(metadata.people ?? [])].map((field) => field.toLowerCase());
   return words.every((word) => fields.some((field) => field.includes(word)));
 }
 

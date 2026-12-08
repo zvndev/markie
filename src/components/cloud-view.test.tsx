@@ -388,6 +388,18 @@ describe("the source toggles", () => {
     expect(screen.getByText("Try other words, or turn on more of the buttons above.")).toBeInTheDocument();
   });
 
+  it("finds a shared document by the person who shared it, by name or email, but not my own by theirs", async () => {
+    const mine = synced({ name: "plan.md", cloudId: "mine", sharedBy: "Grace Hopper" });
+    const fromName = sharedWithMe({ name: "budget.md", cloudId: "g", sharedBy: "Grace Hopper" });
+    const fromEmail = sharedWithMe({ name: "roadmap.md", cloudId: "a", sharedBy: "ada@example.com" });
+    const view = renderView({ items: [mine, fromName, fromEmail], query: { search: "GRACE", format: "all", sort: "default" } });
+    await waitFor(() => expect(rowNames()).toEqual(["budget.md"]));
+    view.view.rerender(<CloudView {...props({ items: [mine, fromName, fromEmail], query: { search: "Ada@Example", format: "all", sort: "default" } })} />);
+    await waitFor(() => expect(rowNames()).toEqual(["roadmap.md"]));
+    view.view.rerender(<CloudView {...props({ items: [mine, fromName, fromEmail], query: { search: "linus", format: "all", sort: "default" } })} />);
+    expect(await screen.findByText("No documents match this search")).toBeInTheDocument();
+  });
+
   it("says the search found nothing at all when no toggle is on", async () => {
     renderView({ items: [synced()], query: { search: "zzz", format: "all", sort: "default" } });
     expect(await screen.findByText("No documents match this search")).toBeInTheDocument();

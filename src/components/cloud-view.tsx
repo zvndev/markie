@@ -304,6 +304,10 @@ export function CloudView({
     return queryLibraryDocuments(entries, query, (entry) => ({
       key: entry.key, name: entry.name, format: libraryDocumentFormat(entry.name),
       path: entry.path, updatedAt: entry.updatedAt,
+      // Who shared it, as this account's listing named them (their name, or
+      // their email when they set no name). The shared-by-me list carries only
+      // counts, so the people on my own documents are not searchable here.
+      people: entry.source === "with-me" && entry.item?.sharedBy ? [entry.item.sharedBy] : [],
     }));
   }, [items, byMe, query, areaId, areas, localByCloudId]);
 

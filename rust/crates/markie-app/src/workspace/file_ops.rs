@@ -709,6 +709,13 @@ mod tests {
         assert_eq!(window_drop_target(&[folder.clone()]), None);
         assert_eq!(library_drop_paths(&[png.clone(), md.clone(), folder.clone(), docx.clone()]), vec![md, docx]);
         assert!(library_drop_paths(&[png]).is_empty());
+        let (readme, toml, makefile) = (dir.join("README"), dir.join("Cargo.toml"), dir.join("Makefile"));
+        for f in [&readme, &toml, &makefile] {
+            std::fs::write(f, "x").unwrap();
+        }
+        assert_eq!(window_drop_target(std::slice::from_ref(&readme)), Some(readme.clone()), "a bare README opens as text");
+        assert_eq!(window_drop_target(std::slice::from_ref(&makefile)), None, "an unknown bare name stays unsupported");
+        assert_eq!(library_drop_paths(&[makefile, toml.clone(), readme.clone()]), vec![toml, readme]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

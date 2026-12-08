@@ -121,13 +121,34 @@ impl FormatKind {
     }
 }
 
+/// Files with no extension at all that are plain text by convention, matched
+/// on the whole name and ignoring case (ENG-7004). `README.md` keeps its
+/// extension and stays Markdown; a bare `README` is literal text, and its
+/// content is never sniffed for Markdown.
+const PLAIN_TEXT_BARE_NAMES: [&str; 2] = ["readme", "license"];
+
 /// Filename classification. Never falls back to Markdown or trusts a MIME hint.
 pub fn classify(name: &str) -> FormatKind {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let Some(dot) = base.rfind('.') else {
-        return FormatKind::Unsupported;
+        return if PLAIN_TEXT_BARE_NAMES.iter().any(|n| n.eq_ignore_ascii_case(base)) {
+            FormatKind::Text
+        } else {
+            FormatKind::Unsupported
+        };
     };
     kind_for_extension(&base[dot + 1..])
+}
+
+/// A settings file or a bare README or LICENSE: plain text that Markie opens
+/// but never claims as the default app for. A link to one opens it in Markie,
+/// not in another app, since a bare name tells the OS nothing about its type.
+pub fn is_plain_text_alias(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    match base.rfind('.') {
+        Some(dot) => matches!(base[dot + 1..].to_ascii_lowercase().as_str(), "ini" | "cfg" | "toml"),
+        None => classify(base) == FormatKind::Text,
+    }
 }
 
 pub fn kind_for_extension(ext: &str) -> FormatKind {
@@ -135,6 +156,9 @@ pub fn kind_for_extension(ext: &str) -> FormatKind {
         "md" | "markdown" | "mdx" => FormatKind::Markdown,
         "wd" => FormatKind::Darkmown,
         "txt" | "text" | "log" => FormatKind::Text,
+        // Settings files open as the literal text they are. Markie does not
+        // register as their default app.
+        "ini" | "cfg" | "toml" => FormatKind::Text,
         // A .tsv is the same table with tabs between its cells (csv_table.rs).
         "csv" | "tsv" => FormatKind::Csv,
         "json" => FormatKind::Json,
@@ -371,9 +395,49 @@ mod tests {
         assert_eq!(classify("notes/Plan.MD"), FormatKind::Markdown);
         assert_eq!(classify("C:\\docs\\letter.docx"), FormatKind::Docx);
         assert_eq!(classify("a.yml"), FormatKind::Yaml);
-        assert_eq!(classify("README"), FormatKind::Unsupported);
         assert_eq!(classify("photo.png"), FormatKind::Unsupported);
         assert_eq!(classify("page.htm"), FormatKind::Html);
+        assert_eq!(classify("report.tsv"), FormatKind::Csv);
+    }
+
+    #[test]
+    fn opens_settings_files_and_a_bare_readme_or_license_as_text() {
+        for name in [
+            "README", "readme", "ReadMe", "LICENSE", "license", "/repo/docs/README", "C:\\repo\\LICENSE",
+            "LICENSE.txt", "settings.ini", "setup.CFG", "Cargo.toml",
+        ] {
+            assert_eq!(classify(name), FormatKind::Text, "{name}");
+        }
+        assert_eq!(classify("README.md"), FormatKind::Markdown);
+        assert_eq!(classify("README.MD"), FormatKind::Markdown);
+        // Only the two approved bare names, matched whole.
+        for name in ["Makefile", "COPYING", "README.", ".readme", "my-readme", "README/notes", "README.zip"] {
+            assert_eq!(classify(name), FormatKind::Unsupported, "{name}");
+        }
+    }
+
+    #[test]
+    fn knows_which_text_files_are_aliases() {
+        for name in ["README", "/r/license", "a.ini", "b.CFG", "Cargo.toml"] {
+            assert!(is_plain_text_alias(name), "{name}");
+        }
+        for name in ["README.md", "LICENSE.txt", "notes.txt", "Makefile", "data.tsv"] {
+            assert!(!is_plain_text_alias(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn keeps_a_bom_and_crlf_in_a_readme_byte_for_byte() {
+        // Markdown-looking content stays literal text: nothing reads it to
+        // decide the format.
+        assert_eq!(classify("README"), FormatKind::Text);
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend_from_slice("# Title\r\nname = \"caf\u{e9}\"\r\n".as_bytes());
+        let decoded = decode_text(&bytes).unwrap();
+        assert_eq!(decoded.text, "# Title\r\nname = \"caf\u{e9}\"\r\n");
+        assert!(decoded.bom);
+        assert_eq!(decoded.newline, Newline::Crlf);
+        assert_eq!(encode_text(&decoded.text, decoded.encoding, decoded.bom).unwrap(), bytes);
     }
 
     #[test]

@@ -202,6 +202,26 @@ describe("bounded opaque native document grants", () => {
     expect(fs.readFileSync(target)).toEqual(Buffer.from(source));
     for (const name of ["Counter.skin", "Counter.wd.js", "Counter.js"]) expect(await api.saveAs(1, { suggestedName: name })).toMatchObject({ ok: false, error: { code: "unsupported" } });
   });
+  it.each(["README", "readme", "LICENSE", "app.ini", "setup.cfg", "Cargo.toml", "data.tsv"])("opens %s through opaque grants and writes its BOM and CRLF back byte for byte", async (name) => {
+    const target = path.join(fixture(), name), original = Buffer.from([0xef, 0xbb, 0xbf, 0x61, 0x0d, 0x0a, 0x62, 0x0d, 0x0a]);
+    fs.writeFileSync(target, original);
+    expect(findNativeDocumentLaunchFile(["Markie", target])).toBe(target);
+    const api = service(target);
+    expect(api.queueOsFile(target)).toEqual({ ok: true, value: true });
+    const opened = value<{ leaseId: string; writable: boolean; revision: string }>(await api.takeInitial(1));
+    expect(opened.writable).toBe(true);
+    const read = value<{ bytes: Uint8Array }>(await api.read(1, { leaseId: opened.leaseId }));
+    expect(read.bytes).toEqual(new Uint8Array(original));
+    value(await api.write(1, { leaseId: opened.leaseId, baseRevision: opened.revision, bytes: new Uint8Array(read.bytes) }));
+    expect(fs.readFileSync(target)).toEqual(original);
+    expect(api.grantDroppedFile(1, target)).toEqual({ ok: true, value: true });
+  });
+  it.each(["Makefile", "COPYING", "README.zip", ".readme"])("keeps an unknown name %s out of native opens and drops", (name) => {
+    const target = path.join(fixture(), name); fs.writeFileSync(target, "x"); const api = service(target);
+    expect(findNativeDocumentLaunchFile(["Markie", target])).toBeNull();
+    expect(api.queueOsFile(target, { includeClassic: true })).toEqual({ ok: true, value: false });
+    expect(api.grantDroppedFile(1, target)).toEqual({ ok: true, value: false });
+  });
   it.each(["txt", "md", "csv"])("preserves exact UTF-16 BOM/CRLF bytes for explicit active-Documents .%s OS handoff", async (extension) => {
     const target = path.join(fixture(), `source.${extension}`), original = Buffer.from([255, 254, 65, 0, 13, 0, 10, 0]); fs.writeFileSync(target, original); const api = service(target);
     expect(api.queueOsFile(target)).toEqual({ ok: true, value: false }); expect(value(await api.takeInitial(1))).toBeNull();

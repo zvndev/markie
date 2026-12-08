@@ -199,6 +199,32 @@ describe("walk", () => {
     expect(byName.get("letter.docx")!.snippet).toBeUndefined();
     expect(byName.get("memo.rtf")!.snippet).toBeUndefined();
   });
+
+  it("indexes TSV tables, settings files and a bare README or LICENSE like .txt", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "docwalk-"));
+    const mk = (p: string, body = "x") => {
+      fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true });
+      fs.writeFileSync(path.join(root, p), body);
+    };
+    mk("data.tsv", "a\tb\n1\t2\n");
+    mk("repo/README", "# not markdown needle");
+    mk("repo/license", "MIT");
+    mk("repo/README.md", "# markdown");
+    mk("repo/Cargo.toml", "[package]");
+    mk("repo/setup.cfg", "[metadata]");
+    mk("repo/app.INI", "[core]");
+    mk("repo/Makefile", "all:");
+    mk("repo/COPYING", "GPL");
+
+    const rows = await walkWith(root, { home: root });
+    const format = (rel: string) => rows.find((r) => r.path === path.join(root, rel))?.format;
+    expect(format("data.tsv")).toBe("csv");
+    for (const rel of ["repo/README", "repo/license", "repo/Cargo.toml", "repo/setup.cfg", "repo/app.INI"]) expect(format(rel), rel).toBe("text");
+    expect(format("repo/README.md")).toBe("markdown");
+    expect(format("repo/Makefile")).toBeUndefined();
+    expect(format("repo/COPYING")).toBeUndefined();
+    expect(rows.find((r) => r.name === "README")!.snippet).toContain("needle");
+  });
 });
 
 // A SKILL.md row says which tool's folder it sits in and what the skill is

@@ -1381,8 +1381,8 @@ handle("open-file", async (_event, args) => {
     filters: [
       { name: "Documents", extensions: DOCUMENT_EXTENSIONS },
       { name: "Markdown", extensions: ["md", "markdown", "mdx"] },
-      { name: "CSV", extensions: ["csv"] },
-      { name: "Text", extensions: ["txt", "text", "log"] },
+      { name: "CSV", extensions: ["csv", "tsv"] },
+      { name: "Text", extensions: ["txt", "text", "log", "ini", "cfg", "toml"] },
       { name: "All Files", extensions: ["*"] },
     ],
   });
@@ -2472,7 +2472,11 @@ handle("open-local-file", async (_event, { href, docDir } = {}) => {
 
   let isDirectory = false;
   try { isDirectory = fs.statSync(allowed).isDirectory(); } catch { /* openPath reports a missing file below */ }
-  if (localOpenAction(allowed, isDirectory) === "reveal") {
+  const action = localOpenAction(allowed, isDirectory);
+  if (action === "markie") {
+    return openLocalFile(allowed) ? { ok: true } : { ok: false, error: "Markie couldn't open that file." };
+  }
+  if (action === "reveal") {
     // Scripts, apps and installers are shown, not run: see local-open-policy.js.
     shell.showItemInFolder(allowed);
     return { ok: true, revealed: true };

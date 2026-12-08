@@ -5,10 +5,22 @@ const { createHash, randomUUID } = require("node:crypto");
 const { writeFileAtomic } = require("./atomic-write.js");
 
 const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
-const DOCUMENT_EXTENSIONS = ["md", "markdown", "mdx", "wd", "txt", "text", "log", "csv", "tsv", "json", "yaml", "yml", "xml", "docx", "doc", "rtf", "html", "htm", "odt"];
-const WRITABLE = /\.(?:md|markdown|mdx|wd|txt|text|log|csv|tsv|json|ya?ml|xml|docx|rtf|odt)$/i;
-const OPENABLE = /\.(?:md|markdown|mdx|wd|txt|text|log|csv|tsv|json|ya?ml|xml|docx|doc|rtf|html?|odt)$/i;
-const EXTRA_LAUNCH = /\.(?:wd|json|ya?ml|xml|docx|doc|rtf|html?|odt)$/i;
+const DOCUMENT_EXTENSIONS = ["md", "markdown", "mdx", "wd", "txt", "text", "log", "csv", "tsv", "json", "yaml", "yml", "xml", "ini", "cfg", "toml", "docx", "doc", "rtf", "html", "htm", "odt"];
+// Plain text settings files and the bare README and LICENSE (ENG-7004). They
+// open here, through the byte-preserving engine, never the classic UTF-8
+// reader, so a BOM or CRLF survives a save. Kept in step with
+// src/lib/document-formats.ts.
+const PLAIN_TEXT_ALIAS = /(?:\.(?:ini|cfg|toml)|(?:^|[\\/])(?:readme|license))$/i;
+const WRITABLE_EXTENSION = /\.(?:md|markdown|mdx|wd|txt|text|log|csv|tsv|json|ya?ml|xml|docx|rtf|odt)$/i;
+const OPENABLE_EXTENSION = /\.(?:md|markdown|mdx|wd|txt|text|log|csv|tsv|json|ya?ml|xml|docx|doc|rtf|html?|odt)$/i;
+// A .tsv is a table like a .csv, but the classic reader only knows .csv, so
+// it opens here, where the table view reads its tabs.
+const EXTRA_LAUNCH_EXTENSION = /\.(?:wd|tsv|json|ya?ml|xml|docx|doc|rtf|html?|odt)$/i;
+const either = (a, b) => ({ test: (value) => a.test(value) || b.test(value) });
+const WRITABLE = either(WRITABLE_EXTENSION, PLAIN_TEXT_ALIAS);
+const OPENABLE = either(OPENABLE_EXTENSION, PLAIN_TEXT_ALIAS);
+const EXTRA_LAUNCH = either(EXTRA_LAUNCH_EXTENSION, PLAIN_TEXT_ALIAS);
+const isPlainTextAliasPath = (value) => typeof value === "string" && PLAIN_TEXT_ALIAS.test(value);
 class NativeFileError extends Error { constructor(code, message) { super(message); this.code = code; } }
 function fail(code, message) { throw new NativeFileError(code, message); }
 function errorResult(error) { return { ok: false, error: { code: error instanceof NativeFileError ? error.code : "io-error", message: error instanceof NativeFileError ? error.message : "The file operation failed. Your previous file was not acknowledged as changed." } }; }
@@ -107,7 +119,7 @@ function createDocumentFileService({ dialog, getWindow = () => undefined, fileSy
   };
   return {
     maxBytes,
-    open(owner) { return protect(() => picker(owner, async () => { const result = await dialog.showOpenDialog(getWindow(), { properties: ["openFile"], filters: [{ name: "Documents", extensions: DOCUMENT_EXTENSIONS }] }); return result.canceled || !result.filePaths?.[0] ? null : prepare(result.filePaths[0]); })); },
+    open(owner) { return protect(() => picker(owner, async () => { const result = await dialog.showOpenDialog(getWindow(), { properties: ["openFile"], filters: [{ name: "Documents", extensions: DOCUMENT_EXTENSIONS }, { name: "All Files", extensions: ["*"] }] }); return result.canceled || !result.filePaths?.[0] ? null : prepare(result.filePaths[0]); })); },
     saveAs(owner, args) { return protect(() => { const v = validObject(args, ["suggestedName"]); if (typeof v.suggestedName !== "string" || !v.suggestedName || v.suggestedName.length > 256 || /[\\/:*?"<>|\x00-\x1f\x7f]/.test(v.suggestedName) || !WRITABLE.test(v.suggestedName)) fail("unsupported", "Choose a supported editable filename for Save As."); return picker(owner, async () => { const result = await dialog.showSaveDialog(getWindow(), { defaultPath: v.suggestedName, filters: [{ name: "Document", extensions: [path.extname(v.suggestedName).slice(1)] }] }); if (result.canceled || !result.filePath) return null; if (!WRITABLE.test(result.filePath)) fail("unsupported", "The selected rich source format is read-only. Choose DOCX or a text-copy extension."); return prepare(result.filePath, true); }); }); },
     read(owner, args) { return protect(() => { const v = validObject(args, ["leaseId"]), entry = lease(owner, v.leaseId); return onTarget(entry.target, () => { lease(owner, v.leaseId); const snapshot = readSnapshot(entry); if (!snapshot) { return { descriptor: descriptor(v.leaseId, entry), bytes: new Uint8Array() }; } Object.assign(entry, snapshot, { bytes: undefined }); return { descriptor: descriptor(v.leaseId, entry), bytes: snapshot.bytes }; }); }); },
     write(owner, args) { return protect(() => {
@@ -197,4 +209,4 @@ function registerDocumentFileIpc({ handle, service, ownerForEvent }) {
     handle(`document-files:${channel}`, (event, args) => { const owner = ownerForEvent(event); if (!owner) return errorResult(new NativeFileError("access-denied", "This frame cannot access native document files.")); return service[method](owner, args); });
   }
 }
-module.exports = { createDocumentFileService, findNativeDocumentLaunchFile, registerDocumentFileIpc, folderState, sameFolderState, NativeFileError, MAX_DOCUMENT_BYTES, DOCUMENT_EXTENSIONS, EXTRA_LAUNCH };
+module.exports = { createDocumentFileService, findNativeDocumentLaunchFile, registerDocumentFileIpc, folderState, sameFolderState, NativeFileError, MAX_DOCUMENT_BYTES, DOCUMENT_EXTENSIONS, EXTRA_LAUNCH, isPlainTextAliasPath };

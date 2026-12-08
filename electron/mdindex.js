@@ -14,11 +14,17 @@ const MD_RE = /\.(md|markdown|mdx)$/i;
 const FORMAT_BY_EXT = {
   md: "markdown", markdown: "markdown", mdx: "markdown",
   wd: "darkmown",
-  txt: "text", text: "text", log: "text", csv: "csv",
+  txt: "text", text: "text", log: "text", csv: "csv", tsv: "csv",
+  ini: "text", cfg: "text", toml: "text",
   json: "json", yaml: "yaml", yml: "yaml", xml: "xml",
   docx: "docx", doc: "doc", rtf: "rtf", html: "html", htm: "html", odt: "odt",
 };
-const DOC_RE = /\.(?:md|markdown|mdx|wd|txt|text|log|csv|json|ya?ml|xml|docx|doc|rtf|html?|odt)$/i;
+// A file with no extension at all is indexed only under one of these names,
+// matched whole and ignoring case. They are plain text, never Markdown.
+const BARE_TEXT_NAMES = new Set(["readme", "license"]);
+const DOC_EXT_RE = /\.(?:md|markdown|mdx|wd|txt|text|log|csv|tsv|ini|cfg|toml|json|ya?ml|xml|docx|doc|rtf|html?|odt)$/i;
+// Takes a name or a whole path, like the regex it replaced.
+const DOC_RE = { test: (value) => DOC_EXT_RE.test(String(value ?? "")) || formatOf(value) === "text" };
 // Formats whose bytes are the text itself. Only these get a body snippet in
 // the index; office formats are binary packages and must never contribute
 // fake "text" scraped from their bytes. Their extracted text joins search
@@ -28,9 +34,10 @@ const SNIPPET_BYTES = 8192;
 const SNIPPET_MAX_FILE_BYTES = 256 * 1024;
 
 function formatOf(name) {
-  const dot = String(name || "").lastIndexOf(".");
-  if (dot < 0) return null;
-  return FORMAT_BY_EXT[String(name).slice(dot + 1).toLowerCase()] || null;
+  const base = String(name || "").split(/[\\/]/).pop();
+  const dot = base.lastIndexOf(".");
+  if (dot < 0) return BARE_TEXT_NAMES.has(base.toLowerCase()) ? "text" : null;
+  return FORMAT_BY_EXT[base.slice(dot + 1).toLowerCase()] || null;
 }
 
 async function textSnippet(filePath, size) {

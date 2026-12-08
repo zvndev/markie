@@ -29,12 +29,45 @@ describe("document format classification", () => {
     ["letter.htm", "html", "bytes", "unsupported"],
     ["letter.odt", "odt", "bytes", "engine"],
     ["letter.pdf", "unsupported", "bytes", "unsupported"],
-    ["README", "unsupported", "bytes", "unsupported"],
+    ["README", "text", "text", "text"],
+    ["readme", "text", "text", "text"],
+    ["/repo/docs/ReadMe", "text", "text", "text"],
+    ["C:\\repo\\LICENSE", "text", "text", "text"],
+    ["README.md", "markdown", "text", "text"],
+    ["README.MD", "markdown", "text", "text"],
+    ["LICENSE.txt", "text", "text", "text"],
+    ["settings.ini", "text", "text", "text"],
+    ["setup.CFG", "text", "text", "text"],
+    ["Cargo.toml", "text", "text", "text"],
+    ["Makefile", "unsupported", "bytes", "unsupported"],
+    ["COPYING", "unsupported", "bytes", "unsupported"],
+    ["README.", "unsupported", "bytes", "unsupported"],
+    [".readme", "unsupported", "bytes", "unsupported"],
+    ["README/notes", "unsupported", "bytes", "unsupported"],
     ["archive.docx.zip", "unsupported", "bytes", "unsupported"],
     ["counter.wd.js", "unsupported", "bytes", "unsupported"],
     ["counter.skin", "unsupported", "bytes", "unsupported"],
   ])("classifies %s explicitly", (name, kind, representation, editing) => {
     expect(classifyDocumentFormat(name)).toMatchObject({ kind, representation, editing });
+  });
+
+  it("opens a bare README as literal text and never sniffs its content for Markdown", () => {
+    const markdownLooking = new TextEncoder().encode("# Title\n\n* a list\n");
+    const decoded = decodeTextDocument(markdownLooking);
+    expect(classifyDocumentFormat("README")).toMatchObject({ kind: "text", mimeType: "text/plain" });
+    expect(decoded.text).toBe("# Title\n\n* a list\n");
+  });
+
+  it.each(["README", "LICENSE", "app.ini", "setup.cfg", "Cargo.toml"])("keeps a BOM and CRLF in %s byte for byte", (name) => {
+    expect(classifyDocumentFormat(name).kind).toBe("text");
+    const original = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("[core]\r\nname = \"caf\u00e9\"\r\n")]);
+    const decoded = decodeTextDocument(original);
+    expect(decoded).toMatchObject({ encoding: "utf-8", bom: true, newline: "crlf" });
+    expect(encodeTextDocument(decoded.text, decoded)).toEqual(original);
+  });
+
+  it("offers the settings extensions in the file picker", () => {
+    expect(DOCUMENT_FILE_ACCEPT.split(",")).toEqual(expect.arrayContaining([".ini", ".cfg", ".toml", ".tsv"]));
   });
 
   it("does not let callers mutate the shared classification", () => {

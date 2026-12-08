@@ -8,6 +8,13 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Agents can share a Cloud document with a person.** The Markie MCP has a
+  new tool, `markie_cloud_invite`, that shares a file already in Markie Cloud
+  with someone by email, as a viewer or an editor. Markie asks you to confirm
+  every invite, and the file must be synced first.
+
 ### Crash and error reports
 
 - **Markie now tells us when it crashes.** The desktop and phone apps send a
@@ -15,6 +22,38 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own code it happened, the app version and your system. Never your
   documents, their names or paths, or your account. To stop it, switch off
   "Send crash and error reports" in Settings. Markie on the web sends nothing.
+
+### Fixed
+
+- **The Claude Code plugin finds Markie on Apple Silicon Macs.** Agents set
+  up with the Markie plugin said "Markie isn't running" when asked to put a
+  document in Markie Cloud, even with Markie open. They now reach the app.
+  Agents set up from Markie's Agents dialog were not affected.
+
+## [0.10.2] - 2026-12-07
+
+Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
+0.10.0.
+
+### Fixed
+
+- **Share menus open on top.** In the Share dialog, the list of people that
+  appears as you type a name, the Viewer and Editor menu, General access and
+  each person's access menu were drawn under the rows below them, so their
+  choices were hidden and clicks could land on the wrong thing. They now
+  open over the rest of the dialog.
+
+## [0.10.1] - 2026-12-02
+
+Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
+0.10.0.
+
+### Fixed
+
+- **Markdown keeps the view you chose.** After you opened a plain text file,
+  which shows as source, the next Markdown file opened in source too.
+  Markdown files now open in the view you last picked for Markdown, and a
+  text, CSV or very large file no longer changes it.
 
 ## [0.10.0] - 2026-11-28
 
@@ -1112,6 +1151,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   carry the correct native modules.
 
 [Unreleased]: https://github.com/zvndev/markie/compare/v0.10.0...HEAD
+[0.10.2]: https://github.com/zvndev/markie/releases/tag/v0.10.2
+[0.10.1]: https://github.com/zvndev/markie/releases/tag/v0.10.1
 [0.10.0]: https://github.com/zvndev/markie/compare/v0.9.7...v0.10.0
 [0.3.2]: https://github.com/zvndev/markie/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/zvndev/markie/compare/v0.3.0...v0.3.1

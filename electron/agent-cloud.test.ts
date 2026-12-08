@@ -286,3 +286,91 @@ describe("agent cloud: public links", () => {
     await expect(t.cloud.cloud_public_link({ path: p, create: true })).rejects.toThrow("Only the owner");
   });
 });
+
+describe("agent cloud: invites", () => {
+  const SIM = "success@simulator.amazonses.com";
+  const synced = (t: ReturnType<typeof setup>, name = "a.md") => {
+    const p = t.file(name);
+    t.rows.set(p, { cloud_doc_id: "doc-1", sync_state: "synced" });
+    return p;
+  };
+
+  it("asks the user, then shares through the Share dialog's route", async () => {
+    const api = vi.fn(async () => ({ status: 200, data: { ok: true, status: "invited", email: SIM, role: "editor" } }));
+    const t = setup({ api, answers: [{ allowed: true }] });
+    const p = synced(t);
+    const res = await t.cloud.cloud_invite({ path: p, email: `  ${SIM.toUpperCase()} `, role: "editor" });
+    expect(t.confirm).toHaveBeenCalledWith({ kind: "invite", name: "a.md", path: p, email: SIM, role: "editor" });
+    expect(api).toHaveBeenCalledWith("POST", "/api/docs/doc-1/shares", { email: SIM, role: "editor" });
+    expect(res).toMatchObject({ privateLink: `${DOCS}/d/doc-1`, invited: { email: SIM, role: "editor", status: "invited" } });
+  });
+
+  it("asks every time, even with 'always allow' on, and sends nothing when declined", async () => {
+    const api = vi.fn(async () => ({ status: 200, data: { ok: true, status: "member" } }));
+    const t = setup({ api, perms: { cloudSync: "always" }, answers: [{ allowed: false }, { allowed: true, always: true }, { allowed: false }] });
+    const p = synced(t);
+    await expect(t.cloud.cloud_invite({ path: p, email: SIM, role: "viewer" })).rejects.toThrow("The user declined to share this file.");
+    expect(api).not.toHaveBeenCalled();
+    expect((await t.cloud.cloud_invite({ path: p, email: SIM, role: "viewer" })).invited.status).toBe("member");
+    await expect(t.cloud.cloud_invite({ path: p, email: SIM, role: "viewer" })).rejects.toThrow("declined");
+    expect(t.confirm).toHaveBeenCalledTimes(3);
+    expect(api).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a file that is not in Cloud yet, says to sync it, and never syncs", async () => {
+    const api = vi.fn();
+    const t = setup({ api, perms: { cloudSync: "always" }, answers: [{ allowed: true }] });
+    await expect(t.cloud.cloud_invite({ path: t.file("a.md"), email: SIM, role: "viewer" })).rejects.toThrow(
+      "a.md is not in Markie Cloud yet. Sync it first with markie_cloud_sync, then invite."
+    );
+    expect(t.sync.syncOn).not.toHaveBeenCalled();
+    expect(t.sync.push).not.toHaveBeenCalled();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(api).not.toHaveBeenCalled();
+  });
+
+  it("refuses a bad address or a role other than viewer and editor before asking anyone", async () => {
+    const api = vi.fn();
+    const t = setup({ api, answers: [{ allowed: true }] });
+    const p = synced(t);
+    for (const email of [undefined, "", "not-an-email", "a@b", "a b@example.com", `${SIM},other@simulator.amazonses.com`, `${"x".repeat(250)}@a.co`]) {
+      await expect(t.cloud.cloud_invite({ path: p, email, role: "viewer" }), String(email)).rejects.toThrow("Give one email address");
+    }
+    for (const role of [undefined, "owner", "Editor", "admin", ""]) {
+      await expect(t.cloud.cloud_invite({ path: p, email: SIM, role }), String(role)).rejects.toThrow('role must be "viewer"');
+    }
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(api).not.toHaveBeenCalled();
+  });
+
+  it("explains the server's refusals", async () => {
+    const cases: Array<[{ status: number; data: unknown }, string]> = [
+      [{ status: 401, data: null }, "Sign in to Markie Cloud"],
+      [{ status: 403, data: { error: "forbidden" } }, "Only the owner of this document can share it."],
+      [{ status: 400, data: { error: "That's you" } }, "the user's own address"],
+      [{ status: 429, data: { error: "Too many invitations right now. Try again later." } }, "Too many invitations"],
+      [{ status: 0, data: null }, "could not be reached"],
+      [{ status: 500, data: null }, "refused (500)"],
+      [{ status: 200, data: { ok: true } }, "did not say"],
+    ];
+    for (const [answer, message] of cases) {
+      const t = setup({ api: vi.fn(async () => answer), answers: [{ allowed: true }] });
+      await expect(t.cloud.cloud_invite({ path: synced(t), email: SIM, role: "viewer" }), message).rejects.toThrow(message);
+    }
+  });
+
+  it("works for a Live Doc, which is shared with people rather than made public", async () => {
+    const api = vi.fn(async () => ({ status: 200, data: { ok: true, status: "requested" } }));
+    const t = setup({ api, answers: [{ allowed: true }] });
+    const res = await t.cloud.cloud_invite({ path: synced(t, "Plan.wd"), email: SIM, role: "editor" });
+    expect(res.invited.status).toBe("requested");
+  });
+
+  it("refuses a locked build and files outside home", async () => {
+    const locked = setup({ unlocked: false, answers: [{ allowed: true }] });
+    await expect(locked.cloud.cloud_invite({ path: synced(locked), email: SIM, role: "viewer" })).rejects.toThrow("locked");
+    const t = setup({ answers: [{ allowed: true }] });
+    await expect(t.cloud.cloud_invite({ path: "/etc/hosts", email: SIM, role: "viewer" })).rejects.toThrow();
+    expect(t.confirm).not.toHaveBeenCalled();
+  });
+});

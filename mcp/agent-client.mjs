@@ -2,9 +2,11 @@
 //
 // The MCP server never holds a Cloud session. For anything Cloud it asks the
 // app, which syncs with the user's own session and asks the user for consent.
-// The app advertises itself with ~/.markie/agent-bridge-<instance>.json; when
-// several builds are installed, the newest one still running answers.
-import { readdir, readFile } from "node:fs/promises";
+// Electron Markie advertises itself with ~/.markie/agent-bridge-<instance>.json.
+// Markie on Apple silicon is the Rust app, which advertises itself in its own
+// data folder instead (macAppBridgeDirs). When several builds are running, the
+// newest one answers.
+import { readdir, readFile, realpath } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -23,8 +25,15 @@ function alive(pid) {
   }
 }
 
-/** The newest live bridge advertised in `dir`, or null. */
-export async function findBridge({ dir = join(homedir(), ".markie"), isAlive = alive } = {}) {
+function newestFirst(a, b) {
+  return (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0);
+}
+
+/**
+ * The newest live bridge advertised in `dir`, or null. With `expect`, only an
+ * entry naming that app and that exact socket counts.
+ */
+export async function findBridge({ dir = join(homedir(), ".markie"), isAlive = alive, expect = null } = {}) {
   let names;
   try {
     names = await readdir(dir);
@@ -36,12 +45,43 @@ export async function findBridge({ dir = join(homedir(), ".markie"), isAlive = a
     if (!/^agent-bridge-[a-f0-9]+\.json$/.test(name)) continue;
     try {
       const info = JSON.parse(await readFile(join(dir, name), "utf8"));
-      if (typeof info.socket === "string" && typeof info.token === "string" && isAlive(info.pid)) found.push(info);
+      const expected = !expect || (info.app === expect.app && info.socket === expect.socket);
+      if (typeof info.socket === "string" && typeof info.token === "string" && expected && isAlive(info.pid)) found.push(info);
     } catch {
       // half-written or foreign; skip it
     }
   }
-  found.sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")));
+  found.sort(newestFirst);
+  return found[0] ?? null;
+}
+
+/**
+ * Where Markie on Apple silicon advertises its bridge: "Markie App" is the
+ * public build's data folder, "Markie Nightly" the super-nightly's
+ * (PROFILE_NAME in rust/crates/markie-core/src/paths.rs on rust/markie-rs).
+ */
+export function macAppBridgeDirs(home = homedir(), platform = process.platform) {
+  if (platform !== "darwin") return [];
+  return ["Markie App", "Markie Nightly"].map((name) => join(home, "Library", "Application Support", name, "agent"));
+}
+
+/**
+ * The newest live bridge of any Markie on this computer, or null. Searches
+ * `dir` (Electron's ~/.markie when left out) and the Apple silicon app's data
+ * folders. The Mac app's bridge is trusted only when it answers as "Markie" on
+ * markie-rs.sock inside its own folder, as the Mac app's own MCP adapter
+ * requires (rust/crates/markie-agent/mcp/markie-rs-mcp.mjs).
+ */
+export async function findAnyBridge({ dir, appDirs = macAppBridgeDirs(), isAlive = alive } = {}) {
+  const searches = [findBridge({ dir, isAlive })];
+  for (const appDir of appDirs) {
+    searches.push(realpath(appDir).then(
+      (real) => findBridge({ dir: appDir, isAlive, expect: { app: "Markie", socket: join(real, "markie-rs.sock") } }),
+      () => null,
+    ));
+  }
+  const found = (await Promise.all(searches)).filter(Boolean);
+  found.sort(newestFirst);
   return found[0] ?? null;
 }
 
@@ -96,7 +136,7 @@ function launchMarkie(platform = process.platform) {
  * For notes the app can use but a write must not depend on: no launch, a
  * short timeout, and null instead of an error.
  */
-export async function tellMarkie(method, params, { find = findBridge, call = callBridge, timeoutMs = 2000 } = {}) {
+export async function tellMarkie(method, params, { find = findAnyBridge, call = callBridge, timeoutMs = 2000 } = {}) {
   try {
     const info = await find();
     if (!info) return null;
@@ -108,7 +148,7 @@ export async function tellMarkie(method, params, { find = findBridge, call = cal
 
 /** Ask the running app; start it first on macOS when it is not running. */
 export async function askMarkie(method, params, {
-  find = findBridge,
+  find = findAnyBridge,
   call = callBridge,
   launch = launchMarkie,
   waitMs = LAUNCH_WAIT_MS,

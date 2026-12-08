@@ -30,9 +30,18 @@ const EXTENSIONS: Record<string, DocumentFormatKind> = {
   wd: "darkmown",
   // A .tsv is the same table with tabs between its cells (src/lib/csv-table.ts).
   txt: "text", text: "text", log: "text", csv: "csv", tsv: "csv",
+  // Settings files open as the literal text they are (ENG-7004). Markie does
+  // not register as their default app; they reach it through Open, a drop,
+  // Browse or a link.
+  ini: "text", cfg: "text", toml: "text",
   json: "json", yaml: "yaml", yml: "yaml", xml: "xml",
   docx: "docx", doc: "doc", rtf: "rtf", html: "html", htm: "html", odt: "odt",
 };
+
+// Files with no extension at all that are plain text by convention. Matched on
+// the whole name, ignoring case. README.md keeps its extension and stays
+// Markdown; a bare README is literal text and is never sniffed for Markdown.
+const PLAIN_TEXT_BARE_NAMES = new Set(["readme", "license"]);
 
 export const DOCUMENT_FILE_ACCEPT = Object.keys(EXTENSIONS).map((extension) => `.${extension}`).join(",");
 
@@ -40,7 +49,8 @@ export const DOCUMENT_FILE_ACCEPT = Object.keys(EXTENSIONS).map((extension) => `
 export function classifyDocumentFormat(name: string): DocumentFormatInfo {
   const basename = name.replace(/\\/g, "/").split("/").pop() ?? "";
   const dot = basename.lastIndexOf(".");
-  const extension = dot >= 0 ? basename.slice(dot + 1).toLowerCase() : "";
+  if (dot < 0) return FORMATS[PLAIN_TEXT_BARE_NAMES.has(basename.toLowerCase()) ? "text" : "unsupported"];
+  const extension = basename.slice(dot + 1).toLowerCase();
   const kind = Object.hasOwn(EXTENSIONS, extension) ? EXTENSIONS[extension] : "unsupported";
   return FORMATS[kind];
 }

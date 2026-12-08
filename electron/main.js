@@ -1411,8 +1411,8 @@ handle("open-file", async (_event, args) => {
     filters: [
       { name: "Documents", extensions: DOCUMENT_EXTENSIONS },
       { name: "Markdown", extensions: ["md", "markdown", "mdx"] },
-      { name: "CSV", extensions: ["csv"] },
-      { name: "Text", extensions: ["txt", "text", "log"] },
+      { name: "CSV", extensions: ["csv", "tsv"] },
+      { name: "Text", extensions: ["txt", "text", "log", "ini", "cfg", "toml"] },
       { name: "All Files", extensions: ["*"] },
     ],
   });
@@ -2502,7 +2502,11 @@ handle("open-local-file", async (_event, { href, docDir } = {}) => {
 
   let isDirectory = false;
   try { isDirectory = fs.statSync(allowed).isDirectory(); } catch { /* openPath reports a missing file below */ }
-  if (localOpenAction(allowed, isDirectory) === "reveal") {
+  const action = localOpenAction(allowed, isDirectory);
+  if (action === "markie") {
+    return openLocalFile(allowed) ? { ok: true } : { ok: false, error: "Markie couldn't open that file." };
+  }
+  if (action === "reveal") {
     // Scripts, apps and installers are shown, not run: see local-open-policy.js.
     shell.showItemInFolder(allowed);
     return { ok: true, revealed: true };
@@ -2990,7 +2994,7 @@ const agentPermissions = {
   },
 };
 
-async function confirmAgentCloud({ kind, name, path: filePath }) {
+async function confirmAgentCloud({ kind, name, path: filePath, email, role }) {
   if (!mainWindow || mainWindow.isDestroyed()) createWindow();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
@@ -3003,6 +3007,18 @@ async function confirmAgentCloud({ kind, name, path: filePath }) {
       cancelId: 1,
       message: `An agent wants a public link for \u201c${name}\u201d`,
       detail: `${filePath}\n\nAnyone with the link can read and download it, without a Markie account. You can revoke the link later.`,
+    });
+    return { allowed: response === 0 };
+  }
+  if (kind === "invite") {
+    // Every invite, every time: it shares the document and sends real mail.
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: "question",
+      buttons: ["Share", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      message: `An agent wants to share \u201c${name}\u201d with ${email}`,
+      detail: `${filePath}\n\nThey can ${role === "editor" ? "read and edit" : "read"} it, and Markie Cloud emails them. You can remove them later in Share.`,
     });
     return { allowed: response === 0 };
   }

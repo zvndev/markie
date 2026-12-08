@@ -174,6 +174,22 @@ export function guardPath(input, home, { mode = "read", env = process.env, forma
   return { ok: true, path: real, format };
 }
 
+// The person and role for markie_cloud_invite. The address rule is the share
+// dialog's (src/components/share-dialog.tsx EMAIL_RE); the server lowercases
+// and trims it too. Only viewer or editor: nobody can be invited as owner.
+export const INVITE_ROLES = Object.freeze(["viewer", "editor"]);
+const INVITE_EMAIL_RE = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
+export function inviteArgs({ email, role } = {}) {
+  const clean = typeof email === "string" ? email.trim().toLowerCase() : "";
+  if (!clean || clean.length > 254 || !INVITE_EMAIL_RE.test(clean)) {
+    return { ok: false, error: "Give one email address, like name@example.com." };
+  }
+  if (!INVITE_ROLES.includes(role)) {
+    return { ok: false, error: 'role must be "viewer" (can read) or "editor" (can edit).' };
+  }
+  return { ok: true, email: clean, role };
+}
+
 // The `formats` argument of the find and search tools: absent or empty means
 // every format; anything else must be format ids the index uses. An unknown id
 // is an error rather than a silent empty result, because "no .pdf matched" and

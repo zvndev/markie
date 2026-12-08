@@ -573,7 +573,7 @@ impl Workspace {
                     return false;
                 }
                 if *step == 14 {
-                    // {requests_open?, view?: "list", sources?: ["with-me"], menu?: "area" | "type" | "sort" | "row", cursor?: n}
+                    // {requests_open?, view?: "list", sources?: ["with-me"], filter?: words, menu?: "area" | "type" | "sort" | "row", cursor?: n}
                     if args.get("requests_open").and_then(Value::as_bool).unwrap_or(false)
                         && let Some(people) = self.collab.people.as_mut()
                     {
@@ -582,6 +582,10 @@ impl Workspace {
                     self.shell.cloud_grid.view = if arg(args, "view") == "list" { super::doc_grid::GridView::List } else { super::doc_grid::GridView::Grid };
                     let sources: Vec<String> = args.get("sources").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
                     self.cloud.sources = super::cloud_page::sources_from_setting(serde_json::to_string(&sources).ok().as_deref());
+                    // `filter`: words in the search box, as if typed there.
+                    if let Some(filter) = args.get("filter").and_then(Value::as_str) {
+                        self.cloud_search.update(cx, |s, cx| s.set_value(filter, window, cx));
+                    }
                     self.scene_cloud_menu(arg(args, "menu"), window, cx);
                     // `select: [n, …]`: cards picked, as on the Recent page.
                     let picks: Vec<u64> = args.get("select").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();

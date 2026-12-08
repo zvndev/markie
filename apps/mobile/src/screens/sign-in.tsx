@@ -11,6 +11,7 @@ import type { SecureKeyValue } from "../lib/session";
 import { normalizeServerOrigin, serverLabel } from "../lib/server-origin";
 import { AlertIcon, ChevronRight, MailIcon } from "../components/icons";
 import { MarkieMark } from "../components/markie-mark";
+import { CrashReportsSetting } from "../components/crash-reports-setting";
 
 interface SignInProps {
   transport: HttpTransport;
@@ -294,6 +295,7 @@ export function SignInScreen({ transport, secure, initialOrigin, pendingLink, on
                   <span className="m-field-hint">Markie Cloud is https://api.markiedocs.com. Change this only if you run your own Markie server.</span>
                 </label>
               ) : null}
+              {advanced ? <CrashReportsSetting grouped={false} /> : null}
             </div>
           </form>
         ) : (

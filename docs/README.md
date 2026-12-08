@@ -45,6 +45,7 @@ plan of record). They are not indexed here.
 | --- | --- | --- |
 | [document-workspace.md](document-workspace.md) | Current | How documents, formats, the Library and recovery work in the app |
 | [FONTS.md](FONTS.md) | Current | The bundled fonts, their registry and how to rebuild them |
+| [CRASH-REPORTS.md](CRASH-REPORTS.md) | Current | The apps' crash and error reports to Little Friend: what is sent, the switch, and the privacy policy paragraph |
 | [live-docs-area.md](live-docs-area.md) | Reference | The Live Docs area on the Mac as built in step M3, behind the nightly gate |
 | [security/document-vault.md](security/document-vault.md) | Reference | The vault's encryption, threat model and limits |
 | [superpowers/specs/2026-10-18-word-processor-product.md](superpowers/specs/2026-10-18-word-processor-product.md) | Reference | The word processor product contract. Task status is in Circular |

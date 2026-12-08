@@ -292,39 +292,45 @@ function LinkPreviewSetting() {
   );
 }
 
-// Opt-in error reporting. Off by default and only reachable from inside the
-// app: Markie tells a new user on first run that their files stay on this Mac,
-// and telemetry that turns itself on would make that a lie.
+// Crash and error reports, sent by the desktop app's main process
+// (electron/crash-reporting.js), never by this renderer. On by default, always
+// shown in the app, and off takes effect at once. The copy says exactly what a
+// report holds.
+const CRASH_REPORTS_LABEL = "Send crash and error reports";
+const CRASH_REPORTS_COPY =
+  "When Markie crashes or hits an error, it sends the error's type and message, where in Markie's own code it happened, the app version and your operating system, so the problem gets fixed. It never sends your documents, their text, their names or file paths, or anything about your account.";
+
 function CrashReportingSetting() {
-  const [state, setState] = useState<{ enabled: boolean; available: boolean } | null>(null);
+  const [enabled, setEnabled] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const api = getElectronAPI();
 
   useEffect(() => {
     let alive = true;
-    getElectronAPI()
+    api
       ?.crashConsentGet?.()
-      .then((s) => alive && setState(s))
-      .catch(() => alive && setState(null));
+      .then((s) => alive && setEnabled(s.enabled))
+      .catch(() => alive && setEnabled(null));
     return () => {
       alive = false;
     };
-  }, []);
+  }, [api]);
 
-  // No DSN in this build means there is nowhere to report to, so offering the
-  // switch would be offering nothing.
-  if (!state?.available || !getElectronAPI()?.crashConsentSet) return null;
+  // Reports only ever leave from the desktop app's main process. In a browser
+  // there is no bridge, nothing is sent, and there is nothing to switch.
+  if (!api?.crashConsentSet) return null;
 
   const toggle = async (next: boolean) => {
     setBusy(true);
     setError(null);
-    const res = await getElectronAPI()!.crashConsentSet!(next);
+    const res = await api.crashConsentSet!(next).catch(() => ({ ok: false, error: undefined as string | undefined }));
     setBusy(false);
     if (!res.ok) {
       setError(res.error ?? "Couldn't change that setting.");
       return;
     }
-    setState({ ...state, enabled: next });
+    setEnabled(next);
   };
 
   return (
@@ -332,23 +338,20 @@ function CrashReportingSetting() {
       <div className="markie-overlay-section mb-2">Error reporting</div>
       <label className="flex items-start justify-between gap-3 text-[12px] text-muted py-1">
         <span>
-          Send crash reports
-          <span className="block text-[11px] text-muted/80 mt-0.5 leading-relaxed">
-            Off by default. When on, Markie sends the error and where in the code it
-            happened, so crashes get fixed. Never your documents, their contents, or
-            their file paths.
-          </span>
+          {CRASH_REPORTS_LABEL}
+          <span className="block text-[11px] text-muted/80 mt-0.5 leading-relaxed">{CRASH_REPORTS_COPY}</span>
         </span>
         <input
           type="checkbox"
-          checked={state.enabled}
-          disabled={busy}
+          aria-label={CRASH_REPORTS_LABEL}
+          checked={enabled === true}
+          disabled={busy || enabled === null}
           onChange={(e) => toggle(e.target.checked)}
         />
       </label>
       <button
         className="text-[11px] text-muted hover:text-foreground mt-1"
-        onClick={() => getElectronAPI()?.crashLogReveal?.()}
+        onClick={() => api.crashLogReveal?.()}
       >
         Show the crash log
       </button>

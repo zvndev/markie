@@ -21,6 +21,8 @@ const PASSIVE_EXTENSIONS: &[&str] = &[
 pub enum OpenAction {
     Open,
     Reveal,
+    /// Open it in Markie as plain text ([`crate::formats::is_plain_text_alias`]).
+    Markie,
 }
 
 /// `localOpenAction`: a plain folder opens; a folder with an extension is a
@@ -29,6 +31,11 @@ pub fn local_open_action(path: &Path, is_directory: bool) -> OpenAction {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if is_directory {
         return if ext.is_empty() { OpenAction::Open } else { OpenAction::Reveal };
+    }
+    // Handing a bare README to the OS is not passive: it has no type, and an
+    // executable one would run in Terminal. Markie opens it as text instead.
+    if crate::formats::is_plain_text_alias(&path.to_string_lossy()) {
+        return OpenAction::Markie;
     }
     if PASSIVE_EXTENSIONS.contains(&ext.as_str()) { OpenAction::Open } else { OpenAction::Reveal }
 }
@@ -76,6 +83,9 @@ pub enum LinkClick {
     /// Hand to the system browser.
     Web(String),
     Open(PathBuf),
+    /// Open in Markie itself as plain text: a settings file or a bare README
+    /// or LICENSE.
+    OpenInMarkie(PathBuf),
     /// Show in Finder; never run it.
     Reveal(PathBuf),
     /// Tell the user, with Electron's words.
@@ -173,6 +183,7 @@ impl FileGrants {
         match local_open_action(&real, real.is_dir()) {
             OpenAction::Open => LinkClick::Open(real),
             OpenAction::Reveal => LinkClick::Reveal(real),
+            OpenAction::Markie => LinkClick::OpenInMarkie(real),
         }
     }
 }
@@ -219,6 +230,7 @@ pub fn classify_click_with_roots(href: &str, doc_dir: Option<&Path>, workspace_r
     match local_open_action(&real, real.is_dir()) {
         OpenAction::Open => LinkClick::Open(real),
         OpenAction::Reveal => LinkClick::Reveal(real),
+        OpenAction::Markie => LinkClick::OpenInMarkie(real),
     }
 }
 
@@ -297,6 +309,13 @@ mod tests {
         assert_eq!(local_open_action(Path::new("noext"), false), OpenAction::Reveal);
         assert_eq!(local_open_action(Path::new("Folder"), true), OpenAction::Open);
         assert_eq!(local_open_action(Path::new("Tool.app"), true), OpenAction::Reveal);
+        for name in ["README", "a/readme", "LICENSE", "x.ini", "setup.cfg", "Cargo.TOML"] {
+            assert_eq!(local_open_action(Path::new(name), false), OpenAction::Markie, "{name}");
+        }
+        assert_eq!(local_open_action(Path::new("README.md"), false), OpenAction::Open);
+        assert_eq!(local_open_action(Path::new("LICENSE.txt"), false), OpenAction::Open);
+        assert_eq!(local_open_action(Path::new("Makefile"), false), OpenAction::Reveal);
+        assert_eq!(local_open_action(Path::new("README"), true), OpenAction::Open);
     }
 
     #[test]
@@ -335,5 +354,9 @@ mod tests {
         assert!(matches!(classify_click("spec.pdf", None), LinkClick::Refuse(_)));
         assert_eq!(classify_click("https://example.com", Some(d)), LinkClick::Web("https://example.com/".into()));
         assert_eq!(classify_click("mailto:a@b.c", Some(d)), LinkClick::Ignore);
+        std::fs::write(d.join("README"), b"# literal").unwrap();
+        std::fs::write(d.join("Cargo.toml"), b"[package]").unwrap();
+        assert_eq!(classify_click("README", Some(d)), LinkClick::OpenInMarkie(real.join("README")));
+        assert_eq!(classify_click("./Cargo.toml", Some(d)), LinkClick::OpenInMarkie(real.join("Cargo.toml")));
     }
 }

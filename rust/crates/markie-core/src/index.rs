@@ -471,6 +471,33 @@ mod tests {
     }
 
     #[test]
+    fn indexes_settings_files_and_a_bare_readme_or_license_like_txt() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        touch(&h.join("repo/README"), "# literal needle");
+        touch(&h.join("repo/license"), "MIT");
+        touch(&h.join("repo/README.md"), "# markdown");
+        touch(&h.join("repo/Cargo.toml"), "[package]");
+        touch(&h.join("repo/setup.cfg"), "[metadata]");
+        touch(&h.join("repo/app.INI"), "[core]");
+        touch(&h.join("repo/data.tsv"), "a\tb");
+        touch(&h.join("repo/Makefile"), "all:");
+        touch(&h.join("repo/COPYING"), "GPL");
+
+        let snap = scan(&ScanOptions::for_home(h));
+        let format = |name: &str| snap.files.iter().find(|f| f.name == name).map(|f| f.format);
+        for name in ["README", "license", "Cargo.toml", "setup.cfg", "app.INI"] {
+            assert_eq!(format(name), Some(FormatKind::Text), "{name}");
+        }
+        assert_eq!(format("README.md"), Some(FormatKind::Markdown));
+        assert_eq!(format("data.tsv"), Some(FormatKind::Csv));
+        assert_eq!(format("Makefile"), None);
+        assert_eq!(format("COPYING"), None);
+        let readme = snap.files.iter().find(|f| f.name == "README").unwrap();
+        assert_eq!(readme.snippet.as_deref(), Some("# literal needle"));
+    }
+
+    #[test]
     fn the_walk_reports_what_it_has_found() {
         let home = tempfile::tempdir().unwrap();
         let h = home.path();

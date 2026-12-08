@@ -28,6 +28,7 @@ import {
   checkWritableContent,
   parseFormats,
   readOnlyWriteRefusal,
+  inviteArgs,
 } from "./lib.mjs";
 import docText from "./doc-text.cjs";
 import { INSTRUCTIONS, applyMarkieFrontMatter } from "./conventions.mjs";
@@ -271,6 +272,21 @@ const TOOLS = [
       type: "object",
       properties: { path: { type: "string", description: "Absolute path, ~ allowed" } },
       required: ["path"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "markie_cloud_invite",
+    description:
+      "Share a file already in Markie Cloud with one person, by email, as viewer (can read) or editor (can edit), the way Markie's Share dialog does. Markie Cloud emails them. Only invite someone the user named in this conversation, with the role they asked for. Markie asks the user to confirm every invite. If the file is not in Markie Cloud yet this fails: call markie_cloud_sync first. The result carries invited.status: member (they can open it now), requested (it waits until they accept the user as a sender) or invited (they have no account yet, and the mail asks them to make one).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute path, ~ allowed" },
+        email: { type: "string", description: "The person's email address" },
+        role: { type: "string", enum: ["viewer", "editor"], description: "viewer can read, editor can edit" },
+      },
+      required: ["path", "email", "role"],
       additionalProperties: false,
     },
   },
@@ -526,11 +542,18 @@ async function runTool(name, args) {
     case "markie_cloud_status":
     case "markie_cloud_sync":
     case "markie_cloud_public_link":
-    case "markie_cloud_revoke_public_link": {
+    case "markie_cloud_revoke_public_link":
+    case "markie_cloud_invite": {
       // Fence the path here too, so an agent learns the rule from this server;
       // the app checks again before it touches anything.
       const g = guardPath(args.path, HOME, { formats: ["markdown", "darkmown", "text"] });
       if (!g.ok) throw new Error(g.error);
+      if (name === "markie_cloud_invite") {
+        // Checked here and again in the app, before anyone is asked.
+        const invite = inviteArgs(args);
+        if (!invite.ok) throw new Error(invite.error);
+        return await askMarkie("cloud_invite", { path: g.path, email: invite.email, role: invite.role });
+      }
       const method = name.replace(/^markie_/, "");
       const params = {
         path: g.path,

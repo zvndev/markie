@@ -22,6 +22,7 @@ const TOOLS: [string, string][] = [
   ["markie_check_wd", "compile a Darkmown document and say what will not work"],
   ["markie_cloud_sync", "put a file in your Markie Cloud and hand back its private link"],
   ["markie_cloud_public_link", "a public link, only when you ask for one, and you confirm it"],
+  ["markie_cloud_invite", "share a Cloud file with a person by email, and you confirm it"],
   ["markie_guide", "what Markie renders and which types each tool handles"],
   ["markie_*_md", "markdown-only find, read and write, for older setups"],
 ];

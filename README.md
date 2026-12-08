@@ -65,10 +65,11 @@ the app's ⇧⌘F), `markie_read_document`, `markie_write_document`,
 `markie_check_md`, `markie_check_wd`, `markie_list_skills`, `markie_guide`, and
 `markie_open_in_markie`, plus the original markdown-only `markie_find_md`,
 `markie_read_md` and `markie_write_md`. It runs locally and needs no API key.
-Four optional tools (`markie_cloud_status`, `markie_cloud_sync`,
-`markie_cloud_public_link`, `markie_cloud_revoke_public_link`) ask the running
-Markie app to put a file in your Markie Cloud and return its link, with your
-sign-in and your approval. Reads and writes are fenced to your home folder
+Five optional tools (`markie_cloud_status`, `markie_cloud_sync`,
+`markie_cloud_public_link`, `markie_cloud_revoke_public_link`,
+`markie_cloud_invite`) ask the running Markie app to put a file in your Markie
+Cloud, return its link, or share it with a person by email, with your sign-in
+and your approval. Reads and writes are fenced to your home folder
 (symlink-guarded), so an agent can *"find my notes and add a section"* and
 actually do it. Writes are limited to text formats: Word, RTF, OpenDocument and
 HTML come back to an agent as extracted, read-only text, and legacy `.doc` only

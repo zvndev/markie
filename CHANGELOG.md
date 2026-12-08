@@ -8,6 +8,13 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Agents can share a Cloud document with a person.** The Markie MCP has a
+  new tool, `markie_cloud_invite`, that shares a file already in Markie Cloud
+  with someone by email, as a viewer or an editor. Markie asks you to confirm
+  every invite, and the file must be synced first.
+
 ### Fixed
 
 - **The Claude Code plugin finds Markie on Apple Silicon Macs.** Agents set

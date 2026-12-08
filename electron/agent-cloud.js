@@ -11,6 +11,8 @@
 //     can be withdrawn in the Agents dialog.
 //   - A public link is confirmed by the user every single time. Nothing about
 //     "always allow" ever extends to making a document public.
+//   - An invite, which shares a document with a person and sends them mail,
+//     is confirmed by the user every single time too, for the same reason.
 //
 // Pure and dependency-injected so it is tested without Electron or a server.
 "use strict";
@@ -20,6 +22,10 @@ const nodePath = require("path");
 const { docLinkOrigin } = require("./share-origin");
 
 const SYNCABLE = /\.(md|markdown|mdx|txt|text|wd)$/i;
+// The share dialog's address rule (src/components/share-dialog.tsx), and the
+// two roles the server's share route takes. Never "owner".
+const INVITE_EMAIL_RE = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
+const INVITE_ROLES = ["viewer", "editor"];
 const MAX_SYNC_BYTES = 10 * 1024 * 1024;
 
 const AGENT_NAME_MAX = 64;
@@ -62,7 +68,7 @@ function markdownLinkFor(name, privateLink) {
  * @param {object} deps.sync           electron/sync.js
  * @param {string} deps.home           the user's home directory
  * @param {() => boolean} deps.unlocked  false while a private build is locked
- * @param {(ask: {kind: "sync"|"public", name: string, path: string}) => Promise<{allowed: boolean, always?: boolean}>} deps.confirm
+ * @param {(ask: {kind: "sync"|"public"|"invite", name: string, path: string, email?: string, role?: string}) => Promise<{allowed: boolean, always?: boolean}>} deps.confirm
  * @param {{get: () => {cloudSync?: string}, set: (next: object) => void}} deps.permissions
  * @param {() => void} [deps.libraryChanged]
  */
@@ -187,12 +193,39 @@ function createAgentCloud({ registry, sync, home, unlocked, confirm, permissions
     return { ...describe(doc), publicLink: null };
   }
 
+  // Shares the document with one person, through the same route as the
+  // Share dialog (POST /api/docs/:id/shares). Never syncs: a file that is not
+  // in Cloud yet is refused, and the agent is told to sync it first.
+  async function invite({ path: p, email, role }) {
+    requireUnlocked();
+    const clean = typeof email === "string" ? email.trim().toLowerCase() : "";
+    if (!clean || clean.length > 254 || !INVITE_EMAIL_RE.test(clean)) throw new Error("Give one email address, like name@example.com.");
+    if (!INVITE_ROLES.includes(role)) throw new Error('role must be "viewer" (can read) or "editor" (can edit).');
+    const doc = resolveDoc(p);
+    const row = registry.get(doc.path);
+    if (!row || !row.cloud_doc_id) throw new Error(`${doc.name} is not in Markie Cloud yet. Sync it first with markie_cloud_sync, then invite.`);
+    const answer = await confirm({ kind: "invite", name: doc.name, path: doc.path, email: clean, role });
+    if (!answer.allowed) throw new Error("The user declined to share this file.");
+    const origin = sync.originOfRow(row);
+    const res = await sync.withOrigin(origin, () => sync.api("POST", `/api/docs/${encodeURIComponent(row.cloud_doc_id)}/shares`, { email: clean, role }));
+    const said = res.data && typeof res.data.error === "string" ? res.data.error : null;
+    if (res.status === 401) throw new Error("Sign in to Markie Cloud in the Markie app first.");
+    if (res.status === 403) throw new Error("Only the owner of this document can share it.");
+    if (res.status === 400 && said === "That's you") throw new Error("That is the user's own address. They already have this document.");
+    if (res.status === 429) throw new Error(said || "Too many invitations right now. Try again later.");
+    if (res.status < 200 || res.status >= 300) throw new Error(res.status === 0 ? "Markie Cloud could not be reached." : `Markie Cloud refused (${res.status}).`);
+    const status = res.data && ["member", "invited", "requested"].includes(res.data.status) ? res.data.status : null;
+    if (!status) throw new Error("Markie Cloud did not say whether the invite went out.");
+    return { ...describe(doc), invited: { email: clean, role, status } };
+  }
+
   return {
     handlers: {
       cloud_status: status,
       cloud_sync: syncDoc,
       cloud_public_link: publicLink,
       cloud_revoke_public_link: revokePublicLink,
+      cloud_invite: invite,
     },
     privateLinkFor,
   };

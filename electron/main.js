@@ -2964,7 +2964,7 @@ const agentPermissions = {
   },
 };
 
-async function confirmAgentCloud({ kind, name, path: filePath }) {
+async function confirmAgentCloud({ kind, name, path: filePath, email, role }) {
   if (!mainWindow || mainWindow.isDestroyed()) createWindow();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
@@ -2977,6 +2977,18 @@ async function confirmAgentCloud({ kind, name, path: filePath }) {
       cancelId: 1,
       message: `An agent wants a public link for \u201c${name}\u201d`,
       detail: `${filePath}\n\nAnyone with the link can read and download it, without a Markie account. You can revoke the link later.`,
+    });
+    return { allowed: response === 0 };
+  }
+  if (kind === "invite") {
+    // Every invite, every time: it shares the document and sends real mail.
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: "question",
+      buttons: ["Share", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      message: `An agent wants to share \u201c${name}\u201d with ${email}`,
+      detail: `${filePath}\n\nThey can ${role === "editor" ? "read and edit" : "read"} it, and Markie Cloud emails them. You can remove them later in Share.`,
     });
     return { allowed: response === 0 };
   }

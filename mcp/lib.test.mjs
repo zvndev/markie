@@ -13,6 +13,7 @@ import {
   parseFormats,
   readOnlyWriteRefusal,
   checkWritableContent,
+  inviteArgs,
 } from "./lib.mjs";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, realpathSync, rmSync, existsSync } from "node:fs";
 import { INSTRUCTIONS, applyMarkieFrontMatter } from "./conventions.mjs";
@@ -1960,7 +1961,7 @@ test("MCP finds, searches, reads, writes and opens every document type, inside t
 // ---- Markie Cloud through the app's agent bridge ----
 
 import { createServer } from "node:net";
-import { findBridge, findAnyBridge, macAppBridgeDirs, askMarkie } from "./agent-client.mjs";
+import { findBridge, findAnyBridge, macAppBridgeDirs, askMarkie, callBridge } from "./agent-client.mjs";
 
 // Electron's bridge by default. The Mac app's is markie-rs.sock and
 // agent-bridge-a65.json in its own data folder, answering as "Markie".
@@ -2092,7 +2093,7 @@ test("the cloud tools reach the app with a fenced path and return its answer", a
   try {
     await client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "0" } });
     const names = (await client.request("tools/list")).result.tools.map((t) => t.name);
-    for (const n of ["markie_cloud_status", "markie_cloud_sync", "markie_cloud_public_link", "markie_cloud_revoke_public_link"]) assert.ok(names.includes(n), n);
+    for (const n of ["markie_cloud_status", "markie_cloud_sync", "markie_cloud_public_link", "markie_cloud_revoke_public_link", "markie_cloud_invite"]) assert.ok(names.includes(n), n);
     const doc = pjoin(home, "Documents", "Markie", "plan.md");
     mkdirSync(pdirname(doc), { recursive: true });
     writeFileSync(doc, "# Plan\n");
@@ -2111,6 +2112,94 @@ test("the cloud tools reach the app with a fenced path and return its answer", a
     client.close();
     server.close();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// markie_cloud_invite sends real mail, so every address here is the SES
+// simulator's, which delivers nowhere.
+const SIM = "success@simulator.amazonses.com";
+
+test("inviteArgs takes one address and only the viewer or editor role", () => {
+  assert.deepEqual(inviteArgs({ email: `  ${SIM.toUpperCase()} `, role: "editor" }), { ok: true, email: SIM, role: "editor" });
+  assert.deepEqual(inviteArgs({ email: SIM, role: "viewer" }), { ok: true, email: SIM, role: "viewer" });
+  for (const email of [undefined, null, 5, "", "  ", "nobody", "a@b", "a b@example.com", `${SIM},bounce@simulator.amazonses.com`, `${SIM};x@y.z`, `${"x".repeat(250)}@a.co`]) {
+    const r = inviteArgs({ email, role: "viewer" });
+    assert.equal(r.ok, false, String(email));
+    assert.match(r.error, /one email address/);
+  }
+  for (const role of [undefined, "owner", "Owner", "Editor", "admin", "", true]) {
+    const r = inviteArgs({ email: SIM, role });
+    assert.equal(r.ok, false, String(role));
+    assert.match(r.error, /"viewer".*"editor"/);
+  }
+});
+
+test("markie_cloud_invite asks the app with a fenced path, a clean address and the role, and returns its answer", async () => {
+  const home = realpathSync(mkdtempSync(pjoin(tmpdir(), "mcpi-")));
+  const doc = pjoin(home, "Documents", "Markie", "plan.md");
+  const local = pjoin(home, "Documents", "Markie", "local.md");
+  const { server, seen } = await fakeBridge(pjoin(home, ".markie"), (req) =>
+    req.params.path === local
+      ? { ok: false, error: "local.md is not in Markie Cloud yet. Sync it first with markie_cloud_sync, then invite." }
+      : { ok: true, result: { privateLink: "https://markiedocs.com/d/doc-1", invited: { email: req.params.email, role: req.params.role, status: "invited" } } }
+  );
+  const client = startMcpClient(home);
+  try {
+    await client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+    const tool = (await client.request("tools/list")).result.tools.find((t) => t.name === "markie_cloud_invite");
+    assert.ok(tool, "markie_cloud_invite is listed");
+    assert.deepEqual(tool.inputSchema.required, ["path", "email", "role"]);
+    assert.deepEqual(tool.inputSchema.properties.role.enum, ["viewer", "editor"]);
+    assert.match(tool.description, /confirm every invite/);
+    assert.match(tool.description, /markie_cloud_sync first/);
+    mkdirSync(pdirname(doc), { recursive: true });
+    writeFileSync(doc, "# Plan\n");
+    writeFileSync(local, "# Local\n");
+
+    // Success: the app gets exactly the path, the lowercased address and the role.
+    const ok = await client.callTool("markie_cloud_invite", { path: "~/Documents/Markie/plan.md", email: ` ${SIM.toUpperCase()}`, role: "editor" });
+    assert.equal(ok.result.isError, undefined);
+    assert.deepEqual(JSON.parse(ok.result.content[0].text).invited, { email: SIM, role: "editor", status: "invited" });
+    assert.deepEqual(seen[0], { token: "tok", method: "cloud_invite", params: { path: doc, email: SIM, role: "editor" } });
+
+    // Not synced: the app's refusal reaches the agent, naming the sync tool.
+    const notSynced = await client.callTool("markie_cloud_invite", { path: local, email: SIM, role: "viewer" });
+    assert.equal(notSynced.result.isError, true);
+    assert.match(notSynced.result.content[0].text, /not in Markie Cloud yet\. Sync it first with markie_cloud_sync/);
+    assert.equal(seen.length, 2);
+
+    // A bad address, a bad role and a path outside the fence never reach the app.
+    const badEmail = await client.callTool("markie_cloud_invite", { path: doc, email: "not an email", role: "viewer" });
+    assert.equal(badEmail.result.isError, true);
+    assert.match(badEmail.result.content[0].text, /one email address/);
+    const badRole = await client.callTool("markie_cloud_invite", { path: doc, email: SIM, role: "owner" });
+    assert.equal(badRole.result.isError, true);
+    assert.match(badRole.result.content[0].text, /"viewer" \(can read\) or "editor"/);
+    const fenced = await client.callTool("markie_cloud_invite", { path: "/etc/hosts", email: SIM, role: "viewer" });
+    assert.equal(fenced.result.isError, true);
+    assert.equal(seen.length, 2);
+  } finally {
+    client.close();
+    server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("markie_cloud_invite says Markie isn't running when no app answers", async () => {
+  // Never launches anything here: a test must not open the real app.
+  await assert.rejects(
+    askMarkie("cloud_invite", { path: "/p", email: SIM, role: "viewer" }, { find: async () => null, launch: () => false }),
+    /Markie isn't running\. Open the Markie app, sign in to Markie Cloud, and try again\./
+  );
+  // An advertised socket whose app has gone away says the same.
+  const dir = realpathSync(mkdtempSync(pjoin(tmpdir(), "mcpd-")));
+  try {
+    await assert.rejects(
+      callBridge({ socket: pjoin(dir, "gone.sock"), token: "tok" }, "cloud_invite", { path: "/p", email: SIM, role: "viewer" }, { timeoutMs: 2000 }),
+      /Markie isn't running/
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

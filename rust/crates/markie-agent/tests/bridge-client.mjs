@@ -20,7 +20,7 @@ assert.equal(guardPath(p, scratch, { formats: ["markdown"] }).ok, true);
 const call = (info, method, params) => callBridge(info, method, params, { timeoutMs: 3000 });
 assert.equal((await askMarkie("cloud_status", { path: p }, { find: () => findBridge({ dir }), call, launch: () => false })).method, "cloud_status");
 assert.equal((await call(info, "cloud_sync", { path: p })).method, "cloud_sync");
-for (const method of ["cloud_public_link", "cloud_revoke_public_link", "history_note_write", "open_in_markie"]) {
+for (const method of ["cloud_public_link", "cloud_revoke_public_link", "cloud_invite", "history_note_write", "open_in_markie"]) {
   assert.equal((await call(info, method, { path: p })).method, method);
 }
 for (const method of ["comments_list", "comments_add", "comments_reply", "comments_resolve"]) {

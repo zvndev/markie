@@ -4,7 +4,7 @@ use crate::{MAX_SYNC_BYTES, Reply, guarded_path, sanitize_agent};
 use markie_cloud::client::seg;
 use markie_cloud::docs::{DocsClient, PutDoc, Role};
 use markie_cloud::origin::doc_link_origin;
-use markie_cloud::sharing::SharesClient;
+use markie_cloud::sharing::{AddStatus, SharesClient};
 use markie_cloud::sync::{
     PushResult, SyncRecord, SyncState, after_put, hash_content, plan_push, plan_sync_on,
 };
@@ -245,6 +245,104 @@ pub async fn revoke_public(client: &CloudClient, doc: &Document, record: &SyncRe
         .await
         .map_err(share_error)?;
     Ok(link_result(doc, record, None))
+}
+
+/// The person and role an agent asked to share with, checked before anyone is
+/// asked. The address rule is the share dialog's (share-dialog.tsx EMAIL_RE),
+/// lowercased and trimmed as the server does; the role is viewer or editor,
+/// never owner. Matches `inviteArgs` in mcp/lib.mjs and agent-cloud.js.
+pub fn invite_request(params: &Value) -> Result<(String, Role), String> {
+    let email = params["email"].as_str().unwrap_or_default().trim().to_lowercase();
+    let valid = |part: &str| {
+        !part.is_empty()
+            && !part
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '@' | ',' | ';'))
+    };
+    let shaped = email.len() <= 254
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            valid(local)
+                && domain
+                    .rsplit_once('.')
+                    .is_some_and(|(host, tld)| valid(host) && valid(tld))
+        });
+    if !shaped {
+        return Err(INVITE_EMAIL.into());
+    }
+    let role = match params["role"].as_str() {
+        Some("viewer") => Role::Viewer,
+        Some("editor") => Role::Editor,
+        _ => return Err(INVITE_ROLE.into()),
+    };
+    Ok((email, role))
+}
+
+pub const INVITE_EMAIL: &str = "Give one email address, like name@example.com.";
+pub const INVITE_ROLE: &str = "role must be \"viewer\" (can read) or \"editor\" (can edit).";
+pub const INVITE_DECLINED: &str = "The user declined to share this file.";
+
+impl Document {
+    /// An invite needs the document in Cloud already, and never syncs it.
+    pub fn linked_for_invite<'a>(&self, record: &'a SyncRecord) -> Result<&'a str, String> {
+        record.cloud_doc_id.as_deref().ok_or_else(|| {
+            format!(
+                "{} is not in Markie Cloud yet. Sync it first with markie_cloud_sync, then invite.",
+                self.name
+            )
+        })
+    }
+}
+
+/// Call only after native confirmation of this particular invite. Shares
+/// through the Share dialog's route, `POST /api/docs/:id/shares`.
+pub async fn invite(
+    client: &CloudClient,
+    doc: &Document,
+    record: &SyncRecord,
+    email: &str,
+    role: Role,
+) -> Reply {
+    let id = doc.linked_for_invite(record)?;
+    let status = SharesClient::new(client)
+        .add(id, email, role)
+        .await
+        .map_err(invite_error)?;
+    let mut value = doc.describe(record);
+    value["invited"] = json!({
+        "email": email,
+        "role": role,
+        "status": match status {
+            AddStatus::Member => "member",
+            AddStatus::Invited => "invited",
+            AddStatus::Requested => "requested",
+        },
+    });
+    Ok(value)
+}
+
+fn invite_error(error: CloudError) -> String {
+    match error {
+        CloudError::NotSignedIn | CloudError::Status { status: 401, .. } => SIGN_IN.into(),
+        CloudError::Status { status: 403, .. } => {
+            "Only the owner of this document can share it.".into()
+        }
+        CloudError::Status {
+            status: 400,
+            message: Some(m),
+            ..
+        } if m == "That's you" => {
+            "That is the user's own address. They already have this document.".into()
+        }
+        CloudError::Status {
+            status: 429,
+            message,
+            ..
+        } => message.unwrap_or_else(|| "Too many invitations right now. Try again later.".into()),
+        CloudError::Unreadable => "Markie Cloud did not say whether the invite went out.".into(),
+        CloudError::Offline => "Markie Cloud could not be reached.".into(),
+        CloudError::Status { status, .. } => format!("Markie Cloud refused ({status})."),
+        other => other.to_string(),
+    }
 }
 
 fn share_error(error: CloudError) -> String {

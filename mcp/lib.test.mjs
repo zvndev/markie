@@ -1703,12 +1703,21 @@ test("the MCP format table stays in sync with the app's device index", async () 
   const { createRequire } = await import("node:module");
   const mdindex = createRequire(import.meta.url)("../electron/mdindex.js");
   const docText = createRequire(import.meta.url)("./doc-text.cjs");
-  assert.equal(docText.DOC_RE.source, mdindex.DOC_RE.source, "DOC_RE drifted from electron/mdindex.js");
+  assert.equal(docText.DOC_EXT_RE.source, mdindex.DOC_EXT_RE.source, "DOC_EXT_RE drifted from electron/mdindex.js");
   for (const ext of Object.keys(docText.FORMAT_BY_EXT)) {
     for (const name of [`a.${ext}`, `A.${ext.toUpperCase()}`]) {
       assert.equal(docText.formatOf(name), mdindex.formatOf(name), `formatOf(${name}) drifted`);
+      assert.equal(docText.DOC_RE.test(name), mdindex.DOC_RE.test(name), `DOC_RE(${name}) drifted`);
     }
   }
+  // Bare names: README and LICENSE are text in both, anything else is not.
+  for (const name of ["README", "readme", "LICENSE", "/repo/License", "README.md", "Makefile", "COPYING", ".readme"]) {
+    assert.equal(docText.formatOf(name), mdindex.formatOf(name), `formatOf(${name}) drifted`);
+    assert.equal(docText.DOC_RE.test(name), mdindex.DOC_RE.test(name), `DOC_RE(${name}) drifted`);
+  }
+  assert.equal(docText.formatOf("README"), "text");
+  assert.equal(docText.formatOf("Cargo.toml"), "text");
+  assert.equal(docText.formatOf("data.tsv"), "csv");
   assert.equal(docText.formatOf("notes.pdf"), null);
   assert.equal(docText.formatOf("Makefile"), null);
   assert.equal(docText.formatOf("a.constructor"), null);

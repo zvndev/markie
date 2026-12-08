@@ -33,19 +33,25 @@ const fsp = fs.promises;
 const FORMAT_BY_EXT = Object.freeze({
   md: "markdown", markdown: "markdown", mdx: "markdown",
   wd: "darkmown",
-  txt: "text", text: "text", log: "text", csv: "csv",
+  txt: "text", text: "text", log: "text", csv: "csv", tsv: "csv",
+  ini: "text", cfg: "text", toml: "text",
   json: "json", yaml: "yaml", yml: "yaml", xml: "xml",
   docx: "docx", doc: "doc", rtf: "rtf", html: "html", htm: "html", odt: "odt",
 });
+// A file with no extension at all is indexed only under one of these names,
+// matched whole and ignoring case. They are plain text, never Markdown.
+const BARE_TEXT_NAMES = new Set(["readme", "license"]);
 // Format ids in the order an agent is told about them.
 const DOCUMENT_FORMATS = Object.freeze(["markdown", "darkmown", "text", "csv", "json", "yaml", "xml", "html", "docx", "odt", "rtf", "doc"]);
-const DOC_RE = /\.(?:md|markdown|mdx|wd|txt|text|log|csv|json|ya?ml|xml|docx|doc|rtf|html?|odt)$/i;
+const DOC_EXT_RE = /\.(?:md|markdown|mdx|wd|txt|text|log|csv|tsv|ini|cfg|toml|json|ya?ml|xml|docx|doc|rtf|html?|odt)$/i;
+// Takes a name or a whole path, like electron/mdindex.js's DOC_RE.
+const DOC_RE = { test: (value) => DOC_EXT_RE.test(String(value ?? "")) || formatOf(value) === "text" };
 
 /** The format id for a file name or path, or null when Markie does not index it. */
 function formatOf(name) {
   const base = String(name || "").replace(/\\/g, "/").split("/").pop() || "";
   const dot = base.lastIndexOf(".");
-  if (dot < 0) return null;
+  if (dot < 0) return BARE_TEXT_NAMES.has(base.toLowerCase()) ? "text" : null;
   const ext = base.slice(dot + 1).toLowerCase();
   return Object.hasOwn(FORMAT_BY_EXT, ext) ? FORMAT_BY_EXT[ext] : null;
 }
@@ -413,6 +419,6 @@ async function searchDocuments(rows, query, {
 module.exports = {
   TEXT_FORMATS, textFromBytes, extractSearchText, searchDocuments, createTextCache, excerpt,
   rtfText, docxText, odtText, htmlText, zipPart,
-  FORMAT_BY_EXT, DOCUMENT_FORMATS, DOC_RE, EXTRACTED_FORMATS, formatOf, extensionsFor,
+  FORMAT_BY_EXT, DOCUMENT_FORMATS, DOC_RE, DOC_EXT_RE, EXTRACTED_FORMATS, formatOf, extensionsFor,
   decodeText, byteLimit, MAX_TEXT_BYTES, MAX_TEXT_CHARS,
 };

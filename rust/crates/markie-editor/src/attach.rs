@@ -35,6 +35,8 @@ fn ext_of(name: &str) -> Option<String> {
 
 pub fn opens_as_document(name: &str) -> bool {
     ext_of(name).is_some_and(|e| OPENS_AS_DOCUMENT.contains(&e.as_str()))
+        // Settings files and a bare README or LICENSE open as plain text too.
+        || markie_core::formats::is_plain_text_alias(name)
 }
 
 fn normalize(p: &str) -> String {
@@ -122,6 +124,12 @@ mod tests {
         assert_eq!(z, Attachment { kind: AttachmentKind::File, href: "/e/archive.zip".into(), label: "archive.zip".into() });
         assert!(opens_as_document("Notes.MD"));
         assert!(!opens_as_document("pic.png"));
+        for name in ["README", "readme", "LICENSE", "LICENSE.txt", "app.ini", "setup.cfg", "Cargo.TOML"] {
+            assert!(opens_as_document(name), "{name}");
+        }
+        for name in ["Makefile", "COPYING", "README.zip"] {
+            assert!(!opens_as_document(name), "{name}");
+        }
     }
 
     #[test]

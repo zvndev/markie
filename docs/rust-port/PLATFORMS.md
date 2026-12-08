@@ -1,6 +1,6 @@
 # Markie platforms plan
 
-Written 2026-11-24, after Kirby set the platform map. Estimates are agent time, with the gates that only Kirby can clear named.
+Written 2026-11-24, after Kirby set the platform map. Updated 2026-11-28 with his call on the phone apps (section 6). Estimates are agent time, with the gates that only Kirby can clear named.
 
 ## The map
 
@@ -10,8 +10,8 @@ Written 2026-11-24, after Kirby set the platform map. Estimates are agent time, 
 | Windows | Electron Markie | Shipping. Signed with Azure Trusted Signing, NSIS installer, its own feed |
 | Linux | Electron Markie | Shipping (AppImage and .deb). Not in Kirby's note; assumed to stay on Electron |
 | Web | The hosted app at markiedocs.com | Shipping |
-| iPhone and iPad | Markie Docs (Capacitor) | 0.4.0 code done. No signed build yet; waits on store steps. iPad runs the phone layout stretched |
-| Android phones and tablets | Markie Docs (Capacitor) | 0.4.0 code done. No signed bundle yet, nothing on Play. Tablets get the phone layout |
+| iPhone and iPad | Markie Docs (Capacitor) today. Native SwiftUI on the Rust core is planned (section 6) | 0.4.0 code done. No signed build yet; waits on store steps. iPad runs the phone layout stretched |
+| Android phones and tablets | Markie Docs (Capacitor) today. Native Kotlin on the Rust core is planned (section 6) | 0.4.0 code done. No signed bundle yet, nothing on Play. Tablets get the phone layout |
 
 ## 1. Mac: Rust takes over
 
@@ -40,6 +40,8 @@ The server deploy these needed went out today (markie-api `f6bba2b7d689`).
 Agent time once the gates clear: under a day to upload, check on devices and fix anything found.
 
 ## 3. Tablets: a real iPad and Android tablet layout
+
+> Superseded 2026-11-28 by section 6: tablets get the native apps, not a Capacitor layout. Kept for its list of what a tablet layout needs.
 
 Today a tablet shows the phone screens, stretched. A tablet layout means:
 
@@ -79,14 +81,26 @@ Timing: the full port is best started after the Mac cutover, so it ports a settl
 
 ## 5. iPad on Rust: possible, needs a spike
 
+> Superseded 2026-11-28 by section 6: the iPad gets a SwiftUI app on the Rust core, not the GPUI desktop UI.
+
 Zed's GPUI has an iOS backend (`gpui_ios`: windows, touch events, keyboard text input), and the GPUI build Markie RS uses already ships it. It is young, about 3,600 lines, and not proven in an App Store app. There is no Android backend, so Android tablets would stay on the mobile app.
 
 Unknowns a 1 to 2 day spike answers: launching Markie RS on the iPad simulator, text input with autocorrect and selection handles, scrolling feel, the Files app and sandboxed documents, and how much of the desktop UI needs touch-sized targets and no-hover menus.
 
+## 6. Phones and tablets: native apps on the Rust core (decided 2026-11-28, snoozed)
+
+Kirby's call: the phone app becomes fully featured and is rebuilt natively, SwiftUI on iPhone and iPad and Kotlin on Android, on the same Rust core as the Mac app (`markie-core`, `markie-rich`, `markie-office` and the rest), through a Swift and Kotlin bridge. That makes the Rust crates the one engine behind every Markie except the web and Electron.
+
+Why: Capacitor was chosen on 2026-10-25 to reuse Electron's web code, when the desktop app was still Electron. It gives a web view feel, and only JavaScript errors can be crash-reported. Native gives the full feel, editing and offline work, and native crash reports once Little Friend ships them (ENG-7827).
+
+Still needs a web view: Darkmown, because it runs JavaScript.
+
+Status: snoozed by Kirby until 2026-11-29. Not scoped yet. The next step is a phase-by-phase scope in agent time.
+
 ## Recommended order
 
 1. Now: the Mac Rust super-nightly (running).
-2. Now, in parallel: the tablet layout. It's pure agent work.
+2. When Kirby picks it back up: scope the native phone and tablet apps (section 6).
 3. When Kirby clears the store steps: ship the phones to TestFlight and Play internal testing.
 4. After the Mac dogfood week: the public Mac cutover.
 5. Then the Windows spike, then the Windows port.
@@ -96,6 +110,6 @@ Unknowns a 1 to 2 day spike answers: launching Markie RS on the iPad simulator, 
 | Question | Recommendation |
 |---|---|
 | Does Linux stay on Electron with Windows? | Yes. It ships today and nobody has asked for more |
-| Start the tablet layout now? | Yes |
+| Does Capacitor 0.4.0 still go to TestFlight and Play internal testing before the native apps? | Open. It is built, so internal testing costs under a day once the store steps clear |
 | Run the Windows spike now, or after the Mac cutover? | After the cutover, unless you want the number sooner. It costs 1 to 2 days |
 | Do you have a Windows PC for checks? | If not, a cloud Windows VM |

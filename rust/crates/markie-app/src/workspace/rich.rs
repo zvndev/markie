@@ -166,12 +166,14 @@ impl Workspace {
 
     /// Like Electron's open-local-file handler, apply the workspace's
     /// grants before handing a passive file to the OS default app.
-    fn open_rich_link(&mut self, href: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_rich_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
         use markie_core::links::LinkClick;
         let dir = self.doc.as_ref().filter(|d| !d.untitled).and_then(|d| d.path.parent());
         let roots = self.registry.as_ref().and_then(|r| r.roots().ok()).unwrap_or_default();
         match self.file_grants.classify(href, dir, &roots) {
             LinkClick::Open(path) => cx.open_with_system(&path),
+            // A settings file or a bare README opens here as plain text.
+            LinkClick::OpenInMarkie(path) => self.open_path(&path, window, cx),
             // Programs and installers are shown in Finder, not run, and the
             // page says so (`openAsLocalFile`).
             LinkClick::Reveal(path) => {

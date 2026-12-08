@@ -216,6 +216,13 @@ describe("bounded opaque native document grants", () => {
     expect(fs.readFileSync(target)).toEqual(original);
     expect(api.grantDroppedFile(1, target)).toEqual({ ok: true, value: true });
   });
+  it("offers Save As for a bare README without an empty extension filter", async () => {
+    const target = path.join(fixture(), "README"), seen: unknown[] = [];
+    const api = service(target, { dialog: { async showOpenDialog() { return { canceled: true }; }, async showSaveDialog(_window: unknown, options: { filters: unknown }) { seen.push(options.filters); return { canceled: false, filePath: target }; } } });
+    value(await api.saveAs(1, { suggestedName: "README" }));
+    value(await api.saveAs(1, { suggestedName: "Cargo.toml" }));
+    expect(seen).toEqual([[], [{ name: "Document", extensions: ["toml"] }]]);
+  });
   it.each(["Makefile", "COPYING", "README.zip", ".readme"])("keeps an unknown name %s out of native opens and drops", (name) => {
     const target = path.join(fixture(), name); fs.writeFileSync(target, "x"); const api = service(target);
     expect(findNativeDocumentLaunchFile(["Markie", target])).toBeNull();

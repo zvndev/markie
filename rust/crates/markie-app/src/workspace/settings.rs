@@ -214,9 +214,7 @@ impl Workspace {
         div()
             .child(updates)
             .child(self.link_preview_setting(t, cx))
-            // The working switch from logs.rs; absent, as in Electron, when no
-            // report address is configured.
-            .children(crate::logs::render_crash_setting(cx).map(|el| div().mb(px(20.)).child(el)))
+            .child(self.crash_report_setting(t, cx))
             // Markie Cloud and the servers added here (servers_setting.rs).
             .child(self.render_servers_setting(t, window, cx))
             .into_any_element()
@@ -420,6 +418,49 @@ impl Workspace {
                     cx.notify();
                 })),
         )
+    }
+
+    /// Crash and error reports to Little Friend (reports.rs): on unless the
+    /// user turns them off, and off at once when they do.
+    fn crash_report_setting(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let on = crate::reports::enabled();
+        let muted = t.muted_soft();
+        div()
+            .mb(px(20.))
+            .child(section_label("Crash and error reports", t).mb(px(8.)))
+            .child(
+                div()
+                    .id("crash-reports")
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.))
+                    .py(px(4.))
+                    .cursor_pointer()
+                    .child(
+                        setting_text(t).child(crate::reports::SETTING_LABEL).child(
+                            div().mt(px(2.)).text_size(px(11.)).line_height(px(18.)).text_color(muted).child(crate::reports::SETTING_DETAIL),
+                        ),
+                    )
+                    .child(checkbox(on, false, t))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        if !crate::reports::set_enabled(!on) {
+                            window.push_notification("Markie couldn\u{2019}t save that choice.", cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("crash-log-reveal")
+                    .mt(px(4.))
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(|el| el.underline())
+                    .child("Show the crash log")
+                    .on_click(|_, window, cx| crate::logs::reveal_crash_log(window, cx)),
+            )
     }
 
     fn link_preview_setting(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {

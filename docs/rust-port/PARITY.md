@@ -430,7 +430,7 @@ Some user data lives inside Chromium's own storage, not in plain files:
   - A top-level error boundary keeps the app usable; renderer errors are logged.
 - **Files:** `electron/crash-reporting.js` (124), `sentry-envelope.js` (204; raw Sentry envelope POST to `/api/<project>/envelope/`, no SDK), `crash-log.js` (`userData/markie-crash.log`), `crash-reporting.config.json` (DSN empty), `stdio-guard.js`; `src/components/error-boundary.tsx`.
 - **Compatibility:** IPC `crash-consent-get`, `crash-consent-set`, `crash-log-reveal`, `log-renderer-error`.
-- **Rust port note:** Native panic hook plus the same envelope POST and scrubbing.
+- **Rust port note:** Markie RS does not port the Sentry envelope. It sends crash and error reports to Little Friend (`rust/crates/markie-app/src/reports.rs`). They are on by default, and "Send crash and error reports" in Settings › Advanced turns them off (`crash-reports.json`, `{"disabled": true}`). A panic is written to disk by the hook and sent afterwards. A run that never quit cleanly is sent as `UncleanExit` on the next launch. Errors logged with `log_crash` go too. Only the error type, the scrubbed message, code frames, the version and the channel leave the Mac. The dev build and runs on a scratch `MARKIE_RS_DATA_DIR` send test traffic, and `MARKIE_RS_REPORTS=0` turns reports off for a scripted run.
 
 ## 28. Settings, themes and appearance [stable]
 

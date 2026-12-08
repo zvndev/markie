@@ -18,6 +18,7 @@ mod logs;
 mod menus;
 mod open_urls;
 mod perf;
+mod reports;
 mod themes;
 mod updates;
 mod watchdog;
@@ -247,6 +248,12 @@ fn main() {
     // The Mac app's first launch: bring over what Electron Markie knew, before
     // any window reads the settings. A no-op in every other build and run.
     electron_import::at_first_launch();
+    // Crash and error reports: the last run's unclean exit, this run's
+    // marker, and the reports still waiting, off the main thread. Scene mode
+    // draws a picture and exits; it has nothing to report.
+    if std::env::var_os("MARKIE_RS_SCENE").is_none() {
+        reports::start();
+    }
     // A markie-rs:// link in argv (Windows and Linux hand links over this
     // way) waits for the window; everything else is a file to open.
     let mut launch_links: Vec<String> = args.iter().filter(|a| a.starts_with(deeplinks::SCHEME)).cloned().collect();
@@ -305,8 +312,15 @@ fn main() {
             menus::bind_app_actions(cx);
             cx.on_action(|_: &Quit, cx| {
                 instance::release(&markie_core::paths::data_dir());
+                reports::mark_clean_exit();
                 cx.quit()
             });
+            // Every other way to a clean quit (the Dock, logging out).
+            cx.on_app_quit(|_| {
+                reports::mark_clean_exit();
+                async {}
+            })
+            .detach();
             if in_scene {
                 // No Dock icon, no menu bar, never the active app.
                 cx.set_activation_policy(ActivationPolicy::Accessory);

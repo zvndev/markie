@@ -261,6 +261,14 @@ pub(super) fn entries(
     out
 }
 
+/// Who shared a document with this account, as its own listing named them:
+/// their name, or their email when they set no name. The search matches it
+/// so a person finds what they were given. The shared-by-me list carries only
+/// counts, so the people on this account's own documents are not here.
+fn owner_of(e: &Entry) -> Option<&str> {
+    e.doc.as_ref().filter(|d| e.source == Source::WithMe && d.shared).and_then(|d| d.shared_by.as_deref())
+}
+
 /// `queryLibraryDocuments`: the text and type filters, then the order.
 pub(super) fn query(rows: Vec<Entry>, q: &Query) -> Vec<Entry> {
     let words: Vec<String> = q.search.trim().to_lowercase().split_whitespace().map(str::to_string).collect();
@@ -268,7 +276,11 @@ pub(super) fn query(rows: Vec<Entry>, q: &Query) -> Vec<Entry> {
         .into_iter()
         .filter(|e| q.format.is_none_or(|f| format_of(&e.name) == f))
         .filter(|e| {
-            let fields = [e.name.to_lowercase(), e.path.as_ref().map(|p| p.display().to_string().to_lowercase()).unwrap_or_default()];
+            let fields = [
+                e.name.to_lowercase(),
+                e.path.as_ref().map(|p| p.display().to_string().to_lowercase()).unwrap_or_default(),
+                owner_of(e).map(str::to_lowercase).unwrap_or_default(),
+            ];
             words.iter().all(|w| fields.iter().any(|f| f.contains(w)))
         })
         .collect();
@@ -1575,6 +1587,25 @@ mod tests {
         assert_eq!(names(Query { search: "rep DOCX".into(), ..Default::default() }), ["report.docx"]);
         assert!(Query { sort: Sort::Recent, ..Default::default() }.active());
         assert!(!Query::default().active());
+    }
+
+    #[test]
+    fn the_search_finds_a_shared_document_by_who_shared_it() {
+        let mut by_name = doc("g", "budget.md", "2026-11-22T10:00:00Z", true);
+        by_name.shared_by = Some("Grace Hopper".into());
+        let mut by_email = doc("a", "roadmap.md", "2026-11-21T10:00:00Z", true);
+        by_email.shared_by = Some("ada@example.com".into());
+        // A stray shared_by on a document of mine is never matched.
+        let mut mine = doc("m", "plan.md", "2026-11-20T10:00:00Z", false);
+        mine.shared_by = Some("Grace Hopper".into());
+        let rows = entries(&[by_name, by_email, mine], Some(&[]), &[], |_| None, |_| None, None);
+        let names = |search: &str| query(rows.clone(), &Query { search: search.into(), ..Default::default() }).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names("grace"), ["budget.md"]);
+        assert_eq!(names("HOPPER budget"), ["budget.md"]);
+        assert_eq!(names("Ada@Example.COM"), ["roadmap.md"]);
+        assert_eq!(names("example.com"), ["roadmap.md"]);
+        assert!(names("linus").is_empty());
+        assert!(names("grace roadmap").is_empty());
     }
 
     #[test]

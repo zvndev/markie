@@ -112,6 +112,13 @@ describe("what still opens instead of attaching", () => {
     expect(opensAsDocument("README.MARKDOWN")).toBe(true);
   });
 
+  it("opens settings files and a bare README or LICENSE instead of attaching them", () => {
+    for (const name of ["README", "readme", "LICENSE", "LICENSE.txt", "app.ini", "setup.cfg", "Cargo.TOML", "/repo/README"]) {
+      expect(opensAsDocument(name), name).toBe(true);
+    }
+    for (const name of ["Makefile", "COPYING", "README.zip", "my-readme"]) expect(opensAsDocument(name), name).toBe(false);
+  });
+
   it("treats everything else as an attachment", () => {
     expect(opensAsDocument("shot.png")).toBe(false);
     expect(opensAsDocument("spec.pdf")).toBe(false);

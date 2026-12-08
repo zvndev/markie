@@ -100,9 +100,12 @@ export function attachmentContent(attachment: Attachment): Record<string, unknow
 // attachment. Mirrors OPENABLE in electron/file-grants.js, which is the side
 // that actually enforces it.
 const OPENS_AS_DOCUMENT = /\.(md|markdown|mdx|txt|text|log|csv)$/i;
+// Plain text that opens through the byte-preserving document engine instead
+// (electron/document-files.cjs): settings files and a bare README or LICENSE.
+const OPENS_AS_PLAIN_TEXT = /(?:\.(?:ini|cfg|toml)|(?:^|[\\/])(?:readme|license))$/i;
 
 export function opensAsDocument(name: string): boolean {
-  return OPENS_AS_DOCUMENT.test(name);
+  return OPENS_AS_DOCUMENT.test(name) || OPENS_AS_PLAIN_TEXT.test(name);
 }
 
 // Image and link targets in a markdown document, both `![a](x)` and `[a](x)`,

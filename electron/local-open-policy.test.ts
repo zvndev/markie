@@ -14,6 +14,17 @@ describe("what a document link may launch", () => {
     }
   });
 
+  it("opens settings files and a bare README or LICENSE in Markie, never in another app", () => {
+    for (const file of ["/w/README", "/w/readme", "/w/LICENSE", "/w/app.ini", "/w/setup.cfg", "/w/Cargo.toml"]) {
+      expect(localOpenAction(file, false), file).toBe("markie");
+    }
+    expect(localOpenAction("/w/README.md", false)).toBe("open");
+    expect(localOpenAction("/w/LICENSE.txt", false)).toBe("open");
+    // An unknown bare name may be a program: still shown, never run.
+    expect(localOpenAction("/w/Makefile", false)).toBe("reveal");
+    expect(localOpenAction("/w/README", true)).toBe("open");
+  });
+
   it("opens a plain folder but only reveals a bundle", () => {
     expect(localOpenAction("/w/assets", true)).toBe("open");
     expect(localOpenAction("/w/Evil.app", true)).toBe("reveal");

@@ -16,6 +16,18 @@ describe("ordinary Library presentation queries", () => {
     expect(matchesLibraryDocument({ key: "empty", name: "", format: "other" }, query({ search: "x" }))).toBe(false);
   });
 
+  it("finds a document by the people the listing named on it, by name or email, in any case", () => {
+    const byName: LibraryDocumentMetadata = { key: "cloud:a", name: "Plan.md", format: "markdown", people: ["Grace Hopper"] };
+    const byEmail: LibraryDocumentMetadata = { key: "cloud:b", name: "Notes.md", format: "markdown", people: ["ada@example.com"] };
+    expect(matchesLibraryDocument(byName, query({ search: "grace" }))).toBe(true);
+    expect(matchesLibraryDocument(byName, query({ search: "HOPPER plan" }))).toBe(true);
+    expect(matchesLibraryDocument(byEmail, query({ search: "ADA@EXAMPLE.COM" }))).toBe(true);
+    expect(matchesLibraryDocument(byEmail, query({ search: "example.com" }))).toBe(true);
+    expect(matchesLibraryDocument(byName, query({ search: "ada" }))).toBe(false);
+    expect(matchesLibraryDocument(byEmail, query({ search: "grace" }))).toBe(false);
+    expect(matchesLibraryDocument({ ...byName, people: [] }, query({ search: "grace" }))).toBe(false);
+  });
+
   it("filters exact kind, not matching substrings in names or content", () => {
     expect(matchesLibraryDocument(base, query({ format: "doc" }))).toBe(false);
     expect(matchesLibraryDocument(base, query({ format: "docx" }))).toBe(true);

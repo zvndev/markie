@@ -8,8 +8,19 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-08
+
+Every platform: Apple Silicon Macs, Intel Macs, Windows and Linux.
+
 ### Added
 
+- **Settings files and READMEs open as plain text.** `.ini`, `.cfg` and
+  `.toml` files, and a `README` or `LICENSE` file with no extension, open in
+  Markie from File > Open, a drop, Browse or a link in a document. Saving
+  keeps their encoding and line endings exactly as they were. `README.md`
+  still opens as Markdown, and Markie never becomes their default app.
+- **Find a Cloud document by who shared it.** On the Cloud page, type the
+  name of the person who shared a document with you to find it.
 - **Agents can share a Cloud document with a person.** The Markie MCP has a
   new tool, `markie_cloud_invite`, that shares a file already in Markie Cloud
   with someone by email, as a viewer or an editor. Markie asks you to confirm
@@ -17,11 +28,11 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Crash and error reports
 
-- **Markie now tells us when it crashes.** The desktop and phone apps send a
-  short report when they crash or hit an error: the error, where in Markie's
-  own code it happened, the app version and your system. Never your
-  documents, their names or paths, or your account. To stop it, switch off
-  "Send crash and error reports" in Settings. Markie on the web sends nothing.
+- **Markie now tells us when it crashes.** The desktop apps send a short
+  report when they crash or hit an error: the error, where in Markie's own
+  code it happened, the app version and your system. Never your documents,
+  their names or paths, or your account. To stop it, switch off "Send crash
+  and error reports" in Settings. Markie on the web sends nothing.
 
 ### Fixed
 
@@ -29,6 +40,11 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   up with the Markie plugin said "Markie isn't running" when asked to put a
   document in Markie Cloud, even with Markie open. They now reach the app.
   Agents set up from Markie's Agents dialog were not affected.
+- **Tab-separated files open as a table on Intel Macs, Windows and Linux.**
+  A `.tsv` file opened from File > Open or Browse now shows as a table, as a
+  `.csv` does.
+- **A link to a README or settings file opens it in Markie.** Before, Markie
+  showed the file in Finder or Explorer instead.
 
 ## [0.10.2] - 2026-12-07
 
@@ -1150,7 +1166,8 @@ Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
 - Desktop navigation made dependable across platforms, and Windows installers
   carry the correct native modules.
 
-[Unreleased]: https://github.com/zvndev/markie/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/zvndev/markie/compare/v0.10.3...HEAD
+[0.10.3]: https://github.com/zvndev/markie/compare/v0.10.0...v0.10.3
 [0.10.2]: https://github.com/zvndev/markie/releases/tag/v0.10.2
 [0.10.1]: https://github.com/zvndev/markie/releases/tag/v0.10.1
 [0.10.0]: https://github.com/zvndev/markie/compare/v0.9.7...v0.10.0

@@ -145,6 +145,11 @@ impl Workspace {
                     if matches!(method, "cloud_public_link" | "cloud_revoke_public_link") {
                         doc.linked(&record)?;
                     }
+                    if method == "cloud_invite" {
+                        // Before anyone is asked, and never a sync.
+                        cloud::invite_request(&req.params)?;
+                        doc.linked_for_invite(&record)?;
+                    }
                     if self.agents.busy {
                         return Err("Another agent Cloud request is in progress. Try again.".into());
                     }
@@ -475,6 +480,42 @@ async fn cloud_request(
                 Err(_) => failure("Markie Cloud request stopped."),
             }
         }
+        "cloud_invite" => {
+            // Every invite, every time: it shares the document and sends
+            // real mail. Electron asks with type "question" (Share, Cancel).
+            let (email, role) = match cloud::invite_request(&request.params) {
+                Ok(asked) => asked,
+                Err(e) => return (None, Err(e)),
+            };
+            let message = format!("An agent wants to share “{}” with {email}", doc.name);
+            let detail = format!(
+                "{}\n\nThey can {} it, and Markie Cloud emails them. You can remove them later in Share.",
+                doc.path.display(),
+                if role == markie_cloud::docs::Role::Editor { "read and edit" } else { "read" }
+            );
+            let Ok(answer) = cx.update(|window, cx| {
+                crate::open_urls::bring_to_front(window, cx);
+                window.prompt(
+                    PromptLevel::Info,
+                    &message,
+                    Some(&detail),
+                    &[PromptButton::cancel("Cancel"), PromptButton::new("Share")],
+                    cx,
+                )
+            }) else {
+                return failure("Markie RS closed.");
+            };
+            if answer.await.ok() != Some(1) {
+                return failure(cloud::INVITE_DECLINED);
+            }
+            (
+                None,
+                runtime
+                    .spawn(async move { cloud::invite(&client, &doc, &record, &email, role).await })
+                    .await
+                    .unwrap_or_else(stopped),
+            )
+        }
         "cloud_revoke_public_link" => (
             None,
             runtime
@@ -573,6 +614,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("markie_check_wd", "compile a Darkmown document and say what will not work"),
     ("markie_cloud_sync", "put a file in your Markie Cloud and hand back its private link"),
     ("markie_cloud_public_link", "a public link, only when you ask for one, and you confirm it"),
+    ("markie_cloud_invite", "share a Cloud file with a person by email, and you confirm it"),
     ("markie_guide", "what Markie renders and which types each tool handles"),
     ("markie_*_md", "markdown-only find, read and write, for older setups"),
 ];

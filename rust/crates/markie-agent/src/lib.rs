@@ -19,6 +19,7 @@ pub const METHODS: &[&str] = &[
     "cloud_sync",
     "cloud_public_link",
     "cloud_revoke_public_link",
+    "cloud_invite",
     "history_note_write",
     "comments_list",
     "comments_add",

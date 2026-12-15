@@ -14,7 +14,8 @@ TARGET=aarch64-apple-ios-sim
 TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 APP="$TARGET_DIR/ipad-spike/MarkieRS.app"
 BUNDLE_ID=com.zvn.markie.rs.ipadspike
-DEVICE_NAME="Markie iPad spike"
+# Each agent or person sets MARKIE_SIM_DEVICE to a simulator of its own.
+DEVICE_NAME="${MARKIE_SIM_DEVICE:-Markie iPad spike}"
 DEVICE_TYPE=com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB
 JOBS="${JOBS:-6}"
 

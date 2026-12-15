@@ -793,9 +793,12 @@ fn interactive<V: 'static>(el: Stateful<Div>, card: &DocCard, state_of: fn(&mut 
             el.on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| menu(this, &menu_id, CardEvent::Menu(ev.position), window, cx)))
         })
         .when_some(card.drag.clone(), |el, drag| {
-            el.on_drag(drag, move |d: &super::projects::DragItems, _, _, cx| {
+            let el = el.on_drag(drag, move |d: &super::projects::DragItems, _, _, cx| {
                 cx.new(|_| super::projects::DragPreview { label: d.label.clone(), count: d.items.len(), palette: p })
-            })
+            });
+            #[cfg(target_os = "ios")]
+            let el = el.external_drag_payload(super::projects::external_files);
+            el
         })
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
             let m = ev.modifiers();

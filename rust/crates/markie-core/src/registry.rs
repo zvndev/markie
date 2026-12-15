@@ -89,7 +89,12 @@ impl Registry {
             }
         }
         static RESTORED: std::sync::Once = std::sync::Once::new();
-        RESTORED.call_once(|| bookmarks::restore(self));
+        RESTORED.call_once(|| {
+            bookmarks::restore(self);
+            // A save of an outside file cut short last run is finished now
+            // that the file is reachable again.
+            crate::storage::outside::replay();
+        });
     }
 
     pub fn in_memory() -> Result<Self> {

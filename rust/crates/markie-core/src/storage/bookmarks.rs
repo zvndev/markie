@@ -64,7 +64,7 @@ pub fn all(db: &Connection) -> Result<Vec<(PathBuf, Vec<u8>)>> {
 pub const MAX_RESTORED: usize = 200;
 
 #[cfg(target_os = "ios")]
-pub use ios::{ensure, held, remember, restore};
+pub use ios::{ensure, held, refresh, remember, restore};
 
 #[cfg(target_os = "ios")]
 mod ios {
@@ -186,6 +186,26 @@ mod ios {
                 data
             };
             hold(path, Some(url), data);
+        }
+    }
+
+    /// Called after a save swapped a new file in for an outside file
+    /// (`storage::outside`). The new file has a new identity, so its bookmark
+    /// is made again, access is held through it, and the stored row is
+    /// replaced, so Recent keeps reaching it at the next launch.
+    pub fn refresh(path: &Path) {
+        let Some(data) = create(path) else { return };
+        let url = resolve(&data).map(|(url, ..)| url);
+        hold(path.to_path_buf(), url, data.clone());
+        let db = crate::paths::data_dir().join("registry.db");
+        let stored = rusqlite::Connection::open(&db).and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::from_secs(3))?;
+            Ok(conn)
+        });
+        if let Ok(conn) = stored
+            && super::get(&conn, path).ok().flatten().is_some()
+        {
+            let _ = super::store(&conn, path, &data, &crate::registry::now_iso());
         }
     }
 

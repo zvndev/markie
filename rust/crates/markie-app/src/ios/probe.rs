@@ -14,6 +14,11 @@
 //!   `notifyutil -p com.apple.BiometricKit_Sim.pearl.match`. Typing a
 //!   passphrase by touch needs iOS text input in GPUI's fields (lane C).
 //!
+//! - `sleep:<ms>`: waits before the next step, so a test can type first.
+//!   The safe-save test (`SafeSaveJTests`) then saves with
+//!   `action:markie::Save`, because a Command-S from XCUITest waits for the
+//!   app to go idle, which a paused save never lets it do.
+//!
 //! Debug builds only: a release build ignores the variable.
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AnyWindowHandle, App};
@@ -132,6 +137,11 @@ pub fn run(window: AnyWindowHandle, cx: &mut App) {
                 "keychain-write" => Some(write()),
                 "keychain-read" => Some(read()),
                 "vault-create" => Some(vault_create()),
+                s if s.starts_with("sleep:") => {
+                    let ms = s["sleep:".len()..].parse().unwrap_or(0);
+                    cx.background_executor().timer(Duration::from_millis(ms)).await;
+                    None
+                }
                 s if s.starts_with("action:") => {
                     let name = &s["action:".len()..];
                     let _ = window.update(cx, |_, window, cx| match cx.build_action(name, None) {

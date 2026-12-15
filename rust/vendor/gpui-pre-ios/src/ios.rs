@@ -9,6 +9,8 @@ mod drag_drop;
 mod picker;
 mod security_scope;
 mod test_drag_source;
+// Markie patch: the menu bar.
+mod menus;
 mod platform;
 // Markie patch: print, share and sign-in helpers for the iPad app.
 mod system;

@@ -16,6 +16,8 @@ mod instance;
 // iPad only: actions the XCUITest runner asks for (rust/ios/UITests).
 #[cfg(any(target_os = "ios", test))]
 mod ios_uitest;
+#[cfg(target_os = "ios")]
+mod ios_windows;
 mod library;
 mod logs;
 mod menus;
@@ -294,6 +296,9 @@ fn main() {
     app.on_open_urls(move |urls| {
         let _ = open_tx.unbounded_send(urls);
     });
+    // iPad: a scene iPadOS opens with no window waiting for it.
+    #[cfg(target_os = "ios")]
+    app.on_reopen(ios_windows::open_window);
     // Second launches arrive on their own thread; an empty list only raises.
     std::thread::spawn(move || {
         while let Ok(args) = second_launches.recv() {
@@ -334,6 +339,8 @@ fn main() {
             cx.bind_keys(workspace::projects_keys());
             workspace::bind_csv_keys(cx);
             menus::bind_app_actions(cx);
+            #[cfg(target_os = "ios")]
+            ios_windows::init(cx);
             cx.on_action(|_: &Quit, cx| {
                 instance::release(&markie_core::paths::data_dir());
                 reports::mark_clean_exit();

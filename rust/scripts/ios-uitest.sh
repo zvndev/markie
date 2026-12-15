@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # iPad spike: run the XCUITest steps against the installed Markie RS on the
 # headless simulator named by MARKIE_SIM_DEVICE (default "Markie iPad spike"). Screenshots land in $1.
-#   scripts/ios-uitest.sh <out-dir> [test name, e.g. test3Typing]
+#   scripts/ios-uitest.sh <out-dir> [test name, e.g. test3Typing, or Class/test]
 # MARKIE_UITEST_CLASS picks the test class (default MarkieSpikeTests), for
 # example MarkieSystemServicesTests (iPad agent E).
 set -euo pipefail
@@ -12,7 +12,8 @@ UDID="$(xcrun simctl list devices | grep -F "    $DEVICE_NAME (" | sed -n 's/.*(
 DATA="$(xcrun simctl get_app_container "$UDID" com.zvn.markie.rs.ipadspike data)"
 ONLY=()
 CLASS="${MARKIE_UITEST_CLASS:-MarkieSpikeTests}"
-if [[ -n "${2:-}" ]]; then ONLY=(-only-testing:"SpikeUITests/$CLASS/$2")
+if [[ "${2:-}" == */* ]]; then ONLY=(-only-testing:"SpikeUITests/$2")
+elif [[ -n "${2:-}" ]]; then ONLY=(-only-testing:"SpikeUITests/$CLASS/$2")
 elif [[ -n "${MARKIE_UITEST_CLASS:-}" ]]; then ONLY=(-only-testing:"SpikeUITests/$CLASS"); fi
 cd ios/UITests
 # Regenerate every run, so a newly added test file is in the project.

@@ -4,7 +4,8 @@ import XCTest
 /// the Source view. Each test opens one fixture from `ios/selection`, copied
 /// next to SPIKE_DOC in the app's Documents/Markie folder, and saves a
 /// screenshot per step to SPIKE_OUT with a `c-` prefix.
-/// Coordinates are points on a 13-inch iPad Pro in portrait.
+/// Coordinates are points on a 13-inch iPad Pro in portrait, with the title
+/// bar below the status bar (lane A), which moves the document down 32 points.
 extension MarkieSpikeTests {
     func open(_ file: String) {
         guard let doc = env["SPIKE_DOC"] else { return XCTFail("SPIKE_DOC is not set") }
@@ -53,19 +54,19 @@ extension MarkieSpikeTests {
 
     func testC1Rich() {
         open("selection.md")
-        selectionChecks("rich", word: CGPoint(x: 269, y: 248), handle: CGPoint(x: 247, y: 229),
-                        extend: CGPoint(x: 160, y: 229), paste: CGPoint(x: 914, y: 317))
+        selectionChecks("rich", word: CGPoint(x: 269, y: 280), handle: CGPoint(x: 247, y: 261),
+                        extend: CGPoint(x: 160, y: 261), paste: CGPoint(x: 914, y: 349))
     }
 
     func testC2Source() {
         open("selection.txt")
-        selectionChecks("source", focus: CGPoint(x: 600, y: 190), word: CGPoint(x: 370, y: 110),
-                        handle: CGPoint(x: 353, y: 92), extend: CGPoint(x: 182, y: 92), paste: CGPoint(x: 622, y: 190))
+        selectionChecks("source", focus: CGPoint(x: 600, y: 222), word: CGPoint(x: 370, y: 142),
+                        handle: CGPoint(x: 353, y: 124), extend: CGPoint(x: 182, y: 124), paste: CGPoint(x: 622, y: 222))
     }
 
     func testC3Word() {
         open("selection.docx")
-        selectionChecks("word", word: CGPoint(x: 343, y: 271), handle: CGPoint(x: 317, y: 252),
-                        extend: CGPoint(x: 233, y: 252), paste: CGPoint(x: 367, y: 237))
+        selectionChecks("word", word: CGPoint(x: 343, y: 303), handle: CGPoint(x: 317, y: 284),
+                        extend: CGPoint(x: 233, y: 284), paste: CGPoint(x: 367, y: 269))
     }
 }

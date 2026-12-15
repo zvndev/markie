@@ -10,12 +10,19 @@
 //! whose view hosts a CAMetalLayer.
 
 use super::events::*;
+// Markie patch: hardware keys.
+use crate::keys::{self, HeldModifiers, PressRoute};
+use objc2_foundation::NSCopying;
+use objc2_ui_kit::{UICoordinateSpace, UIKeyModifierFlags, UIPress, UIPressesEvent};
+use std::collections::HashMap;
+// Markie patch: iOS text selection.
 use super::text_input::{self, TextInputView};
 use super::text_selection::{self, EditCommand, TextGesture};
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    DispatchEventResult, DisplayId, Edges, GpuSpecs, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, ModifiersChangedEvent, Pixels, PlatformAtlas, Task,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
     TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
@@ -186,6 +193,55 @@ define_class!(
         #[unsafe(method(touchesCancelled:withEvent:))]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
             self.handle_touches(touches, event);
+        }
+
+        // Markie patch: the Metal view holds the keyboard focus when no text
+        // field does, so hardware keys and menu shortcuts reach GPUI.
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            // Presses the text input view passed on arrive here too; GPUI
+            // has already seen them.
+            let rest = if self.ivars().with_window(|window| window.text_input_view.isFirstResponder()).unwrap_or(false) {
+                Some(presses.copy())
+            } else {
+                presses_for_uikit(self.ivars(), presses, PressPhase::Began)
+            };
+            if let Some(rest) = rest {
+                unsafe { let _: () = msg_send![super(self), pressesBegan: &*rest, withEvent: event]; }
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            // Presses the text input view passed on arrive here too; GPUI
+            // has already seen them.
+            let rest = if self.ivars().with_window(|window| window.text_input_view.isFirstResponder()).unwrap_or(false) {
+                Some(presses.copy())
+            } else {
+                presses_for_uikit(self.ivars(), presses, PressPhase::Ended)
+            };
+            if let Some(rest) = rest {
+                unsafe { let _: () = msg_send![super(self), pressesEnded: &*rest, withEvent: event]; }
+            }
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            // Presses the text input view passed on arrive here too; GPUI
+            // has already seen them.
+            let rest = if self.ivars().with_window(|window| window.text_input_view.isFirstResponder()).unwrap_or(false) {
+                Some(presses.copy())
+            } else {
+                presses_for_uikit(self.ivars(), presses, PressPhase::Ended)
+            };
+            if let Some(rest) = rest {
+                unsafe { let _: () = msg_send![super(self), pressesCancelled: &*rest, withEvent: event]; }
+            }
         }
 
         #[unsafe(method(handleScroll:))]
@@ -361,6 +417,16 @@ pub(crate) struct IosWindowState {
     mouse_position: Cell<Point<Pixels>>,
     /// Current modifiers
     modifiers: Cell<Modifiers>,
+    // Markie patch: hardware keys. The GPUI handle answers `active_window`.
+    pub(super) handle: AnyWindowHandle,
+    held_modifiers: Cell<HeldModifiers>,
+    capslock: Cell<bool>,
+    /// Each key held down, by HID usage code: where its key-down went, and
+    /// the keystroke its key-up reports.
+    presses: RefCell<HashMap<isize, (PressRoute, Option<Keystroke>)>>,
+    /// The key GPUI handled that repeats while it is held.
+    key_repeat: RefCell<Option<(isize, Task<()>)>>,
+    min_size: Option<CGSize>,
     renderer: Mutex<MetalRenderer>,
     /// Markie patch: UIKit drag and drop on the Metal view (drag_drop.rs).
     drag_drop: RefCell<Option<super::drag_drop::DragDrop>>,
@@ -371,7 +437,7 @@ pub(crate) struct IosWindowState {
 impl IosWindow {
     #[allow(deprecated)] // Window construction can precede scene connection.
     pub fn new(
-        _handle: AnyWindowHandle,
+        handle: AnyWindowHandle,
         _params: WindowParams,
         platform: &Rc<IosPlatformState>,
     ) -> anyhow::Result<Self> {
@@ -386,7 +452,9 @@ impl IosWindow {
         let window_scene = window_scene.as_deref();
         let (window, screen_bounds_cg, scale) = if let Some(scene) = window_scene {
             let screen = scene.screen();
-            let bounds = screen.bounds();
+            // Markie patch: the scene's own size, which Stage Manager and
+            // Split View make smaller than the screen.
+            let bounds = scene.coordinateSpace().bounds();
             let window = UIWindow::initWithWindowScene(UIWindow::alloc(main_thread), scene);
             window.setFrame(bounds);
             (window, bounds, screen.scale())
@@ -482,6 +550,8 @@ impl IosWindow {
 
         // Make the window visible
         window.makeKeyAndVisible();
+        // Markie patch: hardware keys reach GPUI through the first responder.
+        view.becomeFirstResponder();
 
         // Create a hidden text input view for keyboard handling.
         // Uses our custom GPUITextInputView which implements UIKeyInput
@@ -497,6 +567,14 @@ impl IosWindow {
         // On the text input view, so the menu's commands come from its
         // responder chain. Its frame starts at the Metal view's origin.
         let edit_menu = text_selection::install_edit_menu(&text_input_view, main_thread);
+
+        // Markie patch: a window's minimum size bounds its scene's.
+        let min_size = _params
+            .window_min_size
+            .map(|min| CGSize::new(f32::from(min.width) as f64, f32::from(min.height) as f64));
+        if let (Some(scene), Some(min)) = (window_scene, min_size) {
+            restrict_scene_size(scene, min);
+        }
 
         let state = IosWindowState {
             platform: Rc::downgrade(platform),
@@ -536,6 +614,12 @@ impl IosWindow {
             keyboard_height: Cell::new(0.),
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
+            handle,
+            held_modifiers: Cell::new(HeldModifiers::default()),
+            capslock: Cell::new(false),
+            presses: RefCell::default(),
+            key_repeat: RefCell::default(),
+            min_size,
             renderer: Mutex::new(renderer),
             drag_drop: RefCell::new(None),
             test_drag_source: RefCell::new(None),
@@ -585,10 +669,32 @@ impl IosWindowState {
             .map(|platform| platform.foreground_executor())
     }
 
+    #[allow(deprecated)] // `effectiveGeometry` needs iOS 16.
     pub(super) fn attach_to_scene(&self, scene: &UIWindowScene) {
         self.window.setWindowScene(Some(scene));
+        // Markie patch: a window that waited for its scene takes its size.
+        self.window.setFrame(scene.coordinateSpace().bounds());
+        if let Some(min) = self.min_size {
+            restrict_scene_size(scene, min);
+        }
         self.window.makeKeyAndVisible();
+        // Markie patch: hardware keys reach GPUI through the first responder.
+        self.claim_keyboard_focus();
         self.handle_layout_change();
+    }
+
+    /// Markie patch: the scene the window is in, if any.
+    pub(super) fn window_scene(&self) -> Option<Retained<UIWindowScene>> {
+        self.window.windowScene()
+    }
+
+    /// Markie patch: the user closed this window's scene; GPUI closes the
+    /// window.
+    pub(super) fn scene_closed(&self) {
+        self.window.setHidden(true);
+        if let Some(callback) = self.close_callback.take() {
+            callback();
+        }
     }
 
     fn register_keyboard_observers(self: &Rc<Self>) {
@@ -900,6 +1006,165 @@ impl IosWindowState {
         }
     }
 
+    // Markie patch: hardware keys. UIKit delivers a hardware key to the first
+    // responder as a press. GPUI sees it first; only what GPUI leaves goes
+    // on to UIKit, so the text system inserts unhandled typing exactly once,
+    // the way the Mac backend falls back to `interpretKeyEvents`.
+
+    /// A key went down. Returns whether UIKit should also get the press.
+    pub(super) fn press_began(
+        self: &Rc<Self>,
+        code: isize,
+        characters: &str,
+        characters_ignoring_modifiers: &str,
+        flags: UIKeyModifierFlags,
+    ) -> bool {
+        self.stop_key_repeat();
+        self.update_capslock(flags);
+        let mut held = self.held_modifiers.get();
+        let changed = held.update(code, true);
+        self.held_modifiers.set(held);
+        if let Some(modifiers) = changed {
+            self.dispatch_modifiers(modifiers);
+        }
+        let modifiers = key_modifiers(flags);
+        let Some(keystroke) =
+            keys::keystroke(code, characters, characters_ignoring_modifiers, modifiers)
+        else {
+            self.presses
+                .borrow_mut()
+                .insert(code, (PressRoute::System, None));
+            return true;
+        };
+        // An input method composing marked text gets every key first.
+        let composing = self
+            .with_input_handler(|handler| handler.marked_text_range())
+            .flatten()
+            .is_some();
+        if composing {
+            self.presses
+                .borrow_mut()
+                .insert(code, (PressRoute::System, Some(keystroke)));
+            return true;
+        }
+        let event = KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let handled = self.dispatch_key_down(event.clone());
+        let route = keys::route_after_dispatch(handled);
+        self.presses
+            .borrow_mut()
+            .insert(code, (route, Some(keystroke)));
+        if route == PressRoute::Gpui {
+            self.start_key_repeat(code, event);
+        }
+        route == PressRoute::System
+    }
+
+    /// A key came up or UIKit cancelled it. Returns whether UIKit should
+    /// also get the press, which it does when it had the key-down.
+    pub(super) fn press_ended(&self, code: isize, flags: UIKeyModifierFlags) -> bool {
+        if self
+            .key_repeat
+            .borrow()
+            .as_ref()
+            .is_some_and(|(repeating, _)| *repeating == code)
+        {
+            self.stop_key_repeat();
+        }
+        self.update_capslock(flags);
+        let mut held = self.held_modifiers.get();
+        let changed = held.update(code, false);
+        self.held_modifiers.set(held);
+        if let Some(modifiers) = changed {
+            self.dispatch_modifiers(modifiers);
+        }
+        let (route, keystroke) = self
+            .presses
+            .borrow_mut()
+            .remove(&code)
+            .unwrap_or((PressRoute::System, None));
+        if let Some(keystroke) = keystroke {
+            self.input_callback.with(|callback| {
+                callback(PlatformInput::KeyUp(KeyUpEvent { keystroke }))
+            });
+        }
+        route == PressRoute::System
+    }
+
+    /// Forgets held keys when the window stops getting them, so no key
+    /// repeats and no modifier stays stuck.
+    pub(super) fn release_keys(&self) {
+        self.stop_key_repeat();
+        self.presses.borrow_mut().clear();
+        let mut held = self.held_modifiers.get();
+        let changed = held.clear();
+        self.held_modifiers.set(held);
+        if let Some(modifiers) = changed {
+            self.dispatch_modifiers(modifiers);
+        }
+    }
+
+    /// Sends a key-down to GPUI. Returns whether GPUI handled it.
+    pub(super) fn dispatch_key_down(&self, event: KeyDownEvent) -> bool {
+        self.input_callback
+            .with(|callback| !callback(PlatformInput::KeyDown(event)).propagate)
+            .unwrap_or(false)
+    }
+
+    fn dispatch_modifiers(&self, modifiers: Modifiers) {
+        self.modifiers.set(modifiers);
+        let capslock = Capslock {
+            on: self.capslock.get(),
+        };
+        self.input_callback.with(|callback| {
+            callback(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers,
+                capslock,
+            }))
+        });
+    }
+
+    fn update_capslock(&self, flags: UIKeyModifierFlags) {
+        self.capslock
+            .set(flags.contains(UIKeyModifierFlags::AlphaShift));
+    }
+
+    /// Repeats a key GPUI handled while it stays down, as AppKit does for
+    /// the Mac backend. A repeat GPUI no longer handles ends the repeat.
+    fn start_key_repeat(self: &Rc<Self>, code: isize, event: KeyDownEvent) {
+        let Some(platform) = self.platform.upgrade() else {
+            return;
+        };
+        let timers = platform.background_executor.clone();
+        let window = Rc::downgrade(self);
+        let task = platform.foreground_executor.spawn(async move {
+            timers.timer(keys::KEY_REPEAT_DELAY).await;
+            loop {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let handled = window.dispatch_key_down(KeyDownEvent {
+                    is_held: true,
+                    ..event.clone()
+                });
+                drop(window);
+                if !handled {
+                    return;
+                }
+                timers.timer(keys::KEY_REPEAT_INTERVAL).await;
+            }
+        });
+        *self.key_repeat.borrow_mut() = Some((code, task));
+    }
+
+    fn stop_key_repeat(&self) {
+        let repeat = self.key_repeat.borrow_mut().take();
+        drop(repeat);
+    }
+
     pub(super) fn request_frame(&self) {
         self.request_frame_callback.with(|callback| {
             let force_render = self.force_next_frame.replace(false);
@@ -976,6 +1241,19 @@ impl IosWindowState {
         self.notify_insets_changed();
     }
 
+    /// Markie patch: whether this window is the key window, in the scene in front.
+    pub(super) fn is_key_window(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+
+    /// Markie patch: makes the Metal view the first responder unless the
+    /// text input view is.
+    pub(super) fn claim_keyboard_focus(&self) {
+        if !self.text_input_view.isFirstResponder() && !self.view.isFirstResponder() {
+            self.view.becomeFirstResponder();
+        }
+    }
+
     pub fn show_keyboard(&self) {
         self.text_input_view.set_keyboard_visible(true);
     }
@@ -994,6 +1272,10 @@ impl IosWindowState {
     /// Notify the window when its UIKit scene becomes active or inactive.
     pub fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
+        // Markie patch: no key stays held across losing the keyboard.
+        if !is_active {
+            self.release_keys();
+        }
 
         self.active_status_callback
             .with(|callback| callback(is_active));
@@ -1055,6 +1337,65 @@ impl IosWindowState {
 
         self.resize_callback
             .with(|callback| callback(new_size, new_scale));
+    }
+}
+
+/// Markie patch: the modifiers a key press carries.
+fn key_modifiers(flags: UIKeyModifierFlags) -> Modifiers {
+    Modifiers {
+        control: flags.contains(UIKeyModifierFlags::Control),
+        alt: flags.contains(UIKeyModifierFlags::Alternate),
+        shift: flags.contains(UIKeyModifierFlags::Shift),
+        platform: flags.contains(UIKeyModifierFlags::Command),
+        function: false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PressPhase {
+    Began,
+    Ended,
+}
+
+/// Markie patch: offers each hardware key press in `presses` to the window,
+/// and returns the presses UIKit should still get, if any.
+pub(super) fn presses_for_uikit(
+    window: &WindowReference,
+    presses: &NSSet<UIPress>,
+    phase: PressPhase,
+) -> Option<Retained<NSSet<UIPress>>> {
+    let window = window.0.borrow().upgrade();
+    let main_thread = main_thread_marker()?;
+    let mut passed = Vec::new();
+    for press in presses.iter() {
+        let pass = match (&window, press.key(main_thread)) {
+            (Some(window), Some(key)) => {
+                let code = key.keyCode().0 as isize;
+                let flags = key.modifierFlags();
+                match phase {
+                    PressPhase::Began => window.press_began(
+                        code,
+                        &key.characters().to_string(),
+                        &key.charactersIgnoringModifiers().to_string(),
+                        flags,
+                    ),
+                    PressPhase::Ended => window.press_ended(code, flags),
+                }
+            }
+            _ => true,
+        };
+        if pass {
+            passed.push(press);
+        }
+    }
+    (!passed.is_empty()).then(|| NSSet::from_retained_slice(&passed))
+}
+
+/// Markie patch: Stage Manager never shrinks a scene below its window's
+/// minimum size.
+fn restrict_scene_size(scene: &UIWindowScene, min: CGSize) {
+    if let Some(restrictions) = scene.sizeRestrictions() {
+        restrictions.setMinimumSize(min);
     }
 }
 
@@ -1151,8 +1492,10 @@ impl PlatformWindow for IosWindow {
     }
 
     fn capslock(&self) -> Capslock {
-        // Would need to check UIKeyModifierFlags
-        Capslock { on: false }
+        // Markie patch: the last hardware key's Caps Lock state.
+        Capslock {
+            on: self.capslock.get(),
+        }
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {

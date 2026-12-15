@@ -183,6 +183,18 @@ features = [
     "UIPreviewParameters",
     "UIDragPreviewParameters",
     "objc2-uniform-type-identifiers",
+    # Markie patch: hardware keys, the menu bar and multiple scenes.
+    "UIKey",
+    "UIKeyCommand",
+    "UIKeyConstants",
+    "UIMenu",
+    "UIMenuBuilder",
+    "UIMenuElement",
+    "UIMenuLeaf",
+    "UIMenuSystem",
+    "UIPress",
+    "UIPressesEvent",
+    "UISceneSizeRestrictions",
 ]
 default-features = false
 

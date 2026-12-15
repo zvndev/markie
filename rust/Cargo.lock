@@ -5475,6 +5475,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre",
+ "gpui-pre-ios",
  "gpui-pre-macos",
  "markie-agent",
  "markie-cloud",
@@ -5502,7 +5503,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "trash",
  "url",
  "yrs",
  "zeroize",
@@ -5512,6 +5512,7 @@ dependencies = [
 name = "markie-cloud"
 version = "0.10.3"
 dependencies = [
+ "apple-native-keyring-store",
  "base64 0.22.1",
  "futures-util",
  "getrandom 0.3.4",
@@ -5545,6 +5546,7 @@ dependencies = [
  "dirs 7.0.0",
  "memchr",
  "miniz_oxide 0.8.9",
+ "objc2-foundation 0.3.2",
  "pulldown-cmark",
  "regex",
  "rusqlite",
@@ -5715,6 +5717,7 @@ dependencies = [
  "aes 0.8.4",
  "aes-gcm",
  "aes-kw",
+ "apple-native-keyring-store",
  "block2 0.6.2",
  "getrandom 0.3.4",
  "hmac 0.12.1",

@@ -1576,6 +1576,16 @@ impl EntityInputHandler for RichView {
             self.edit(cx, |e| e.enter());
             return;
         }
+        // Touch keyboards delete by replacing a range with nothing (iOS
+        // `deleteBackward`, autocorrect rewrites); the Mac sends a key instead.
+        if t.is_empty() && !committing {
+            self.editor.composition = None;
+            let (a, b) = self.editor.range();
+            if a != b {
+                self.edit(cx, |e| e.backspace());
+            }
+            return;
+        }
         if !committing {
             self.editor.composition = None;
         }
@@ -1647,6 +1657,26 @@ impl EntityInputHandler for RichView {
         }
         let (_, s) = self.ime_text();
         Some(Self::unit_to_utf16(&s, p.offset))
+    }
+
+    /// Prose: autocorrect, sentence capitals and suggestions on touch
+    /// keyboards (iOS). GPUI's default turns all text assistance off. The Mac
+    /// keeps its own system settings; this only reaches software keyboards.
+    fn text_input_configuration(&mut self, _: &mut Window, _: &mut Context<Self>) -> TextInputConfiguration {
+        TextInputConfiguration {
+            autocorrect: true,
+            autocapitalize: Autocapitalize::Sentences,
+            suggestions: true,
+            input_action: TextInputAction::Enter,
+        }
+    }
+
+    /// The length of the text the platform input system may edit: the
+    /// focused leaf, the same text `text_for_range` serves. iOS raises the
+    /// on-screen keyboard only for a handler that reports it.
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        let (_, s) = self.ime_text();
+        Some(s.encode_utf16().count())
     }
 
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {

@@ -28,6 +28,11 @@ uuid = { version = "1", features = ["v4"] }
 getrandom = "0.3"
 percent-encoding = "2"
 
+# keyring's Apple store refuses to build for iOS without its `protected`
+# (data protection keychain) feature. iPad spike: docs/rust-port/IPAD-SPIKE.md.
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["protected"] }
+
 [dev-dependencies]
 wiremock = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }

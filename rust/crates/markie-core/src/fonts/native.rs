@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod ct {
     use std::ffi::c_void;
     use std::path::Path;
@@ -123,7 +123,7 @@ pub fn register_bundled(cache: &Path) -> usize {
             if ensure_file(&path, bytes).is_err() {
                 continue;
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             if let Some(native) = ct::register(&path) {
                 count += 1;
                 if native != family.family {
@@ -139,11 +139,11 @@ pub fn register_bundled(cache: &Path) -> usize {
 /// Register one font file for this process (a document's own embedded font,
 /// already written under a private family name).
 pub fn register_file(path: &Path) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         ct::register(path).is_some()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         let _ = path;
         false

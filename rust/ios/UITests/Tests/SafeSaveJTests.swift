@@ -41,7 +41,12 @@ final class SafeSaveJTests: XCTestCase {
 
     func bytes(_ path: String) -> Data { FileManager.default.contents(atPath: path) ?? Data() }
 
-    override func setUp() {
+    override func setUpWithError() throws {
+        // Run by scripts/ios-uitest-safe-save.sh, which makes the outside
+        // file; skipped in the one-run suite (ios-uitest-all.sh).
+        guard let doc = env["OUTSIDE_DOC"], !doc.isEmpty else {
+            throw XCTSkip("no outside file (run scripts/ios-uitest-safe-save.sh)")
+        }
         continueAfterFailure = false
         // Every test starts from the original file and an empty probe log.
         try? FileManager.default.removeItem(atPath: doc)

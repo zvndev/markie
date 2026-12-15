@@ -36,7 +36,12 @@ final class AuditJTests: XCTestCase {
         step(5)
     }
 
-    override func setUp() {
+    override func setUpWithError() throws {
+        // Run by scripts/ios-uitest-audit.sh, which seeds the fixtures; skipped
+        // in the one-run suite (ios-uitest-all.sh).
+        guard env["J_AUDIT"] == "1" else {
+            throw XCTSkip("audit fixtures not seeded (run scripts/ios-uitest-audit.sh)")
+        }
         continueAfterFailure = true
         XCUIDevice.shared.orientation = .portrait
     }

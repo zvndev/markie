@@ -1,6 +1,6 @@
 # iPad audit: office files, platform, agents and web views (lane J)
 
-Lane J, ENG-9449, 2026-12-15. Branch `ipad/audit-office-platform` from `rust/ipad` at 4ac5cc89.
+Lane J, ENG-9449, 2026-12-15. Branch `ipad/audit-office-platform` on `rust/ipad` at 03740640 (after lane I, ENG-9448).
 Every row of [AUDIT-OFFICE-PLATFORM.md](../AUDIT-OFFICE-PLATFORM.md) and
 [AUDIT-AGENTS-WEB.md](../AUDIT-AGENTS-WEB.md), scored for Markie RS on iPad.
 Checked on a headless 13-inch iPad Pro simulator of lane J's own ("Markie iPad J", iPadOS 26),
@@ -10,8 +10,8 @@ with made-up fixtures only. No Markie Cloud server or account was used.
 
 | Score | Office and platform | Agents and web | All |
 |---|---|---|---|
-| Works | 49 | 32 | 81 |
-| Fixed by lane J | 11 | 4 | 15 |
+| Works | 50 | 32 | 82 |
+| Fixed by lane J | 10 | 4 | 14 |
 | Gap | 0 | 0 | 0 |
 | Not on iPad by design | 48 | 33 | 81 |
 | Needs a real iPad or a real account | 5 | 0 | 5 |
@@ -32,10 +32,8 @@ rows, or pieces of a row that the Mac audit did not score.
 | 1 | Saves to files outside Markie (Files app, other providers) are coordinated and swapped in whole; a kill mid-save leaves the old file intact; security-scoped access is refreshed after the save. | 17.309b, 20.347 | `SafeSaveJTests` J1 (old way cut a 230,006 byte file to 115,011) and J2 (killed mid-save, file byte-identical; recovered edit saves; Recent reopens; second save lands). `outside.rs` unit tests. J-1-1, J-2-1 to J-2-5 |
 | 2 | Native alerts for every GPUI prompt. GPUI's fallback in-window prompt could not be tapped on iPad, so 19 confirmations (Word review comments before PDF and print, vault, Make Private, Cloud, untrusted share host, agent token revoke, account, overwrite, crash log) were dead ends. They now use `UIAlertController`. | 17.304, 23.6, 22.P2, 31.482 | `AuditJTests` K02, K03, K13; J-3-1, J-3-2 |
 | 3 | Help › Reveal Crash Log did nothing: GPUI runs app-level action handlers inside the window update, so the handler's own window update failed silently. Deferred on iOS. | 27.429, 27.432 | `AuditJTests` K13 (alert text asserted, OK dismisses it); J-3-2 |
-| 4 | iPad words where the Mac's were wrong: "Markie's folder in the Files app" (not a protected-folder lock), "iPadOS didn't let Markie look inside", no "macOS will ask first", "Moving from another device?", "This iPad" in vault messages, Remote agents intro without "agents on this computer". | 31.476, 22.375, 15.15 | `AuditJTests` K14, K15, K16; J-4-1, J-4-2 |
-| 5 | The on-screen keyboard's Return did nothing in one-line fields bound to Enter (command palette, Find, rename), because UIKit sends it as text, not a key. It now goes through GPUI as the Return key first, as a hardware Return does, and is typed only if nothing takes it. | 23.4 (palette route), all palette commands | `AuditJTests` K16, K17, K18; J-5-1, J-5-2 |
-| 6 | Shared and Cloud documents landed in the app container's `Downloads`, which the Files app cannot show. On iPad they now land in `Documents/Downloads`, shown in Files under Markie. | 20.351 | iOS build only; not driven (needs a Cloud share) |
-| 7 | Links in web views (Darkmown preview, video player) did nothing on iPad: they were handed to `/usr/bin/open`, and iPadOS runs no child processes. They now go to `UIApplication openURL`. | 18.5, 18.7, 18.9, 31.483 | `AuditJTests` K19: the web link opens Safari; J-7-1, J-7-2 |
+| 4 | iPad words where the Mac's were wrong: "iPadOS didn't let Markie look inside", no "macOS will ask first", "Moving from another device?", "This iPad" in vault messages and Settings › Account, Remote agents intro without "agents on this computer". | 31.476, 22.375, 15.15 | `AuditJTests` K09, K14, K15, K16; J-4-1, J-4-2, J-4-3 |
+| 5 | Links in web views (Darkmown preview, video player) did nothing on iPad: they were handed to `/usr/bin/open`, and iPadOS runs no child processes. They now go to `UIApplication openURL`. | 18.5, 18.7, 18.9, 31.483 | `AuditJTests` K19: the web link opens Safari; J-5-1, J-5-2 |
 
 ### Gaps left, with estimates (agent time)
 
@@ -44,7 +42,6 @@ rows, or pieces of a row that the Mac audit did not score.
 | The soft keyboard covers the rail's lowest icons (Agents, Account) while a document has focus. A hardware keyboard or hiding the keyboard brings them back. The window does not shrink for the keyboard. | lane F area, `gpui-pre-ios` window insets | 2 to 3 h |
 | Local agents on iPad. See "Agents on iPad" below. | new work | 3 to 5 days |
 | Mac bug found, not fixed (the Mac must not change): Help › Reveal Crash Log likely does nothing on the Mac either, for the same reason as fix 3. | `main.rs`, Mac | 30 min, Mac lane |
-| Copy in lane I's area: Settings › Account says "your files stay on this Mac either way". Left to lane I. | `account.rs` | 10 min |
 | Darkmown trust is per window: a `.wd` trusted in one window opens untrusted in a second window. The Mac has one window, so this never came up. | `darkmown.rs` | 1 to 2 h, if wanted |
 | Now and then a launch shows a black window and never draws, while the main run loop stays idle and answers. It happened 4 times in about 80 test launches, always after earlier tests had opened a second window (the "2 Hidden Windows" pill). The likely cause: iPadOS restores a leftover scene session that Markie gives no GPUI window. It makes K13, K16 and J2 fail when they land on such a launch. Each passes alone. | lane A area, scene sessions in `gpui-pre-ios` | 2 to 4 h |
 
@@ -83,7 +80,7 @@ agent may reach. An on-device MCP server is not possible on iPadOS.
 | View | Portrait | Landscape | Second window | Notes |
 |---|---|---|---|---|
 | Darkmown preview (`.wd`) | Works | Works, relaid out | Works | Untrusted preview runs no scripts; Trust, Reset state and Revoke trust work. Trust is per window (gap above). `AuditJTests` K07; J-6-1 to J-6-3 |
-| Darkmown pictures and web links | Works (fixed) | not separately | not separately | Super-nightly features on the Mac too (`MARKIE_RS_NIGHTLY=1`). With them on, a picture beside the file shows on its `markie-asset://` scope, and a web link opens Safari (fix 7). `AuditJTests` K19 |
+| Darkmown pictures and web links | Works (fixed) | not separately | not separately | Super-nightly features on the Mac too (`MARKIE_RS_NIGHTLY=1`). With them on, a picture beside the file shows on its `markie-asset://` scope, and a web link opens Safari (fix 5). `AuditJTests` K19 |
 | Inline MP4 (`markie-video://`) | Works | follows the document | not separately | Plays with WebKit controls; time advances. `AuditJTests` K08; J-6-4 |
 | Live Docs site preview | Not on iPad by design | | | Needs a dev server child process |
 | YouTube and Vimeo frames | Code | | | Same allowlist as the Mac (31.480) |
@@ -159,8 +156,8 @@ Scores: **W** works, **F** fixed by lane J, **G** gap, **D** not on iPad by desi
 | 20.347 | Open passive local files, reveal others | PASS | F | Fix 1 keeps security-scoped access after an outside save; "Share…" stands in for Show in Finder (lane E) |
 | 20.348 | Source inventory | PASS | W | Code |
 | 20.349 | Compatibility surfaces | PASS | W | Code |
-| 20.350 | Default-app status, links, deep links | PASS | D | The default-app half has no iPad equivalent (lane E hid it); web-view links open in Safari (fix 7, K19) |
-| 20.351 | Raw route and Downloads landing | PASS | F | Fix 6: lands in `Documents/Downloads`, visible in Files |
+| 20.350 | Default-app status, links, deep links | PASS | D | The default-app half has no iPad equivalent (lane E hid it); web-view links open in Safari (fix 5, K19) |
+| 20.351 | Raw route and Downloads landing | PASS | W | Lane I: lands in `Documents/Downloads`, visible in Files |
 | 20.352 | Packaging claims for the production bundle | EXCLUDED | D | iPad packaging is the App Store build, out of scope |
 
 ### 22. Vault and clipboard
@@ -236,14 +233,14 @@ Scores: **W** works, **F** fixed by lane J, **G** gap, **D** not on iPad by desi
 | 31.473 | Suppress UI until authorization | EXCLUDED | D | As 31.472 |
 | 31.474 | Private release status and hand-back | EXCLUDED | D | As 31.472 |
 | 31.475 | Private-release and preview CLI flags | EXCLUDED | D | No command line on iPad |
-| 31.476 | One-time welcome; bring your documents | PASS | F | Fix 4: the step names "Markie's folder in the Files app" and counts it at once. Sim: K15; J-4-2 |
+| 31.476 | One-time welcome; bring your documents | PASS | F | Fix 4: no "macOS will ask first"; lane I named the folder and dropped the lock. Sim: K15; J-4-2 |
 | 31.477 | Inline MP4; link dropped attachments | PASS | W | Sim: K08; lane B drop |
 | 31.478 | Hash media cache | PASS | W | Code |
 | 31.479 | Security posture | PASS | W | Code; Sim K07, K19 |
 | 31.480 | Only YouTube and Vimeo frames | PASS | W | Code |
 | 31.481 | Origin allowlist before a bearer token | PASS | W | Code |
 | 31.482 | Native confirmation for untrusted share host | PASS | F | Fix 2 |
-| 31.483 | Never launch scripts or apps from links | PASS | F | Fix 7: web links go to `openURL`, never a process. Sim: K19 |
+| 31.483 | Never launch scripts or apps from links | PASS | F | Fix 5: web links go to `openURL`, never a process. Sim: K19 |
 
 ## Agents and web rows
 
@@ -285,7 +282,7 @@ Scores: **W** works, **F** fixed by lane J, **G** gap, **D** not on iPad by desi
 
 | ID | Item | Mac | iPad | Evidence or reason |
 |---|---|---|---|---|
-| 16.1 | Grouped by tool | IMPROVEMENT | W | Sim: K17 opens the view (turned on in Settings › Agents); empty until the user adds a folder |
+| 16.1 | Grouped by tool | IMPROVEMENT | W | Sim: K17 opens the view (J-8-1) (turned on in Settings › Agents); empty until the user adds a folder |
 | 16.2 | Descriptions from front matter | PASS | W | Code |
 | 16.3 | Move a skill to the Trash | PASS | W | Code; lane D's iOS trash |
 | 16.4 | Files | PASS | W | Code |
@@ -301,11 +298,11 @@ Scores: **W** works, **F** fixed by lane J, **G** gap, **D** not on iPad by desi
 | 18.2 | Preview runs only after trust | PASS | W | Sim: K07 |
 | 18.3 | Reset to authored defaults | PASS | W | Sim: K07 shows Reset state |
 | 18.4 | Make Interactive | EXCLUDED-NIGHTLY | W | Code |
-| 18.5 | Pictures beside the file, links in the browser | EXCLUDED-NIGHTLY | F | Fix 7. Sim: K19 with `MARKIE_RS_NIGHTLY=1`, as on the Mac; J-7-1, J-7-2 |
+| 18.5 | Pictures beside the file, links in the browser | EXCLUDED-NIGHTLY | F | Fix 5. Sim: K19 with `MARKIE_RS_NIGHTLY=1`, as on the Mac; J-5-1, J-5-2 |
 | 18.6 | Files and policies | PASS | W | Code |
-| 18.7 | IPC picture scope and open link | EXCLUDED-NIGHTLY | F | Fix 7 (open link). Sim: K19 |
+| 18.7 | IPC picture scope and open link | EXCLUDED-NIGHTLY | F | Fix 5 (open link). Sim: K19 |
 | 18.8 | `markie:preview-theme` | PASS | W | Code |
-| 18.9 | `markie:wd-link` | EXCLUDED-NIGHTLY | F | Fix 7. Sim: K19 |
+| 18.9 | `markie:wd-link` | EXCLUDED-NIGHTLY | F | Fix 5. Sim: K19 |
 | 18.10 | `markie-asset://` pictures | EXCLUDED-NIGHTLY | W | Sim: K19 shows `pic.png` beside the `.wd` |
 | 18.11 | Isolation | PASS | W | Code; Sim K07 |
 | 18.12 | Source limits | PASS | W | Code |
@@ -330,7 +327,7 @@ Scores: **W** works, **F** fixed by lane J, **G** gap, **D** not on iPad by desi
 | 23.1 | Export PDF dark or light | PASS | W | Sim: K11 opens the Files save sheet |
 | 23.2 | Print | PASS | W | Lane E print sheet |
 | 23.3 | Standalone HTML | PASS | W | Sim: K10 |
-| 23.4 | Converted copy | PASS | W | Sim: K18 "Export as Word (.docx)" opens the save sheet; J-5-2 |
+| 23.4 | Converted copy | PASS | W | Sim: K18 "Export as Word (.docx)", run from the command palette with the on-screen Return (lane I), opens the save sheet; J-8-2 |
 | 23.5 | Tables as tab rows in RTF and ODT | PASS | W | Code |
 | 23.6 | Word's own PDF and print path | PASS | W | Sim: K02, K03 (fix 2 made its question answerable) |
 | 23.7 | Files | PASS | W | Code |
@@ -345,6 +342,6 @@ Scores: **W** works, **F** fixed by lane J, **G** gap, **D** not on iPad by desi
 
 - Mac: `cargo build -p markie-app` and `cargo test -p markie-core -p markie-app` on the Mac host pass (400 and 242 tests). Every lane J change is behind `cfg(target_os = "ios")` or in the iOS-only `gpui-pre-ios` crate.
 - iOS: `cargo check` for `aarch64-apple-ios-sim`, then `scripts/ios-sim.sh run` on "Markie iPad J".
-- UI tests: `scripts/ios-uitest-safe-save.sh` (SafeSaveJTests J0 to J2) and `scripts/ios-uitest-audit.sh` (AuditJTests K01 to K19) all pass, each alone. In full runs, K16 and J2 can land on the black-window launch above.
-- Earlier lanes' UI tests, rerun on the same simulator with these changes: lane A 5/5, lane B 4/4, lane E 10/10, lane F 4/4, lane G 9/9, and the MarkieSpikeTests suite (lanes C, D, G). G8 failed once when every suite ran in one batch. It saw "CHARLIE" for "charlie", a shift state left by an earlier test, and it passes in its own run.
+- UI tests: `scripts/ios-uitest-safe-save.sh` (SafeSaveJTests J0 to J2) and `scripts/ios-uitest-audit.sh` (AuditJTests K01 to K19). Each test passes alone. In the last full runs, 18 of 19 K tests and 2 of 3 J tests passed; K16 and J2 landed on the black-window launch described in the gaps.
+- Every lane's suite in one run (`scripts/ios-uitest-all.sh`, lane I's) on the rebased branch: 45 passed, 22 skipped (lane J's suites skip there unless their own scripts run them, as lane I's Cloud test does), 4 failed. All four (B4, G4, G5, I2) pass or skip as designed when rerun alone on the same build. Their one-run failures were order effects on a simulator that had run hundreds of launches; the black-window launch is one of them.
 - Screenshots: `docs/rust-port/ipad/J-*.png`.

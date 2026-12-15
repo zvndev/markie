@@ -30,4 +30,4 @@ if [[ ! -f "$DOCS/clip.mp4" ]] && command -v ffmpeg >/dev/null; then
   ffmpeg -loglevel error -f lavfi -i testsrc=duration=4:size=640x360:rate=24 -pix_fmt yuv420p "$DOCS/clip.mp4"
 fi
 printf '# A clip\n\nAn MP4 beside the file plays inline.\n\n![A test clip](clip.mp4)\n' > "$DOCS/clip.md"
-MARKIE_UITEST_CLASS=AuditJTests scripts/ios-uitest.sh "$1" ${2:+"$2"}
+TEST_RUNNER_J_AUDIT=1 MARKIE_UITEST_CLASS=AuditJTests scripts/ios-uitest.sh "$1" ${2:+"$2"}

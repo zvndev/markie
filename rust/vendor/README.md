@@ -57,5 +57,6 @@ Changes so far:
   - A long press in the body of the selection, clear of both handle knobs (`in_selection_body`), is left to the `UIDragInteraction`, so it lifts the text for a drag out. UIKit's loupe and range adjustment used to take it and move an end.
   - `deleteBackward` and the composed-character lookups read a few characters around the caret, not the whole text, now that editors expose whole documents.
   - `MARKIE_IOS_TRACE` in the app's environment writes a trace of text gestures, menus, syncs and drags to the app's `tmp/gpui-ios-trace.log`. `GPUI_IOS_TEST_DROP_TARGET` adds a drop target the drag-out UI test drops on. Neither is set in a real run.
+- The on-screen return key (lane I, ENG-9448). UIKit sends it to `insertText:` as `"\n"`, with no key press, so a one-line field dropped it: a folder name, the sign-in form and the search fields never heard Return. In a field whose return key is Done, Go, Next, Search, Send or Previous, `TextInputView` now sends GPUI a press of Enter instead (`IosWindowState::dispatch_return` in `window.rs`), as a hardware Return already does. Fields whose action is Enter or unset, such as the editors, still get the newline as text.
 
 Check it with `cargo check -p markie-app --target aarch64-apple-ios-sim`.

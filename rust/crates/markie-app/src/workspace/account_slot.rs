@@ -42,7 +42,7 @@ impl Workspace {
                             .text_size(px(12.))
                             .line_height(px(19.5))
                             .text_color(t.muted)
-                            .child("For syncing and sharing across your devices. Markie works fully without an account, and your files stay on this Mac either way."),
+                            .child(super::ui::device_words("For syncing and sharing across your devices. Markie works fully without an account, and your files stay on this Mac either way.")),
                     ),
             )
             .child(primary("account-google", "Continue with Google", cx))

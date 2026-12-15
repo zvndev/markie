@@ -296,7 +296,20 @@ define_class!(
         }
         #[unsafe(method(insertText:))]
         fn insert_text(&self, text: &NSString) {
-            self.edit(|handler| handler.replace_text_in_range(None, &text.to_string()));
+            let text = text.to_string();
+            // Markie patch (lane I): the on-screen keyboard's return key
+            // arrives here as "\n", with no key press. In a field whose
+            // return key is Done, Go, Search and the like (a one-line field,
+            // or one that submits), it is the Enter key, as a hardware
+            // Return already is; a single-line field would drop the newline.
+            let action = self.ivars().configuration.borrow().input_action;
+            if text == "\n"
+                && !matches!(action, TextInputAction::Enter | TextInputAction::Unspecified)
+                && self.ivars().window.with_window(|window| window.dispatch_return()).unwrap_or(false)
+            {
+                return;
+            }
+            self.edit(|handler| handler.replace_text_in_range(None, &text));
         }
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {

@@ -489,6 +489,11 @@ impl Workspace {
 pub(super) fn downloads_dir() -> PathBuf {
     if std::env::var_os("MARKIE_RS_DATA_DIR").is_some() {
         markie_core::paths::data_dir().join("Downloads")
+    } else if cfg!(target_os = "ios") {
+        // iPad: the container's own Downloads is hidden from the Files app.
+        // Documents is the folder Files shows as "On My iPad › Markie RS",
+        // so a shared document lands where the person can find it again.
+        markie_core::paths::home_dir().join("Documents").join("Downloads")
     } else {
         markie_core::paths::home_dir().join("Downloads")
     }

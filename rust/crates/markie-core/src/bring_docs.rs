@@ -61,6 +61,8 @@ impl CandidateKind {
     /// The line under the folder's name.
     pub fn detail(self) -> &'static str {
         match self {
+            // iPad: the container's Documents, which Files shows as Markie's folder.
+            CandidateKind::Documents if cfg!(target_os = "ios") => "Markie's folder in Files",
             CandidateKind::Documents => "Your Documents folder",
             CandidateKind::Desktop => "Files on your Desktop",
             CandidateKind::ICloudDrive => "iCloud Drive",
@@ -104,6 +106,11 @@ pub fn is_downloads(home: &Path, path: &Path) -> bool {
 
 /// Inside a folder macOS guards with a permission prompt.
 pub fn is_protected(home: &Path, path: &Path) -> bool {
+    // iPad: home is Markie's own container, which needs no permission. A
+    // folder from the Files app arrives with its access already granted.
+    if cfg!(target_os = "ios") {
+        return false;
+    }
     [home.join("Desktop"), home.join("Documents"), home.join("Downloads"), home.join("Library").join("Mobile Documents")]
         .iter()
         .any(|p| path.starts_with(p))

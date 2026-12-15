@@ -261,6 +261,13 @@ impl Registry {
     }
 
     pub fn add_root(&self, path: &Path) -> Result<()> {
+        // iOS: a folder picked in the Files app is reachable only while its
+        // security-scoped access is held. Its bookmark brings it back at the
+        // next launch, as an outside file's does (`track_opened`).
+        #[cfg(target_os = "ios")]
+        if !crate::storage::is_ours(path) {
+            crate::storage::bookmarks::remember(self, path);
+        }
         self.db.execute(
             "INSERT OR IGNORE INTO workspace_roots (path, added_at) VALUES (?1, ?2)",
             params![key(path), now_iso()],

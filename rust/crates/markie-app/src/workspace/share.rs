@@ -839,7 +839,7 @@ impl Workspace {
             Gate::Loading | Gate::SignedOut => ("Checking this document…".into(), None),
             Gate::Unsaved => ("Save this document to a file before you share it.".into(), None),
             Gate::Local => (
-                format!("{name} is only on this Mac. Syncing it to your account is what makes a share link possible."),
+                super::ui::device_words(format!("{name} is only on this Mac. Syncing it to your account is what makes a share link possible.")).to_string(),
                 Some(if syncing { "Syncing…" } else { "Sync and share" }),
             ),
             Gate::Error(message) => (message.clone(), Some("Try again")),

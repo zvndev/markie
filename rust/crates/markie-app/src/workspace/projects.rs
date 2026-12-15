@@ -399,6 +399,11 @@ pub fn drop_allowed(items: &[Item], target: &Target, tree: &[FolderNode]) -> boo
 pub struct DragItems {
     pub items: Vec<Item>,
     pub label: String,
+    /// iPad: the files a folder in the drag holds, here and in its
+    /// subfolders. UIKit lifts a row by finger only when it offers files,
+    /// so a folder offers these; inside Markie the drag stays a folder.
+    #[cfg(target_os = "ios")]
+    pub folder_files: Vec<PathBuf>,
 }
 
 impl DragItems {
@@ -407,12 +412,35 @@ impl DragItems {
             [one] => names(one),
             many => format!("{} items", many.len()),
         };
-        Self { items, label }
+        Self {
+            items,
+            label,
+            #[cfg(target_os = "ios")]
+            folder_files: Vec::new(),
+        }
+    }
+
+    /// iPad: fills `folder_files` from the folder tree.
+    #[cfg(target_os = "ios")]
+    pub fn with_folder_files(mut self, tree: &[FolderNode]) -> Self {
+        fn walk(node: &FolderNode, out: &mut Vec<PathBuf>) {
+            out.extend(node.files.iter().map(PathBuf::from));
+            node.children.iter().for_each(|c| walk(c, out));
+        }
+        for item in &self.items {
+            if let Item::Folder(id) = item
+                && let Some(node) = find(tree, id)
+            {
+                walk(node, &mut self.folder_files);
+            }
+        }
+        self
     }
 }
 
 /// iPad: the files a drag carries, offered to other apps when the drag leaves
-/// Markie's window. Folders are library ids, not paths, so only files go.
+/// Markie's window. A folder offers the files it holds, so a finger can lift
+/// it too; dropped inside Markie, the drag is still the folder itself.
 /// The Mac keeps its in-window drags as before.
 #[cfg(target_os = "ios")]
 pub fn external_files(d: &DragItems, _: &mut Window, _: &mut App) -> Option<ExternalDragPayload> {
@@ -423,6 +451,7 @@ pub fn external_files(d: &DragItems, _: &mut Window, _: &mut App) -> Option<Exte
             Item::File(path) => Some((PathBuf::from(path), false)),
             _ => None,
         })
+        .chain(d.folder_files.iter().map(|path| (path.clone(), false)))
         .filter(|(path, _)| path.is_file())
         .collect();
     (!files.is_empty()).then(|| ExternalDragPayload::Files(FileDragPaths::new(files)))

@@ -1304,7 +1304,7 @@ impl Workspace {
                 } else {
                     match local.as_deref().and_then(|path| self.cloud.badge(path)) {
                         Some(badge) => card.marks.extend(super::recent_page::sync_mark(super::library_rows::SyncStatus::from_badge(Some(badge), false))),
-                        None if local.is_none() => card.marks.push(Mark::new("markie/cloud.svg", MarkTone::Muted, "In the cloud, not on this Mac")),
+                        None if local.is_none() => card.marks.push(Mark::new("markie/cloud.svg", MarkTone::Muted, super::ui::device_words("In the cloud, not on this Mac"))),
                         None => {}
                     }
                     if e.source == Source::ByMe {

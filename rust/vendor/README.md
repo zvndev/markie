@@ -20,6 +20,12 @@ Unlike gpui-base, this copy is ours to change. Mark each change with a "Markie p
 
 Left out of the published source: the `examples` and `tests` folders, their `[[example]]` and `[[test]]` tables, and the `staticlib` crate type, which only the upstream example app used.
 
-Changes so far: none.
+Changes so far:
+
+- Files picker (lane B, ENG-9429). `src/ios/picker.rs` and `src/ios/security_scope.rs` implement `prompt_for_paths` with `UIDocumentPickerViewController` opening files and folders in place, and keep security-scoped access for the session. `prompt_for_new_path` writes a placeholder in temp, exports it to Files by move, and returns the destination with security-scoped access held. `src/files_support.rs` keeps suggested and dropped file names inside their folder.
+- Drag and drop (lane B). `src/ios/drag_drop.rs` adds a `UIDropInteraction` on the window's view. It delivers GPUI's `FileDropEvent`s, opening files in place where the source allows and copying them into temp otherwise. A `UIDragInteraction` offers selected text, and files GPUI hands over through `start_external_drag`. `src/ios/window.rs` installs both and implements `can_start_external_drag` and `start_external_drag`. `src/ios/test_drag_source.rs` adds a drag source the UI tests use, only when `GPUI_IOS_TEST_DRAG_SOURCE` is set.
+- Rich clipboard (lane B). `src/ios/clipboard.rs` reads and writes plain text, GPUI's text hash and metadata, HTML and RTF as plain text, images in every GPUI format, and file URLs as `ExternalPaths`, matching GPUI's Mac pasteboard types. `src/ios/platform.rs` routes the clipboard calls there.
+- Paste (lane B). `src/ios/text_input.rs` answers `paste:` and `canPerformAction:withSender:`. iOS hands pasteboard data only to a paste the user starts, so the keyboard's Paste button, the edit menu and Command-V read the pasteboard there and pass the whole item to the input handler's `paste`.
+- `Cargo.toml` adds the objc2 features these need, `objc2-uniform-type-identifiers`, `smallvec`, and uuid's `v4` feature.
 
 Check it with `cargo check -p markie-app --target aarch64-apple-ios-sim`.

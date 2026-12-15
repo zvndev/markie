@@ -104,6 +104,11 @@ features = [
     "NSOperation",
     "NSUserActivity",
     "block2",
+    # Markie patch: the Files picker, drag and drop, and the rich clipboard.
+    "NSItemProvider",
+    "NSProgress",
+    "NSFileManager",
+    "NSPathUtilities",
 ]
 default-features = false
 
@@ -154,8 +159,37 @@ features = [
     "UIViewController",
     "UIWindow",
     "UIWindowScene",
+    # Markie patch: the Files picker, drag and drop, and the rich clipboard.
+    "UIDocumentPickerViewController",
+    "UIDragInteraction",
+    "UIDragItem",
+    "UIDragSession",
+    "UIDropInteraction",
+    "UIInteraction",
+    "UIImage",
+    "UILabel",
+    "UIColor",
+    "UITargetedPreview",
+    "UITargetedDragPreview",
+    "UIPreviewParameters",
+    "UIDragPreviewParameters",
+    "objc2-uniform-type-identifiers",
 ]
 default-features = false
+
+# Markie patch: content types for the Files picker, drops and the clipboard.
+[target.'cfg(target_os = "ios")'.dependencies.objc2-uniform-type-identifiers]
+version = "0.3.2"
+features = [
+    "std",
+    "UTType",
+    "UTCoreTypes",
+]
+default-features = false
+
+# Markie patch: GPUI's ExternalPaths holds a SmallVec.
+[target.'cfg(target_os = "ios")'.dependencies.smallvec]
+version = "1.6"
 
 [target.'cfg(target_os = "ios")'.dependencies.parking_lot]
 version = "0.12.1"
@@ -168,6 +202,8 @@ version = "1.1"
 features = [
     "serde",
     "v5",
+    # Markie patch: unique temporary folders for saves and drops.
+    "v4",
 ]
 
 [lints.clippy]

@@ -4,7 +4,7 @@ use gpui::{
     TextInputStateChange, px,
 };
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -153,6 +153,27 @@ define_class!(
                 self.ivars().keyboard_eligible.set(false);
             }
             resigned
+        }
+
+        // Markie patch: iOS only hands pasteboard contents to a paste the user
+        // started. The keyboard bar, the edit menu and Command-V all send
+        // `paste:`, so read the pasteboard here and give the whole item, images
+        // and rich text included, to GPUI's input handler.
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            let Some(item) = super::clipboard::read() else { return; };
+            self.with_handler(|handler| handler.paste(item));
+        }
+
+        // Markie patch: offer Paste whenever a GPUI field has focus and the
+        // pasteboard holds text, an image or a URL.
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
+            if action == sel!(paste:) {
+                self.can_paste()
+            } else {
+                unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] }
+            }
         }
 
         #[unsafe(method(reconcileTextInput))]
@@ -526,6 +547,16 @@ impl TextInputView {
         // Retaining the token in native objects prevents identity reuse, even
         // after returning to a field or destroying and recreating a responder.
         *self.ivars().session.borrow_mut() = Rc::new(());
+    }
+
+    // Markie patch: see `paste:`. Asking whether the pasteboard has content
+    // does not trigger the paste prompt; reading it would.
+    fn can_paste(&self) -> bool {
+        if self.with_handler(|_| ()).is_none() {
+            return false;
+        }
+        let pasteboard = UIPasteboard::generalPasteboard();
+        unsafe { pasteboard.hasStrings() || pasteboard.hasImages() || pasteboard.hasURLs() }
     }
 
     fn with_handler<R>(&self, callback: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {

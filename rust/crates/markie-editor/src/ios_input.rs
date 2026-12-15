@@ -236,6 +236,31 @@ mod view {
         }
 
         pub(crate) fn ios_selection_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+            // Lane H (ENG-9447): a picture selected on its own shows the
+            // Mac's frame and four resize corners. UIKit would draw its
+            // grabbers on two of those corners, and they take the finger
+            // before GPUI sees it, so it gets no rects and draws no grabbers.
+            if self.ios_lone_picture_selected(&range) {
+                return Vec::new();
+            }
+            self.ios_range_rects(range)
+        }
+
+        /// Whether `range` is exactly the selected picture, one that shows
+        /// resize corners (render.rs `render_image`).
+        fn ios_lone_picture_selected(&self, range: &Range<usize>) -> bool {
+            let Some(atom) = self.editor.selected_atom() else { return false };
+            if self.read_only || range.len() != 1 || self.ios_pos(range.start) != atom {
+                return false;
+            }
+            matches!(
+                self.editor.leaf_node(atom),
+                Some(markie_rich::Node::Image { src, .. })
+                    if markie_rich::html::media_kind(src) == markie_rich::html::MediaKind::Image
+            )
+        }
+
+        fn ios_range_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
             let pieces = {
                 let map = self.ios_map();
                 map.pieces(range)
@@ -271,7 +296,7 @@ mod view {
             // iOS asks for the first line of a range (`firstRectForRange`)
             // to place the edit menu.
             if !range.is_empty() {
-                if let Some(first) = self.ios_selection_rects(range.clone()).into_iter().next() {
+                if let Some(first) = self.ios_range_rects(range.clone()).into_iter().next() {
                     return Some(first);
                 }
             }

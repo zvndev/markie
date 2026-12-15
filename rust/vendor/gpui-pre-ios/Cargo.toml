@@ -145,6 +145,8 @@ features = [
     "UIGeometry",
     "UIGestureRecognizer",
     "UIPanGestureRecognizer",
+    # Markie patch (lane H): a two-finger pinch is GPUI's PinchEvent.
+    "UIPinchGestureRecognizer",
     "UIScreenEdgePanGestureRecognizer",
     "UIInteraction",
     "UILongPressGestureRecognizer",

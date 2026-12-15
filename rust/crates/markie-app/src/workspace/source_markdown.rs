@@ -1169,6 +1169,11 @@ mod tests {
     }
 
     #[test]
+    fn backspace_removes_markup_mid_list() {
+        assert_eq!(back("- a\n- |\n- b").as_deref(), Some("- a\n  |\n- b"), "an item made by Enter between two items");
+    }
+
+    #[test]
     fn backspace_elsewhere_is_left_to_the_editor() {
         assert_eq!(back("- a|"), None);
         assert_eq!(back("-|"), None);

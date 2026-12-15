@@ -43,7 +43,8 @@ pub trait TouchFit: ParentElement + InteractiveElement + Sized {
     }
 
     /// On touch, a finger drag that starts within `reach` points across
-    /// this element: a thin resize strip a finger can still grab. The
+    /// this element (and as far down, for one shorter than that): a thin
+    /// resize strip or a small handle a finger can still grab. The
     /// listener sees the start, then the moves and ends of any claimed drag,
     /// and ignores those it did not start.
     /// A mouse drag on the Mac is untouched.
@@ -230,8 +231,11 @@ fn long_press_layer(listener: Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>
 fn touch_drag_layer(reach: f32, listener: Rc<dyn Fn(&TouchDragEvent, &mut Window, &mut App)>) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
+            // Lane H: a small square (a picture's resize corner) grows both
+            // ways, so a finger can land on it; a tall strip only widens.
             let width = bounds.size.width.max(px(reach));
-            let wide = Bounds::new(point(bounds.center().x - width / 2., bounds.top()), size(width, bounds.size.height));
+            let height = bounds.size.height.max(px(reach));
+            let wide = Bounds::new(point(bounds.center().x - width / 2., bounds.center().y - height / 2.), size(width, height));
             window.insert_hitbox(wide, HitboxBehavior::Normal)
         },
         move |_, hitbox, window, _| {

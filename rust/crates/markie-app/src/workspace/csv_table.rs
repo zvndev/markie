@@ -2062,6 +2062,29 @@ impl CsvTable {
                         cx.stop_propagation();
                         cx.notify();
                     }))
+                    // iPad (lane H, ENG-9447): a finger never moves the mouse,
+                    // so the edge takes a finger drag 24 points wide instead.
+                    .on_touch_drag(24., cx.listener(move |this, event: &TouchDragEvent, _, cx| match event.phase {
+                        TouchPhase::Started => {
+                            this.drag = Some(Drag::Resize { column, start_x: f32::from(event.start_position.x), start_width: this.widths[column] });
+                            cx.notify();
+                        }
+                        TouchPhase::Moved => {
+                            if let Some(Drag::Resize { column: c, start_x, start_width }) = this.drag {
+                                if c == column {
+                                    let width = (start_width + f32::from(event.position.x) - start_x).round().max(40.);
+                                    this.resized.insert(column, width);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        TouchPhase::Ended | TouchPhase::Cancelled => {
+                            if matches!(this.drag, Some(Drag::Resize { column: c, .. }) if c == column) {
+                                this.drag = None;
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .child(div().w(px(2.)).h_full().when(dragging, |el| el.bg(p.accent)).group_hover(group, |s| s.bg(p.accent))),
             );
         }

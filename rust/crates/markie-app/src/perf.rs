@@ -60,6 +60,15 @@ fn ms(d: std::time::Duration) -> f64 {
 }
 
 fn emit(event: &str, fields: &str) {
+    // iPad (ENG-9447): an app the UI tests launch has no stderr anyone
+    // reads, so the lines also go to the container's tmp/markie-perf.log.
+    #[cfg(target_os = "ios")]
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("markie-perf.log")) {
+            let _ = writeln!(f, "markie-perf {{\"event\":\"{event}\",\"t\":{:.3}{fields}}}", epoch_ms());
+        }
+    }
     eprintln!("markie-perf {{\"event\":\"{event}\",\"t\":{:.3}{fields}}}", epoch_ms());
 }
 

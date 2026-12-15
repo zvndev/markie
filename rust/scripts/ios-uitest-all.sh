@@ -3,7 +3,8 @@
 # seeding every lane's files, on the simulator named by MARKIE_SIM_DEVICE.
 # Screenshots and logs land in $1.
 #   scripts/ios-uitest-all.sh <out-dir>
-# Install the app first (scripts/ios-sim.sh run). Lane I's Cloud test runs
+# Install the app first (scripts/ios-sim.sh run). Lane H's perf test runs only
+# from scripts/ios-perf-large.sh. Lane I's Cloud test runs
 # when I_CLOUD, I_EMAIL and I_PASSWORD name a scratch server and a made-up
 # account on it (see ios-uitest-library-cloud.sh); otherwise it is skipped.
 set -euo pipefail
@@ -32,6 +33,9 @@ cp ios/iPad-spike.md ios/iPad-services.md "$DATA/Documents/Markie/"
 mkdir -p "$DATA/tmp/selection-fixtures"
 cp ios/selection/selection.md ios/selection/selection.txt ios/selection/selection.docx "$DATA/Documents/Markie/"
 cp ios/selection/selection.md ios/selection/selection.txt ios/selection/selection.docx "$DATA/tmp/selection-fixtures/"
+# Lane H: the editors fixtures, fresh in Documents/Markie and clean in tmp.
+cp ios/editors/* "$DATA/Documents/Markie/"
+cp ios/editors/* "$DATA/tmp/selection-fixtures/"
 # Lane B: a file in On My iPad, a file to drop, a document to paste into.
 printf '# Opened from On My iPad\n\nThis file lives in the Files app'"'"'s local storage, outside Markie'"'"'s container.\nMarkie opened it in place through the Files picker.\n' > "$LOCAL/lane-b-open.md"
 rm -f "$LOCAL"/document*.pdf
@@ -47,7 +51,11 @@ for client in com.zvn.markie.rs.ipadspike com.zvn.markie.spike.SpikeUITests.xctr
      values ('kTCCServicePasteboard', '$client', 0, 2, 4, 2)"
 done
 
-export TEST_RUNNER_I_CLOUD="${I_CLOUD:-}" TEST_RUNNER_I_EMAIL="${I_EMAIL:-}" TEST_RUNNER_I_PASSWORD="${I_PASSWORD:-}"
+# Only when set: an empty variable still reaches the test, which would then
+# try a server that is not there instead of skipping.
+if [[ -n "${I_CLOUD:-}" ]]; then
+  export TEST_RUNNER_I_CLOUD="$I_CLOUD" TEST_RUNNER_I_EMAIL="${I_EMAIL:-}" TEST_RUNNER_I_PASSWORD="${I_PASSWORD:-}"
+fi
 status=0
 MARKIE_UITEST_CLASS= scripts/ios-uitest.sh "$OUT" > "$OUT/xcodebuild.log" 2>&1 || status=$?
 grep -E "^Test Case .*(passed|failed|skipped)" "$OUT/xcodebuild.log" | sed -E 's/^Test Case .-\[SpikeUITests\.//; s/\]. / /' | tee "$OUT/summary.txt"

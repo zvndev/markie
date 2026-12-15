@@ -371,6 +371,20 @@ impl Workspace {
             weak.update(cx, |this, cx| this.flush_pending(cx)).ok();
             true
         });
+        // iPad (ENG-9447): the user never quits an iOS app. They leave it,
+        // iOS suspends it, timers and all, and may end it later without a
+        // word, so leaving is the iPad's close: pending saves are written
+        // then. Inactive comes first, as the user starts to leave (and for a
+        // system sheet, where an early save costs nothing).
+        #[cfg(target_os = "ios")]
+        {
+            let weak = cx.weak_entity();
+            subscriptions.push(cx.on_app_lifecycle(move |phase, cx| {
+                if matches!(phase, AppLifecyclePhase::Inactive | AppLifecyclePhase::Background | AppLifecyclePhase::Disconnected) {
+                    weak.update(cx, |this, cx| this.flush_pending(cx)).ok();
+                }
+            }));
+        }
 
         let library = Library::default();
 

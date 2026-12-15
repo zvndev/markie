@@ -10,6 +10,7 @@ use super::element::{Deco, LeafElement, LeafKey};
 use super::layout::{Align, LeafSpec, Seg, SegKind, SegStyle};
 use super::media::{self, Source};
 use super::{CONTEXT, RichView};
+use crate::touch::TouchFit as _;
 use markie_rich::edit::Unit;
 use markie_rich::editor::Pos;
 use markie_core::markdown_style::Resolved;
@@ -1629,6 +1630,39 @@ impl RichView {
                             });
                             this.resize = Some((pos, f32::from(ev.position.x), start, if right { 1. } else { -1. }));
                             this.live_width = Some((pos, start));
+                        }))
+                        // iPad (lane H, ENG-9447): a finger never moves the
+                        // mouse, so a corner takes a finger drag of its own,
+                        // 32 points around it. Nothing changes on the Mac.
+                        .on_touch_drag(32., cx.listener(move |this, ev: &TouchDragEvent, _, cx| match ev.phase {
+                            TouchPhase::Started => {
+                                let start = width.map(|w| w as f32).unwrap_or_else(|| {
+                                    this.store.borrow().atoms.get(&key).map(|b| f32::from(b.size.width) / this.zoom - 4.).unwrap_or(300.)
+                                });
+                                this.resize = Some((pos, f32::from(ev.start_position.x), start, if right { 1. } else { -1. }));
+                                this.live_width = Some((pos, start));
+                                cx.notify();
+                            }
+                            TouchPhase::Moved => {
+                                let Some((p, x0, w0, sign)) = this.resize.filter(|r| r.0 == pos) else { return };
+                                this.live_width = Some((p, (w0 + sign * (f32::from(ev.position.x) - x0) / this.zoom).max(48.)));
+                                cx.notify();
+                            }
+                            TouchPhase::Ended => {
+                                if this.resize.is_some_and(|r| r.0 == pos) {
+                                    this.resize = None;
+                                    if let Some((p, w)) = this.live_width.take() {
+                                        this.edit(cx, |e| e.set_image_width(p, Some(w.round() as u32)));
+                                    }
+                                }
+                            }
+                            TouchPhase::Cancelled => {
+                                if this.resize.is_some_and(|r| r.0 == pos) {
+                                    this.resize = None;
+                                    this.live_width = None;
+                                    cx.notify();
+                                }
+                            }
                         }));
                     let corner = if bottom { corner.bottom(px(-6.)) } else { corner.top(px(-6.)) };
                     (if right { corner.right(px(-6.)) } else { corner.left(px(-6.)) }).into_any_element()

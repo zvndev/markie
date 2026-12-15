@@ -20,7 +20,25 @@ fn temp_path_for(target: &Path) -> PathBuf {
 
 /// Write `bytes` to `path` so a reader only ever sees the old file or the new one.
 /// Symlinks are followed, so saving through one updates the file it points at.
+///
+/// On iOS a file from the Files app is written in place instead: access
+/// covers the file, not its folder, so no temp file can go beside it. A file
+/// in iCloud Drive is saved inside a coordinated write (`storage::writing`).
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::storage::writing(path, |reach| match reach {
+        crate::storage::Reach::Replace => replace(path, bytes),
+        crate::storage::Reach::InPlace => write_in_place(path, bytes),
+    })
+}
+
+/// Truncates and rewrites the file itself, then syncs it.
+fn write_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let existing = fs::metadata(&target).ok();
     let temp = temp_path_for(&target);

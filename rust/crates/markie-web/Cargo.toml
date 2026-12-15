@@ -18,5 +18,11 @@ sha2 = "0.10"
 wry = { version = "0.57", optional = true, default-features = false, features = ["os-webview"] }
 raw-window-handle = { version = "0.6", optional = true }
 
+# iOS: wry never places a child web view there, so the island sets the
+# WKWebView's frame itself (`island::ios_frame`).
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIView", "UIResponder", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+
 [dev-dependencies]
 tempfile.workspace = true

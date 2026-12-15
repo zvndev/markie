@@ -57,6 +57,25 @@ final class SafeSaveJTests: XCTestCase {
         step(5)
     }
 
+    /// Taps a point in the document until the on-screen keyboard shows that
+    /// it has focus: a slow launch can still be drawing at the first tap.
+    /// Types once an element holds keyboard focus again: a key that moves
+    /// focus (Command-K to the palette) leaves a moment without one.
+    func typeWhenFocused(_ text: String) {
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+        _ = focused.waitForExistence(timeout: 5)
+        app.typeText(text)
+    }
+
+    func focus(_ x: CGFloat, _ y: CGFloat) {
+        // What typeKey needs: an element XCUITest sees as holding focus.
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+        for _ in 0..<5 {
+            at(x, y).tap()
+            if focused.waitForExistence(timeout: 3) { return }
+        }
+    }
+
     /// Types at the end of the first paragraph and presses Command-S.
     func editAndSave(_ text: String) {
         type(text)
@@ -64,10 +83,10 @@ final class SafeSaveJTests: XCTestCase {
     }
 
     func type(_ text: String) {
-        at(600, 234).tap()
+        focus(600, 234)
         step(1)
         app.typeKey(.rightArrow, modifierFlags: .command)
-        app.typeText(text)
+        typeWhenFocused(text)
         step(0.5)
     }
 
@@ -140,7 +159,7 @@ final class SafeSaveJTests: XCTestCase {
         at(923, 91).tap()      // Restore, in the recovery bar
         step(2)
         shot("J-2-3-restored")
-        at(600, 300).tap()
+        focus(600, 300)
         step(1)
         app.typeKey("s", modifierFlags: .command)
         step(3)

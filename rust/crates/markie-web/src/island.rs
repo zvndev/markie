@@ -122,8 +122,27 @@ fn rect(b: Bounds) -> Rect {
 pub type Error = wry::Error;
 
 /// Opens a URL the island decided may leave the app, in the user's browser.
+#[cfg(not(target_os = "ios"))]
 fn open_external(url: &str) {
     let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+}
+
+/// iPad: no child processes, so no `/usr/bin/open`; UIKit opens the URL in
+/// its default app (Safari for the web, Mail for `mailto:`). Called on the
+/// main thread, from WKWebView's handlers.
+#[cfg(target_os = "ios")]
+fn open_external(url: &str) {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::{NSDictionary, NSString, NSURL};
+    let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) else { return };
+    let Some(class) = AnyClass::get(c"UIApplication") else { return };
+    unsafe {
+        let app: *mut AnyObject = msg_send![class, sharedApplication];
+        let Some(app) = app.as_ref() else { return };
+        let options = NSDictionary::<AnyObject, AnyObject>::new();
+        let _: () = msg_send![app, openURL: &*url, options: &*options, completionHandler: std::ptr::null::<AnyObject>()];
+    }
 }
 
 // ── Darkmown preview frame ─────────────────────────────────────────────

@@ -2861,7 +2861,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.select_word(offset, window, cx);
             // A double tap is touch's other way to select a word, and it
             // gets the handles and the menu like a long press does.
-            if crate::GlobalState::is_touch_press(cx) {
+            // Markie patch: on iOS, UIKit draws those (see the long press in
+            // element.rs).
+            if !cfg!(target_os = "ios") && crate::GlobalState::is_touch_press(cx) {
                 self.keep_touch_selection(cx);
             }
             return;
@@ -4701,6 +4703,38 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         self.active_selection_mut().reversed = reversed;
         self.scroll_to(self.cursor(), None, cx);
         cx.notify();
+    }
+
+    /// Markie patch: the document's length, without which iOS raises no
+    /// keyboard for the input.
+    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        Some(self.offset_to_utf16(self.text.len()))
+    }
+
+    /// Markie patch: one rectangle per visual line of a range, in window
+    /// coordinates, for iOS's selection highlight and handles.
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Vec<Bounds<Pixels>> {
+        let Some(last_layout) = self.last_layout.as_ref() else {
+            return Vec::new();
+        };
+        if self.masked {
+            return Vec::new();
+        }
+        let range = self.range_from_utf16(&range_utf16);
+        let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+        TextElement::<M>::layout_range_corners(&range, last_layout)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|corners| {
+                Bounds::from_corners(origin + corners.top_left, origin + corners.bottom_right)
+            })
+            .collect()
     }
 
     fn marked_text_range(

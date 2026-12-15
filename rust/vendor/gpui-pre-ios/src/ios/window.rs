@@ -10,7 +10,8 @@
 //! whose view hosts a CAMetalLayer.
 
 use super::events::*;
-use super::text_input::TextInputView;
+use super::text_input::{self, TextInputView};
+use super::text_selection::{self, EditCommand, TextGesture};
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
@@ -25,7 +26,7 @@ use gpui_apple::{
     metal_renderer::{Context as MetalContext, MetalRenderer},
 };
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
@@ -193,6 +194,52 @@ define_class!(
                 .with_window(|window| window.handle_scroll(recognizer));
         }
 
+        // Markie patch: iOS text selection (text_selection.rs).
+        #[unsafe(method(handleTextLoupe:))]
+        fn handle_text_loupe(&self, recognizer: &UIGestureRecognizer) {
+            self.ivars()
+                .with_window(|window| window.handle_text_loupe(recognizer));
+        }
+
+        #[unsafe(method(presentTextEditMenu))]
+        fn present_text_edit_menu(&self) {
+            self.ivars()
+                .with_window(IosWindowState::present_text_edit_menu);
+        }
+
+        // Markie patch: UITextInteraction validates its own edit menu against
+        // the view it is installed on, so the commands forward to the text input.
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
+            match text_input::edit_command(action) {
+                Some(command) => self
+                    .ivars()
+                    .with_window(|window| window.text_input_view.can_perform(command))
+                    .unwrap_or(false),
+                None => unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] },
+            }
+        }
+
+        #[unsafe(method(cut:))]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            self.ivars().with_window(|window| window.perform_edit_command(EditCommand::Cut));
+        }
+
+        #[unsafe(method(copy:))]
+        fn copy_selection(&self, _sender: Option<&AnyObject>) {
+            self.ivars().with_window(|window| window.perform_edit_command(EditCommand::Copy));
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            self.ivars().with_window(|window| window.perform_edit_command(EditCommand::Paste));
+        }
+
+        #[unsafe(method(selectAll:))]
+        fn select_all(&self, _sender: Option<&AnyObject>) {
+            self.ivars().with_window(|window| window.perform_edit_command(EditCommand::SelectAll));
+        }
+
         #[unsafe(method(handleBackGesture:))]
         fn handle_back_gesture(&self, recognizer: &UIScreenEdgePanGestureRecognizer) {
             self.ivars()
@@ -201,11 +248,16 @@ define_class!(
     }
 
     unsafe impl UIGestureRecognizerDelegate for MetalView {
-        // Only the back-gesture recognizer uses this view as its delegate.
+        // The back-gesture recognizer uses this view as its delegate. UIKit
+        // also calls this, as `UIView`'s method, for every recognizer on the
+        // view.
+        // Markie patch: route each recognizer to its own rule, so the text
+        // interaction's gestures and trackpad scrolling are not refused by the
+        // back gesture's rule.
         #[unsafe(method(gestureRecognizerShouldBegin:))]
         fn gesture_recognizer_should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
             self.ivars()
-                .with_window(|window| window.begin_back_gesture(recognizer))
+                .with_window(|window| window.gesture_should_begin(recognizer))
                 .unwrap_or(false)
         }
     }
@@ -219,6 +271,13 @@ impl MetalView {
 
     fn handle_touches(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
         for touch in touches {
+            // Markie patch: UIKit's selection handles and loupe are subviews
+            // that pass their touches up the responder chain. Those touches
+            // belong to UIKit's gestures, not to GPUI.
+            let view: &UIView = self;
+            if touch.view().is_some_and(|hit| !std::ptr::eq(&*hit, view)) {
+                continue;
+            }
             self.ivars()
                 .with_window(|window| window.handle_touch(&touch, event));
         }
@@ -250,6 +309,19 @@ pub(crate) struct IosWindowState {
     view: Retained<MetalView>,
     /// The hidden text input view for keyboard input
     text_input_view: Retained<TextInputView>,
+    /// Markie patch: the recognizers this window owns, and UIKit's text
+    /// interaction for iOS selection.
+    scroll_recognizer: Retained<UIPanGestureRecognizer>,
+    back_recognizer: Retained<UIScreenEdgePanGestureRecognizer>,
+    _text_interaction: Retained<objc2_ui_kit::UITextInteraction>,
+    edit_menu: Retained<objc2_ui_kit::UIEditMenuInteraction>,
+    /// Where the long-press loupe started, and whether it has moved since.
+    loupe: Cell<Option<(Point<Pixels>, bool)>>,
+    /// The focused text under the last touch, as it was when the touch began:
+    /// GPUI may move the caret on release, before UIKit's tap asks.
+    touch_start_text: RefCell<Option<text_selection::TextHit>>,
+    /// A touch that began on the selection or a handle: UIKit's, not GPUI's.
+    uikit_touch: Cell<Option<TouchId>>,
     /// Current bounds in pixels
     bounds: Cell<Bounds<Pixels>>,
     /// Scale factor
@@ -415,6 +487,12 @@ impl IosWindow {
         text_input_view.setAlpha(0.01);
         text_input_view.setUserInteractionEnabled(true);
         view.addSubview(&text_input_view);
+        // Markie patch: iOS text selection (text_selection.rs).
+        let text_interaction = text_selection::install(&view, &text_input_view, main_thread);
+        text_selection::observe_loupe(&view, sel!(handleTextLoupe:));
+        // On the text input view, so the menu's commands come from its
+        // responder chain. Its frame starts at the Metal view's origin.
+        let edit_menu = text_selection::install_edit_menu(&text_input_view, main_thread);
 
         let state = IosWindowState {
             platform: Rc::downgrade(platform),
@@ -425,6 +503,13 @@ impl IosWindow {
             view_controller,
             view,
             text_input_view,
+            scroll_recognizer,
+            back_recognizer,
+            _text_interaction: text_interaction,
+            edit_menu,
+            loupe: Cell::new(None),
+            touch_start_text: RefCell::new(None),
+            uikit_touch: Cell::new(None),
             bounds: Cell::new(screen_bounds),
             scale_factor: Cell::new(scale_factor),
             input_handler: CallbackSlot::default(),
@@ -544,6 +629,26 @@ impl IosWindowState {
             force: touch_force(touch),
         };
         self.handle_keyboard_dismiss_touch(&event);
+        if event.phase == TouchPhase::Started {
+            // Markie patch: see `touch_start_text` and `uikit_touch`.
+            let hit = self
+                .with_input_handler(|handler| text_selection::hit_test(handler, position))
+                .flatten();
+            if hit.as_ref().is_some_and(|hit| {
+                hit.on_selection || (hit.selection.is_empty() && text_selection::tap_is_for_uikit(hit, position))
+            }) {
+                self.uikit_touch.set(Some(id));
+            }
+            *self.touch_start_text.borrow_mut() = hit;
+        }
+        if self.uikit_touch.get() == Some(id) {
+            // UIKit adjusts the selection or shows its menu; a GPUI pan would
+            // scroll the text out from under it.
+            if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                self.uikit_touch.set(None);
+            }
+            return;
+        }
         self.input_callback
             .with(|callback| callback(PlatformInput::Touch(event)));
     }
@@ -557,6 +662,134 @@ impl IosWindowState {
         self.modifiers.set(event.modifiers);
         self.input_callback
             .with(|callback| callback(PlatformInput::Scroll(event)));
+    }
+
+    /// Markie patch: whether a recognizer on the Metal view may begin.
+    fn gesture_should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
+        let is = |other: &UIGestureRecognizer| std::ptr::eq(recognizer, other);
+        if is(&self.back_recognizer) {
+            return self.begin_back_gesture(recognizer);
+        }
+        if is(&self.scroll_recognizer) {
+            return true;
+        }
+        if text_selection::is_text_gesture(recognizer) {
+            return self.text_gesture_should_begin(recognizer);
+        }
+        true
+    }
+
+    /// Markie patch: lets one of UIKit's text gestures begin only where it
+    /// does not take a tap or a pan from GPUI. See text_selection.rs.
+    fn text_gesture_should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
+        let location = recognizer.locationInView(Some(&self.view));
+        let position = Point::new(px(location.x as f32), px(location.y as f32));
+        let gesture = text_selection::classify(recognizer);
+        let Some(hit) = self
+            .with_input_handler(|handler| text_selection::hit_test(handler, position))
+            .flatten()
+        else {
+            log::debug!("text gesture {gesture:?} refused: no focused input under the finger");
+            return false;
+        };
+        let allowed = match gesture {
+            TextGesture::Tap => {
+                let start = self.touch_start_text.borrow().clone();
+                let start = start.as_ref().unwrap_or(&hit);
+                let for_uikit = text_selection::tap_is_for_uikit(start, position);
+                if for_uikit && start.selection.is_empty() {
+                    // A tap on the caret shows the edit menu, with Paste.
+                    self.present_text_edit_menu_later();
+                }
+                for_uikit
+            }
+            TextGesture::Select => {
+                if hit.offset.is_none() && !hit.on_selection {
+                    // An editor that exposes only its focused paragraph to the
+                    // input system: a tap moves its caret to the pressed one,
+                    // which then answers UIKit's queries. A press on a handle
+                    // keeps the selection where it is.
+                    for event in text_selection::tap_events(position) {
+                        self.input_callback.with(|callback| callback(event));
+                    }
+                }
+                true
+            }
+            TextGesture::Other => true,
+        };
+        if allowed {
+            // UIKit only shows a selection while its text input is first
+            // responder.
+            self.text_input_view.set_keyboard_visible(true);
+            self.text_input_view.reconcile_now();
+        }
+        allowed
+    }
+
+    /// Markie patch: in editable text, UIKit's long press is a loupe that
+    /// moves the caret. A press that ends where it started selects the word
+    /// under the caret and shows the edit menu, as the iPad spec asks.
+    fn handle_text_loupe(&self, recognizer: &UIGestureRecognizer) {
+        use objc2_ui_kit::UIGestureRecognizerState as State;
+        let location = recognizer.locationInView(Some(&self.view));
+        let position = Point::new(px(location.x as f32), px(location.y as f32));
+        match recognizer.state() {
+            State::Began => self.loupe.set(Some((position, false))),
+            State::Changed => {
+                if let Some((start, moved)) = self.loupe.get() {
+                    let delta = position - start;
+                    let far = delta.x.abs() > text_selection::LOUPE_SLOP
+                        || delta.y.abs() > text_selection::LOUPE_SLOP;
+                    self.loupe.set(Some((start, moved || far)));
+                }
+            }
+            State::Ended => {
+                if let Some((_, false)) = self.loupe.take() {
+                    if self.text_input_view.select_word_at_caret() {
+                        self.loupe.set(None);
+                        self.present_text_edit_menu_later();
+                    }
+                }
+            }
+            _ => self.loupe.set(None),
+        }
+    }
+
+    fn present_text_edit_menu_later(&self) {
+        // After the deferred reconciliation has told UIKit the new selection.
+        unsafe {
+            let view: &objc2_foundation::NSObject = &self.view;
+            objc2_foundation::NSObjectNSDelayedPerforming::performSelector_withObject_afterDelay(
+                view,
+                sel!(presentTextEditMenu),
+                None,
+                0.05,
+            );
+        }
+    }
+
+    fn present_text_edit_menu(&self) {
+        let Some(rect) = self.text_input_view.selection_first_rect() else {
+            return;
+        };
+        text_selection::present_edit_menu(&self.edit_menu, rect);
+    }
+
+    /// Markie patch: runs an edit menu command as the keystroke the focused
+    /// view binds it to.
+    pub(super) fn perform_edit_command(&self, command: EditCommand) {
+        for (down, up) in command.events() {
+            let handled = text_selection::handled(
+                self.input_callback.with(|callback| callback(down)),
+            );
+            self.input_callback.with(|callback| callback(up));
+            if handled {
+                // The action changed the text or selection behind UIKit's back.
+                self.text_input_view.note_edit();
+                return;
+            }
+        }
+        log::warn!("edit menu {command:?}: no binding in the focused view");
     }
 
     /// Offers a starting back gesture to GPUI, returning whether an element

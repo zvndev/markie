@@ -170,7 +170,7 @@ impl VaultPage {
     }
 
     pub(super) fn error_banner(&self, p: &Palette) -> Option<Div> {
-        self.error.as_ref().map(|e| banner(Kind::Error, e.clone(), p))
+        self.error.as_ref().map(|e| banner(Kind::Error, super::super::ui::device_words(e.clone()), p))
     }
 
     /// Create, unlock, or restore the first vault: one card, one filled button.

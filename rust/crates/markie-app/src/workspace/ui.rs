@@ -29,7 +29,13 @@ pub fn device_words(text: impl Into<SharedString>) -> SharedString {
     if text.contains("Touch ID") || text.contains("Mac") || text.contains("fingerprint") {
         let bio = markie_vault::device::biometric_name();
         let fingerprint = if bio == "Touch ID" { "your fingerprint" } else { bio };
-        return text.replace("Touch ID", bio).replace("your fingerprint", fingerprint).replace("this Mac", "this iPad").into();
+        return text
+            .replace("Touch ID", bio)
+            .replace("your fingerprint", fingerprint)
+            .replace("this Mac", "this iPad")
+            .replace("This Mac", "This iPad")
+            .replace("another Mac", "another device")
+            .into();
     }
     text
 }
@@ -99,7 +105,7 @@ pub fn label(text: impl Into<SharedString>, p: &Palette) -> Div {
 }
 
 pub fn hint(text: impl Into<SharedString>, p: &Palette) -> Div {
-    div().text_size(px(12.)).line_height(px(17.)).text_color(p.muted).child(text.into())
+    div().text_size(px(12.)).line_height(px(17.)).text_color(p.muted).child(device_words(text))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -35,7 +35,6 @@ This file arrived through UIKit drag and drop.
 MD
 # The paste test pastes into a fresh document beside the spike document.
 mkdir -p "$DATA/Documents/Markie"
-rm -f "$DATA/Documents/Markie"/pasted-image-*.png
 cat > "$DATA/Documents/Markie/lane-b-paste.md" <<'MD'
 # Paste an image
 

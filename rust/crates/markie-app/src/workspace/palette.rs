@@ -147,7 +147,10 @@ pub(super) fn commands_for(ctx: PaletteContext) -> Vec<PaletteCommand> {
     ]);
     if ctx.nightly {
         list.push(cmd("Live Docs…", "File", None, "darkmown projects site wd skin api edit folder", Rc::new(|ws, _, cx| ws.select_view(super::rail::LeftView::LiveDocs, cx))));
-        list.push(cmd("Open Darkmown project preview…", "File", None, "darkmown live docs site project dev server localhost wd run", Rc::new(|ws, w, cx| ws.open_live_preview(w, cx))));
+        // iPad apps cannot start processes, so the preview's `darkmown dev` cannot run there.
+        if !cfg!(target_os = "ios") {
+            list.push(cmd("Open Darkmown project preview…", "File", None, "darkmown live docs site project dev server localhost wd run", Rc::new(|ws, w, cx| ws.open_live_preview(w, cx))));
+        }
     }
     // Markie RS has these as commands of their own; Electron has them in
     // the Library row menu and the title bar.

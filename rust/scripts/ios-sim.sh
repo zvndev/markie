@@ -46,7 +46,8 @@ print(sorted(rs, key=lambda r: [int(x) for x in r["version"].split(".")])[-1]["i
 
 build() {
   IPHONEOS_DEPLOYMENT_TARGET=17.0 CARGO_TARGET_DIR="$TARGET_DIR" \
-    cargo build -p markie-app --bin markie-rs --target "$TARGET" -j "$JOBS" ${PROFILE:+--profile "$PROFILE"}
+    cargo rustc -p markie-app --bin markie-rs --target "$TARGET" -j "$JOBS" ${PROFILE:+--profile "$PROFILE"} \
+    -- -C "link-arg=-Wl,-sectcreate,__TEXT,__entitlements,$PWD/ios/Simulator.entitlements"
   local exe="$TARGET_DIR/$TARGET/${PROFILE:-debug}/markie-rs"
   [[ "${PROFILE:-}" == "dev" ]] && exe="$TARGET_DIR/$TARGET/debug/markie-rs"
   rm -rf "$APP"; mkdir -p "$APP"

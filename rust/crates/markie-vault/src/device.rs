@@ -226,13 +226,13 @@ impl KeychainSecretStore {
         Self { service: service.into() }
     }
     fn entry(&self, vault_id: &str) -> Option<keyring::Entry> {
-        valid_vault_id(vault_id).then(|| keyring::Entry::new(&self.service, vault_id).ok()).flatten()
+        valid_vault_id(vault_id).then(|| crate::keychain::entry(&self.service, vault_id).ok()).flatten()
     }
 }
 
 impl SecretStore for KeychainSecretStore {
     fn available(&self) -> bool {
-        cfg!(target_os = "macos")
+        crate::keychain::available()
     }
     fn has(&self, vault_id: &str) -> bool {
         self.get(vault_id).is_some()
@@ -253,11 +253,35 @@ impl SecretStore for KeychainSecretStore {
 }
 
 /// Touch ID through LocalAuthentication, biometrics only, like Electron's
-/// `systemPreferences.promptTouchID`.
-#[cfg(target_os = "macos")]
+/// `systemPreferences.promptTouchID`. On iPad the same API asks for Face ID
+/// (or Touch ID on an iPad with a Touch ID button); Face ID needs
+/// `NSFaceIDUsageDescription` in Info.plist.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub struct MacTouchId;
 
-#[cfg(target_os = "macos")]
+/// What the device's biometric is called: "Touch ID" on the Mac, and on iPad
+/// whatever LocalAuthentication reports ("Face ID" or "Touch ID").
+pub fn biometric_name() -> &'static str {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2_local_authentication::{LABiometryType, LAContext, LAPolicy};
+        static NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        *NAME.get_or_init(|| unsafe {
+            let context = LAContext::new();
+            // biometryType is only set after canEvaluatePolicy is asked.
+            let _ = context.canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthenticationWithBiometrics);
+            match context.biometryType() {
+                LABiometryType::TouchID => "Touch ID",
+                LABiometryType::OpticID => "Optic ID",
+                _ => "Face ID",
+            }
+        })
+    }
+    #[cfg(not(target_os = "ios"))]
+    "Touch ID"
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl Biometric for MacTouchId {
     fn can_prompt(&self) -> bool {
         use objc2_local_authentication::{LAContext, LAPolicy};

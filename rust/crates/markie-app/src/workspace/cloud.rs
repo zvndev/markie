@@ -298,6 +298,7 @@ impl CloudWorkspace {
 
     /// Mark or clear a file as having a cloud request in flight. A request
     /// that finds it busy waits its turn (`cloud_text`) or is refused.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub fn set_busy(&mut self, path: &Path, busy: bool) {
         if busy {
             self.busy.insert(path.to_owned());
@@ -306,6 +307,7 @@ impl CloudWorkspace {
         }
     }
 
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub fn take_queued(&mut self, path: &Path) -> bool {
         self.queued.remove(path)
     }

@@ -96,8 +96,36 @@ impl KeyringTokenStore {
     }
 
     fn entry(&self, origin: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new(&self.service, origin).map_err(|e| CloudError::Storage(e.to_string()))
+        platform_entry(&self.service, origin).map_err(|e| CloudError::Storage(e.to_string()))
     }
+}
+
+/// keyring v1 on the desktops. keyring v1 has no iOS store, so on iPad the
+/// entry goes through keyring-core with the data protection keychain, the
+/// same store as `markie_vault::keychain` (the vault and Google use that one;
+/// this crate does not depend on the vault). The access group comes from
+/// `MARKIE_KEYCHAIN_ACCESS_GROUP` at build time, else the app's default group.
+fn platform_entry(service: &str, account: &str) -> keyring::Result<keyring::Entry> {
+    #[cfg(target_os = "ios")]
+    {
+        use std::sync::OnceLock;
+        static STORE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+        STORE
+            .get_or_init(|| {
+                let mut config = HashMap::new();
+                if let Some(group) = option_env!("MARKIE_KEYCHAIN_ACCESS_GROUP").filter(|g| !g.is_empty()) {
+                    config.insert("access-group", group);
+                }
+                let store = apple_native_keyring_store::protected::Store::new_with_configuration(&config).map_err(|e| e.to_string())?;
+                keyring_core::set_default_store(store);
+                Ok(())
+            })
+            .clone()
+            .map_err(|_| keyring::Error::NoDefaultStore)?;
+        keyring_core::Entry::new(service, account).map(|inner| keyring::Entry { inner })
+    }
+    #[cfg(not(target_os = "ios"))]
+    keyring::Entry::new(service, account)
 }
 
 impl TokenStore for KeyringTokenStore {

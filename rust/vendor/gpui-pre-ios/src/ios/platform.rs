@@ -339,12 +339,14 @@ impl Platform for IosPlatform {
         false
     }
 
-    fn reveal_path(&self, _path: &Path) {
-        // iOS doesn't have a file manager like Finder
+    // Markie patch: iOS has no Finder. Reveal and Open With show the share
+    // sheet, which offers Save to Files, AirDrop and the other apps.
+    fn reveal_path(&self, path: &Path) {
+        super::share_paths(&[path.to_path_buf()]);
     }
 
-    fn open_with_system(&self, _path: &Path) {
-        // Would use UIDocumentInteractionController or UIActivityViewController
+    fn open_with_system(&self, path: &Path) {
+        super::share_paths(&[path.to_path_buf()]);
     }
 
     fn on_quit(&self, mut callback: Box<dyn FnMut() -> bool>) {

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Device and TestFlight builds. Placeholder: TEAMID becomes the App ID prefix
+     once Kirby creates the iPad App ID with keychain sharing (an Apple account
+     gate). The app reads the group from MARKIE_KEYCHAIN_ACCESS_GROUP at build
+     time (markie_vault::keychain); without it, the first group here is used. -->
+<plist version="1.0">
+<dict>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.zvn.markie.rs</string>
+	</array>
+</dict>
+</plist>

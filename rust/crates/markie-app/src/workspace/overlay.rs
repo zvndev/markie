@@ -251,7 +251,16 @@ impl Workspace {
                 this.show_dialog(Overlay::Shortcuts, window, cx);
             }
         }))
-        .on_action(cx.listener(|_, _: &ShowAbout, _, cx| super::shortcuts::show_about(cx)))
+        // iPad: an About page of Markie's own, since the Mac's About panel does not exist there.
+        .on_action(cx.listener(|this, _: &ShowAbout, window, cx| {
+            #[cfg(target_os = "ios")]
+            this.show_about_page(window, cx);
+            #[cfg(not(target_os = "ios"))]
+            {
+                let _ = (this, window);
+                super::shortcuts::show_about(cx);
+            }
+        }))
         .on_action(cx.listener(|this, _: &RichMode, window, cx| this.choose_mode(Mode::View, window, cx)))
         .on_action(cx.listener(|this, _: &SourceMode, window, cx| this.choose_mode(Mode::Source, window, cx)))
         .on_action(cx.listener(|this, _: &SplitMode, window, cx| this.choose_mode(Mode::Split, window, cx)))

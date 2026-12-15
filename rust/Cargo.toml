@@ -62,3 +62,5 @@ strip = true
 # vendor/README.md before changing the gpui-kit version.
 [patch.crates-io]
 gpui-base = { path = "vendor/gpui-base" }
+# GPUI's iOS backend, which Markie owns for the iPad app: see vendor/README.md.
+gpui-pre-ios = { path = "vendor/gpui-pre-ios" }

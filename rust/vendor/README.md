@@ -11,3 +11,15 @@ One change, in `src/input/editor/display_map/text_wrapper.rs` (`TextWrapper::upd
 - `memchr` is added to its dependencies. It was already in the lock file.
 
 Run its test with `cargo test --manifest-path vendor/gpui-base/Cargo.toml --lib unwrapped_rows`.
+
+## gpui-pre-ios 0.3.12
+
+GPUI's iOS backend (`gpui_ios`), pinned by markie-app at `=0.3.12`. It is vendored because the iPad app needs pieces upstream lacks: hardware key events, the menu bar, the Files picker, drag and drop, more than one window and iOS text selection. The plan is in `docs/rust-port/IPAD-SPIKE.md`.
+
+Unlike gpui-base, this copy is ours to change. Mark each change with a "Markie patch" comment and list it here.
+
+Left out of the published source: the `examples` and `tests` folders, their `[[example]]` and `[[test]]` tables, and the `staticlib` crate type, which only the upstream example app used.
+
+Changes so far: none.
+
+Check it with `cargo check -p markie-app --target aarch64-apple-ios-sim`.

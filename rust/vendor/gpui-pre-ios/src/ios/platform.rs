@@ -48,14 +48,20 @@ pub struct IosPlatform(Rc<IosPlatformState>);
 
 pub(crate) struct IosPlatformState {
     pub(super) application: IosApplicationState,
-    background_executor: BackgroundExecutor,
-    foreground_executor: ForegroundExecutor,
+    // Markie patch: windows repeat held keys on these.
+    pub(super) background_executor: BackgroundExecutor,
+    pub(super) foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     thermal_observer: RefCell<Option<ProcessInfoObserver>>,
     power_mode_observer: RefCell<Option<ProcessInfoObserver>>,
     display_observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     display_task: RefCell<Option<Task<()>>>,
     displays_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
+    // Markie patch: the menu bar.
+    pub(super) menus: RefCell<super::menus::IosMenus>,
+    pub(super) menu_action: CallbackSlot<Box<dyn FnMut(&dyn Action)>>,
+    pub(super) validate_menu_command: CallbackSlot<Box<dyn FnMut(&dyn Action) -> bool>>,
+    pub(super) will_open_menu: CallbackSlot<Box<dyn FnMut()>>,
 }
 
 impl Default for IosPlatform {
@@ -80,6 +86,10 @@ impl IosPlatform {
             display_observers: RefCell::new(Vec::new()),
             display_task: RefCell::new(None),
             displays_changed_callback: CallbackSlot::default(),
+            menus: RefCell::default(),
+            menu_action: CallbackSlot::default(),
+            validate_menu_command: CallbackSlot::default(),
+            will_open_menu: CallbackSlot::default(),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -114,7 +124,8 @@ impl IosPlatform {
     }
 
     fn root_view_controller(&self) -> Option<Retained<UIViewController>> {
-        let window = if let Some(scene) = self.0.application.window_scene() {
+        // Markie patch: the key window's scene, with more than one window.
+        let window = if let Some(scene) = self.0.application.key_window_scene() {
             let windows = scene.windows();
             windows
                 .iter()
@@ -248,9 +259,11 @@ impl Platform for IosPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        // iOS typically has one active window
-        // This would need to track the current key window
-        None
+        // Markie patch: the key window's scene is the one in front, so menu
+        // actions and New Window go to it.
+        let mut handle = None;
+        self.0.application.with_key_window(|window| handle = Some(window.handle));
+        handle
     }
 
     fn open_window(
@@ -356,8 +369,10 @@ impl Platform for IosPlatform {
         }));
     }
 
-    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
-        // iOS handles app reopening through scene lifecycle
+    // Markie patch: a scene iPadOS opens with no window waiting asks the app
+    // for one, as reopening a windowless app does on the Mac.
+    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
+        self.0.application.reopen.set(callback);
     }
 
     fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
@@ -378,25 +393,26 @@ impl Platform for IosPlatform {
         self.0.application.memory_warning.set(callback);
     }
 
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {
-        // iOS doesn't have a menu bar
-        // Could potentially integrate with UIMenuBuilder for context menus
+    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
+        // Markie patch: iPadOS's menu bar and the Command-hold overlay (menus.rs).
+        self.0.set_menus(menus, keymap);
     }
 
     fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {
         // iOS doesn't have a dock menu
     }
 
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {
-        // Not applicable on iOS
+    // Markie patch: the menu bar (menus.rs).
+    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
+        self.0.menu_action.set(callback);
     }
 
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {
-        // Not applicable on iOS
+    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
+        self.0.will_open_menu.set(callback);
     }
 
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        // Not applicable on iOS
+    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
+        self.0.validate_menu_command.set(callback);
     }
 
     fn app_path(&self) -> Result<PathBuf> {

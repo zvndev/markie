@@ -163,6 +163,19 @@ features = [
     "UIViewController",
     "UIWindow",
     "UIWindowScene",
+    # Markie patch: hardware keys, the menu bar and multiple scenes.
+    "UIImage",
+    "UIKey",
+    "UIKeyCommand",
+    "UIKeyConstants",
+    "UIMenu",
+    "UIMenuBuilder",
+    "UIMenuElement",
+    "UIMenuLeaf",
+    "UIMenuSystem",
+    "UIPress",
+    "UIPressesEvent",
+    "UISceneSizeRestrictions",
 ]
 default-features = false
 

@@ -22,7 +22,8 @@ use std::path::PathBuf;
 
 /// The key window of the app's scene.
 pub fn key_window() -> Option<Retained<UIWindow>> {
-    if let Some(scene) = current_platform().and_then(|p| p.application.window_scene()) {
+    // Markie patch (lane A): with more than one window, the key window's scene.
+    if let Some(scene) = current_platform().and_then(|p| p.application.key_window_scene()) {
         let windows = scene.windows();
         return windows.iter().find(|w| w.isKeyWindow()).or_else(|| windows.firstObject());
     }

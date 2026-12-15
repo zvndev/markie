@@ -3,6 +3,8 @@
 mod application;
 mod display;
 mod events;
+// Markie patch: the menu bar.
+mod menus;
 mod platform;
 // Markie patch: print, share and sign-in helpers for the iPad app.
 mod system;

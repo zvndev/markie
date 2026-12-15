@@ -2,7 +2,7 @@ use super::{CallbackSlot, platform::IosPlatformState, window::IosWindowState};
 use gpui::{AppLifecyclePhase, WindowVisibility};
 use gpui_apple::main_thread_marker;
 use objc2::{
-    ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, extern_class, extern_methods,
     msg_send,
     rc::{Allocated, Retained},
     runtime::AnyObject,
@@ -13,6 +13,11 @@ use objc2_foundation::{
     NSUserActivity, NSUserActivityTypeBrowsingWeb,
 };
 use objc2_quartz_core::CADisplayLink;
+use super::menus::command_tag;
+use objc2::runtime::ProtocolObject;
+use objc2_ui_kit::{
+    UICommand, UIMenuBuilder, UIMenuElementAttributes, UIResponder, UISceneActivationState,
+};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDelegate, UIApplicationLaunchOptionsKey, UIOpenURLContext, UIScene,
     UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIWindowScene,
@@ -31,10 +36,36 @@ pub(super) struct IosApplicationState {
     pub(super) open_urls: CallbackSlot<Box<dyn FnMut(Vec<String>)>>,
     pub(super) app_lifecycle: CallbackSlot<Box<dyn FnMut(AppLifecyclePhase)>>,
     pub(super) memory_warning: CallbackSlot<Box<dyn FnMut()>>,
-    scene: RefCell<Option<Retained<UIWindowScene>>>,
+    // Markie patch: one entry per scene session, each hosting one window.
+    scenes: RefCell<Vec<SceneEntry>>,
+    // Windows opened while no scene was free, each waiting for the scene
+    // `request_scene` asked iPadOS for.
+    waiting_windows: RefCell<Vec<Weak<IosWindowState>>>,
+    pub(super) reopen: CallbackSlot<Box<dyn FnMut()>>,
     // The link retains its delegate target, which only weakly references this state.
     display_link: RefCell<Option<Retained<CADisplayLink>>>,
     windows: RefCell<Vec<Weak<IosWindowState>>>,
+}
+
+/// Markie patch: a scene session and the window it shows. The scene is
+/// `None` while iPadOS has disconnected it; the session, and the window,
+/// stay until the user closes the window.
+struct SceneEntry {
+    session: Retained<UISceneSession>,
+    scene: Option<Retained<UIWindowScene>>,
+    window: Weak<IosWindowState>,
+}
+
+impl SceneEntry {
+    fn is_session(&self, session: &UISceneSession) -> bool {
+        self.session.persistentIdentifier() == session.persistentIdentifier()
+    }
+
+    fn is_scene(&self, scene: &UIScene) -> bool {
+        self.scene
+            .as_ref()
+            .is_some_and(|current| std::ptr::eq::<UIScene>(&***current, scene))
+    }
 }
 
 thread_local! {
@@ -85,12 +116,47 @@ impl IosApplicationState {
         }
     }
 
+    /// Markie patch: a connected scene no window has claimed yet, for a new
+    /// window to open in.
     pub(super) fn window_scene(&self) -> Option<Retained<UIWindowScene>> {
-        self.scene.borrow().clone()
+        self.scenes
+            .borrow()
+            .iter()
+            .find(|entry| entry.window.upgrade().is_none())
+            .and_then(|entry| entry.scene.clone())
+    }
+
+    /// Markie patch: the window's scene, for the root view controller.
+    pub(super) fn key_window_scene(&self) -> Option<Retained<UIWindowScene>> {
+        let mut scene = None;
+        self.with_key_window(|window| scene = window.window_scene());
+        scene.or_else(|| {
+            self.scenes
+                .borrow()
+                .iter()
+                .find_map(|entry| entry.scene.clone())
+        })
     }
 
     pub(super) fn register_window(&self, window: &Rc<IosWindowState>) {
         self.windows.borrow_mut().push(Rc::downgrade(window));
+        // Markie patch: claim the scene the window opened in, or wait for one.
+        if let Some(scene) = window.window_scene() {
+            if let Some(entry) = self
+                .scenes
+                .borrow_mut()
+                .iter_mut()
+                .find(|entry| entry.is_scene(&scene))
+            {
+                entry.window = Rc::downgrade(window);
+            }
+            return;
+        }
+        self.waiting_windows.borrow_mut().push(Rc::downgrade(window));
+        // Before the first scene connects, the launch scene takes the window.
+        if !self.scenes.borrow().is_empty() {
+            request_scene();
+        }
     }
 
     pub(super) fn unregister_window(&self, window: &Rc<IosWindowState>) {
@@ -98,6 +164,131 @@ impl IosApplicationState {
         self.windows
             .borrow_mut()
             .retain(|entry| !entry.ptr_eq(&window));
+        self.waiting_windows
+            .borrow_mut()
+            .retain(|entry| !entry.ptr_eq(&window));
+        // Markie patch: a window GPUI closed takes its scene with it, unless
+        // it is the last one, which iPadOS keeps for the next launch.
+        let session = {
+            let mut scenes = self.scenes.borrow_mut();
+            let Some(index) = scenes.iter().position(|entry| entry.window.ptr_eq(&window)) else {
+                return;
+            };
+            if scenes.len() == 1 {
+                scenes[index].window = Weak::new();
+                return;
+            }
+            scenes.remove(index).session
+        };
+        if let Some(main_thread) = MainThreadMarker::new() {
+            UIApplication::sharedApplication(main_thread)
+                .requestSceneSessionDestruction_options_errorHandler(&session, None, None);
+        }
+    }
+
+    /// Markie patch: a scene connected, new or coming back. It shows the
+    /// window it showed before, or the oldest window waiting for a scene.
+    /// Returns false when no window wants it.
+    fn connect_scene(&self, scene: &UIWindowScene, session: &UISceneSession) -> bool {
+        let existing = self
+            .scenes
+            .borrow()
+            .iter()
+            .position(|entry| entry.is_session(session));
+        let window = match existing {
+            Some(index) => {
+                let mut scenes = self.scenes.borrow_mut();
+                scenes[index].scene = Some(scene.retain());
+                scenes[index].window.upgrade()
+            }
+            None => {
+                self.scenes.borrow_mut().push(SceneEntry {
+                    session: session.retain(),
+                    scene: Some(scene.retain()),
+                    window: Weak::new(),
+                });
+                None
+            }
+        };
+        let window = window.or_else(|| {
+            let mut waiting = self.waiting_windows.borrow_mut();
+            while !waiting.is_empty() {
+                if let Some(window) = waiting.remove(0).upgrade() {
+                    return Some(window);
+                }
+            }
+            None
+        });
+        let Some(window) = window else {
+            return false;
+        };
+        if let Some(entry) = self
+            .scenes
+            .borrow_mut()
+            .iter_mut()
+            .find(|entry| entry.is_session(session))
+        {
+            entry.window = Rc::downgrade(&window);
+        }
+        window.attach_to_scene(scene);
+        true
+    }
+
+    /// Markie patch: the window a scene shows.
+    fn window_for_scene(&self, scene: &UIScene) -> Option<Rc<IosWindowState>> {
+        self.scenes
+            .borrow()
+            .iter()
+            .find(|entry| entry.is_scene(scene))
+            .and_then(|entry| entry.window.upgrade())
+    }
+
+    fn owns_scene(&self, scene: &UIScene) -> bool {
+        self.scenes.borrow().iter().any(|entry| entry.is_scene(scene))
+    }
+
+    /// Markie patch: whether any scene other than this one is on screen.
+    fn other_scene_in_foreground(&self, scene: &UIScene) -> bool {
+        self.scenes.borrow().iter().any(|entry| {
+            entry.scene.as_ref().is_some_and(|other| {
+                !std::ptr::eq::<UIScene>(&***other, scene)
+                    && matches!(
+                        other.activationState(),
+                        UISceneActivationState::ForegroundActive
+                            | UISceneActivationState::ForegroundInactive
+                    )
+            })
+        })
+    }
+
+    /// Markie patch: the user closed a window's scene for good.
+    fn discard_sessions(&self, sessions: &NSSet<UISceneSession>) {
+        let mut closed = Vec::new();
+        self.scenes.borrow_mut().retain(|entry| {
+            let discarded = sessions.iter().any(|session| entry.is_session(&session));
+            if discarded {
+                closed.push(entry.window.clone());
+            }
+            !discarded
+        });
+        for window in closed {
+            if let Some(window) = window.upgrade() {
+                window.scene_closed();
+            }
+        }
+    }
+
+    /// Markie patch: the window in the key scene, the one in front.
+    pub(super) fn with_key_window(&self, mut callback: impl FnMut(&Rc<IosWindowState>)) {
+        let windows = self.windows.borrow().clone();
+        let key = windows
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|window| window.is_key_window())
+            .or_else(|| windows.iter().rev().find_map(Weak::upgrade));
+        if let Some(window) = key {
+            callback(&window);
+        }
     }
 
     pub(super) fn with_windows(&self, mut callback: impl FnMut(&IosWindowState)) {
@@ -120,6 +311,7 @@ impl IosApplicationState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn finish_launching(&self) {
         let callback = self.finish_launching.take();
         if let Some(callback) = callback {
@@ -131,6 +323,8 @@ impl IosApplicationState {
         self.memory_warning.with(|callback| callback());
     }
 
+    // Markie patch: scenes report their own lifecycle (notify_scene_lifecycle).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn notify_app_lifecycle(&self, phase: AppLifecyclePhase) {
         match phase {
             AppLifecyclePhase::Foreground => self.with_windows(|window| {
@@ -151,6 +345,37 @@ impl IosApplicationState {
             }
         }
         self.app_lifecycle.with(|callback| callback(phase));
+    }
+
+    /// Markie patch: a scene's lifecycle reaches its own window, and the app
+    /// hears it as before. The app goes to the background, or disconnects,
+    /// only when its last scene does.
+    fn notify_scene_lifecycle(&self, scene: &UIScene, phase: AppLifecyclePhase) {
+        if let Some(window) = self.window_for_scene(scene) {
+            match phase {
+                AppLifecyclePhase::Foreground => {
+                    window.notify_visibility_change(WindowVisibility::Visible)
+                }
+                AppLifecyclePhase::Active => window.notify_active_status_change(true),
+                AppLifecyclePhase::Inactive => window.notify_active_status_change(false),
+                AppLifecyclePhase::Background | AppLifecyclePhase::Disconnected => {
+                    window.notify_active_status_change(false);
+                    window.notify_visibility_change(WindowVisibility::Hidden);
+                }
+            }
+        }
+        let app_wide = match phase {
+            AppLifecyclePhase::Background => !self.other_scene_in_foreground(scene),
+            AppLifecyclePhase::Disconnected => !self
+                .scenes
+                .borrow()
+                .iter()
+                .any(|entry| entry.scene.is_some() && !entry.is_scene(scene)),
+            _ => true,
+        };
+        if app_wide {
+            self.app_lifecycle.with(|callback| callback(phase));
+        }
     }
 
     fn open_urls(&self, contexts: &NSSet<UIOpenURLContext>) {
@@ -202,7 +427,9 @@ impl SceneConnectionOptions {
 }
 
 define_class!(
-    #[unsafe(super = NSObject)]
+    // Markie patch: a UIResponder, at the end of the responder chain, so
+    // UIKit asks it to build the main menu and sends it menu commands.
+    #[unsafe(super(UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "GPUIIosAppDelegate"]
     #[ivars = Weak<IosPlatformState>]
@@ -218,6 +445,42 @@ define_class!(
                 .unwrap_or_default();
             let this = this.set_ivars(platform);
             unsafe { msg_send![super(this), init] }
+        }
+
+        // Markie patch: the menu bar (menus.rs).
+        #[unsafe(method(buildMenuWithBuilder:))]
+        fn build_menu(&self, builder: &ProtocolObject<dyn UIMenuBuilder>) {
+            unsafe {
+                let _: () = msg_send![super(self), buildMenuWithBuilder: builder];
+            }
+            if let Some(platform) = self.ivars().upgrade() {
+                platform.build_main_menu(builder);
+            }
+        }
+
+        #[unsafe(method(gpuiMenuItem:))]
+        fn menu_item(&self, command: &UICommand) {
+            if let (Some(platform), Some(tag)) = (self.ivars().upgrade(), command_tag(command)) {
+                platform.perform_menu_item(tag);
+            }
+        }
+
+        #[unsafe(method(validateCommand:))]
+        fn validate_command(&self, command: &UICommand) {
+            unsafe {
+                let _: () = msg_send![super(self), validateCommand: command];
+            }
+            if unsafe { command.action() } != sel!(gpuiMenuItem:) {
+                return;
+            }
+            if let (Some(platform), Some(tag)) = (self.ivars().upgrade(), command_tag(command)) {
+                let enabled = platform.validate_menu_item(tag);
+                command.setAttributes(if enabled {
+                    UIMenuElementAttributes::empty()
+                } else {
+                    UIMenuElementAttributes::Disabled
+                });
+            }
         }
     }
 
@@ -248,6 +511,18 @@ define_class!(
                 configuration.setDelegateClass(Some(SceneDelegate::class()));
             }
             configuration
+        }
+
+        // Markie patch: closing a window's scene closes the window.
+        #[unsafe(method(application:didDiscardSceneSessions:))]
+        fn did_discard_scene_sessions(
+            &self,
+            _application: &UIApplication,
+            sessions: &NSSet<UISceneSession>,
+        ) {
+            if let Some(platform) = self.ivars().upgrade() {
+                platform.application.discard_sessions(sessions);
+            }
         }
 
         #[unsafe(method(applicationDidReceiveMemoryWarning:))]
@@ -301,7 +576,7 @@ define_class!(
         fn will_connect(
             &self,
             scene: &UIScene,
-            _session: &UISceneSession,
+            session: &UISceneSession,
             options: &SceneConnectionOptions,
         ) {
             let Some(scene) = scene.downcast_ref::<UIWindowScene>() else {
@@ -311,14 +586,17 @@ define_class!(
                 return;
             };
             let application = &platform.application;
-            if application.window_scene().is_some() {
-                log::error!("GPUI iOS currently supports one connected window scene");
-                return;
+            // Markie patch: every scene shows a window of its own.
+            let launching = application.finish_launching.take();
+            let shown = application.connect_scene(scene, session);
+            if let Some(launch) = launching {
+                // GPUI's first window opens in this scene.
+                launch();
+            } else if !shown {
+                // A scene iPadOS opened on its own: the app opens a window
+                // for it, which claims it as the free scene.
+                application.reopen.with(|callback| callback());
             }
-            *application.scene.borrow_mut() = Some(scene.retain());
-            application.finish_launching();
-            // UIKit can reconnect a scene without restarting the Rust application.
-            application.with_windows(|window| window.attach_to_scene(scene));
             if let Some(contexts) = options.url_contexts() {
                 application.open_urls(&contexts);
             }
@@ -328,7 +606,10 @@ define_class!(
                 }
             }
 
-            application.stop_display_link();
+            // Markie patch: one display link draws every window.
+            if application.display_link.borrow().is_some() {
+                return;
+            }
             let display_link = unsafe {
                 let display_link =
                     CADisplayLink::displayLinkWithTarget_selector(self, sel!(renderFrame:));
@@ -345,9 +626,19 @@ define_class!(
         #[unsafe(method(sceneDidDisconnect:))]
         fn did_disconnect(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
-                platform.application.stop_display_link();
-                platform.application.scene.borrow_mut().take();
-                platform.application.notify_app_lifecycle(AppLifecyclePhase::Disconnected);
+                let application = &platform.application;
+                application.notify_scene_lifecycle(scene, AppLifecyclePhase::Disconnected);
+                let mut last = true;
+                for entry in application.scenes.borrow_mut().iter_mut() {
+                    if entry.is_scene(scene) {
+                        entry.scene = None;
+                    } else if entry.scene.is_some() {
+                        last = false;
+                    }
+                }
+                if last {
+                    application.stop_display_link();
+                }
             }
         }
 
@@ -355,29 +646,31 @@ define_class!(
         fn will_enter_foreground(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
                 platform.application.set_display_link_paused(false);
-                platform.application.notify_app_lifecycle(AppLifecyclePhase::Foreground);
+                platform.application.notify_scene_lifecycle(scene, AppLifecyclePhase::Foreground);
             }
         }
 
         #[unsafe(method(sceneDidBecomeActive:))]
         fn did_become_active(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
-                platform.application.notify_app_lifecycle(AppLifecyclePhase::Active);
+                platform.application.notify_scene_lifecycle(scene, AppLifecyclePhase::Active);
             }
         }
 
         #[unsafe(method(sceneWillResignActive:))]
         fn will_resign_active(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
-                platform.application.notify_app_lifecycle(AppLifecyclePhase::Inactive);
+                platform.application.notify_scene_lifecycle(scene, AppLifecyclePhase::Inactive);
             }
         }
 
         #[unsafe(method(sceneDidEnterBackground:))]
         fn did_enter_background(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
-                platform.application.set_display_link_paused(true);
-                platform.application.notify_app_lifecycle(AppLifecyclePhase::Background);
+                if !platform.application.other_scene_in_foreground(scene) {
+                    platform.application.set_display_link_paused(true);
+                }
+                platform.application.notify_scene_lifecycle(scene, AppLifecyclePhase::Background);
             }
         }
 
@@ -397,13 +690,29 @@ define_class!(
     }
 );
 
+/// Markie patch: asks iPadOS for a new scene, for a window opened while no
+/// scene was free. The scene connects later and shows the window.
+#[allow(deprecated)] // `activateSceneSessionForRequest:` needs iOS 17.
+fn request_scene() {
+    let Some(main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+    let handler = block2::RcBlock::new(|error: std::ptr::NonNull<objc2_foundation::NSError>| {
+        log::error!("iPadOS refused a new window: {:?}", unsafe { error.as_ref() });
+    });
+    UIApplication::sharedApplication(main_thread)
+        .requestSceneSessionActivation_userActivity_options_errorHandler(
+            None,
+            None,
+            None,
+            Some(&handler),
+        );
+}
+
 impl SceneDelegate {
     fn platform_for_scene(&self, scene: &UIScene) -> Option<Rc<IosPlatformState>> {
         let platform = self.ivars().upgrade()?;
-        let owns_scene = platform
-            .application
-            .window_scene()
-            .is_some_and(|current| std::ptr::eq::<UIScene>(&**current, scene));
+        let owns_scene = platform.application.owns_scene(scene);
         owns_scene.then_some(platform)
     }
 }

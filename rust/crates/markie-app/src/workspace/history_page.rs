@@ -38,7 +38,7 @@ use markie_rich::edit::Unit;
 use markie_rich::model::TextStyle;
 use markie_rich::{BlockContent, Document};
 
-use super::chrome::{TITLE_BAR_HEIGHT, hover_fill, icon, menu_panel, no_drag};
+use super::chrome::{TitleBarInsets, hover_fill, icon, menu_panel, no_drag};
 use super::history_model::{HistoryModel, VersionId};
 use super::{DocKind, OpenDoc, Workspace};
 use crate::themes::{self, Palette, hex};
@@ -653,7 +653,7 @@ impl Workspace {
         }
         self.history_sync_view(cx);
         let p = themes::palette(cx);
-        let header = self.render_history_header(&p, cx);
+        let header = self.render_history_header(&p, TitleBarInsets::for_window(window), cx);
         let document = self.render_history_document(&p, cx);
         let panel = self.render_history_panel(&p, window, cx);
         let page = self.history_page.as_ref().expect("the page is open");
@@ -721,7 +721,7 @@ impl Workspace {
         head_ms.unwrap_or_else(|| now().timestamp_millis())
     }
 
-    fn render_history_header(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history_header(&self, p: &Palette, insets: TitleBarInsets, cx: &mut Context<Self>) -> AnyElement {
         let page = self.history_page.as_ref().expect("the page is open");
         let (heading, named) = self.history_heading();
         let selected = page.model.selected.clone();
@@ -802,8 +802,9 @@ impl Workspace {
         });
         let notice = page.notice.as_ref().map(|(text, _)| div().text_size(px(12.)).text_color(p.muted).child(text.clone()));
         TitleBar::new()
-            .h(px(TITLE_BAR_HEIGHT))
-            .pl(px(82.))
+            .h(px(insets.height()))
+            .pt(px(insets.top))
+            .pl(px(insets.left))
             .pr(px(12.))
             .bg(p.surface)
             .border_color(p.border)

@@ -32,6 +32,7 @@ percent-encoding = "2"
 # (data protection keychain) feature. iPad spike: docs/rust-port/IPAD-SPIKE.md.
 [target.'cfg(target_os = "ios")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["protected"] }
+keyring-core = "1"
 
 [dev-dependencies]
 wiremock = "0.6"

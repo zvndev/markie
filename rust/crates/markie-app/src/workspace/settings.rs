@@ -121,7 +121,9 @@ impl Workspace {
             SettingsSection::Files => div()
                 .child(self.render_bring_docs_setting(t, cx))
                 .child(self.render_google_docs_setting(t, cx))
-                .child(self.render_files(t, cx))
+                // iPad: Files chooses the app from the document types in
+                // Info.plist; there is no default to set, so no "Open with Markie".
+                .when(!cfg!(target_os = "ios"), |el| el.child(self.render_files(t, cx)))
                 .into_any_element(),
             SettingsSection::Agents => self.render_agents_section(t, cx),
             SettingsSection::Advanced => self.render_advanced(t, window, cx),
@@ -206,7 +208,10 @@ impl Workspace {
             .child(format!("You are running {} {}.", markie_core::paths::APP_NAME, markie_core::paths::APP_VERSION));
         // The public app reads the early-access feed when this is on
         // (updates.rs); the nightly has one feed and the dev build none.
-        let updates = if markie_core::paths::PUBLIC {
+        let updates = if cfg!(target_os = "ios") {
+            // iPad: the App Store updates the app, so there is no update channel to choose.
+            div().mb(px(20.)).child(section_label("Version", t).mb(px(8.))).child(running)
+        } else if markie_core::paths::PUBLIC {
             self.early_access_setting(t, cx).child(running)
         } else {
             setting_block("Updates", EARLY_ACCESS_LABEL, EARLY_ACCESS_DETAIL, false, t).child(running)

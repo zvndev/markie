@@ -53,17 +53,18 @@ const TOUCH_ID_OFFER_FILE: &str = "vault-touch-id-offer";
 
 type Repo = VaultRepository<FileVaultStorage>;
 
-#[cfg(target_os = "macos")]
+// Touch ID on the Mac; Face ID (or Touch ID) on iPad, through the same LAContext.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 type Bio = markie_vault::device::MacTouchId;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn biometric() -> Bio {
     markie_vault::device::MacTouchId
 }
 
 /// Windows Hello and a Linux keyring prompt are not wired yet: no device unlock there.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub struct NoBiometric;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Biometric for NoBiometric {
     fn can_prompt(&self) -> bool {
         false
@@ -72,9 +73,9 @@ impl Biometric for NoBiometric {
         Err(PromptDeclined)
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 type Bio = NoBiometric;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn biometric() -> Bio {
     NoBiometric
 }
@@ -95,7 +96,7 @@ impl<B: Biometric, S: SecretStore> PageKeeper for TouchIdKeeper<B, S> {
     }
 }
 
-type Keeper = dyn PageKeeper;
+pub(crate) type Keeper = dyn PageKeeper;
 
 /// Scene mode (`--features scene` and `MARKIE_RS_SCENE`): Touch ID and the
 /// clipboard are in-memory doubles, and the hidden window counts as shown.
@@ -103,7 +104,7 @@ fn scene_mode() -> bool {
     cfg!(feature = "scene") && std::env::var_os("MARKIE_RS_SCENE").is_some()
 }
 
-fn page_keeper() -> Arc<Keeper> {
+pub(crate) fn page_keeper() -> Arc<Keeper> {
     if scene_mode() {
         return Arc::new(TouchIdKeeper::new(markie_vault::device::FakeBiometric::default(), markie_vault::device::MemorySecretStore::default()));
     }
@@ -634,9 +635,18 @@ fn secret_pasteboard() -> Box<dyn markie_vault::clipboard::Clipboard> {
     Box::new(markie_vault::clipboard::MacPasteboard)
 }
 
+/// iPad: local-only, with an expiry (markie_vault::clipboard::IosPasteboard).
+#[cfg(target_os = "ios")]
+fn secret_pasteboard() -> Box<dyn markie_vault::clipboard::Clipboard> {
+    if scene_mode() {
+        return Box::new(Nowhere);
+    }
+    Box::new(markie_vault::clipboard::IosPasteboard)
+}
+
 /// Windows and Linux need their own concealed clipboard writer; until then a
 /// copy goes nowhere rather than into a clipboard history.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn secret_pasteboard() -> Box<dyn markie_vault::clipboard::Clipboard> {
     Box::new(Nowhere)
 }

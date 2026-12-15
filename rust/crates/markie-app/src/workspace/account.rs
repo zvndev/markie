@@ -914,6 +914,15 @@ impl SignInForm {
         let quiet = store.config.dev && std::env::var_os("MARKIE_RS_NO_BROWSER").is_some();
         match store.browser_start_url(provider) {
             Some(url) if quiet => eprintln!("markie-rs: browser sign-in start (not opened): {url}"),
+            // iPad: the system sign-in sheet, which hands markie-rs://auth
+            // back to the app's open-URL callback (ios/web_auth.rs).
+            #[cfg(target_os = "ios")]
+            Some(url) => {
+                if let Err(e) = crate::ios::web_auth::start(&url) {
+                    self.error = Some(format!("{e} Use an email code instead."));
+                }
+            }
+            #[cfg(not(target_os = "ios"))]
             Some(url) => cx.open_url(&url),
             None => self.error = Some(format!("Couldn't start {label} sign-in on this machine. Use an email code instead.")),
         }

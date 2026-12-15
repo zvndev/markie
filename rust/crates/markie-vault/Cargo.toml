@@ -20,17 +20,23 @@ zeroize = "1"
 regex = "1"
 keyring = "4"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+# Touch ID (Mac) and Face ID (iPad) share LocalAuthentication.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
-objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "LAError", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSDate", "NSDictionary", "NSArray", "NSValue"] }
+objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "LAError", "LABiometryType", "block2"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
 
 # keyring's Apple store refuses to build for iOS without its `protected`
 # (data protection keychain) feature. iPad spike: docs/rust-port/IPAD-SPIKE.md.
 [target.'cfg(target_os = "ios")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["protected"] }
+keyring-core = "1"
+# The secret clipboard: UIPasteboard with local-only and an expiry.
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIPasteboard"] }
 
 [dev-dependencies]
 tempfile.workspace = true

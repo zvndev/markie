@@ -193,7 +193,9 @@ fn menu_icon(action: RowAction, starred: bool, color: Hsla) -> AnyElement {
 
 /// `revealWord`: what the platform's file manager is called.
 fn reveal_label() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "ios") {
+        "Share…"
+    } else if cfg!(target_os = "macos") {
         "Show in Finder"
     } else if cfg!(windows) {
         "Show in Explorer"

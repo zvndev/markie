@@ -4,6 +4,8 @@ mod application;
 mod display;
 mod events;
 mod platform;
+// Markie patch: print, share and sign-in helpers for the iPad app.
+mod system;
 mod text_input;
 // Markie patch: iOS text selection.
 mod text_selection;
@@ -51,6 +53,7 @@ impl<T> CallbackSlot<T> {
 
 pub(crate) use display::*;
 pub use platform::*;
+pub use system::*;
 pub use window::set_status_bar_style;
 pub(crate) use window::*;
 

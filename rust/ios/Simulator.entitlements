@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The simulator reads an app's entitlements from its __TEXT,__entitlements
+     section, as Xcode writes it for "Sign to Run Locally". The data protection
+     keychain refuses an app without an application identifier and access group.
+     scripts/ios-sim.sh links this in. Device builds use Markie.entitlements. -->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>SIMULATOR.com.zvn.markie.rs.ipadspike</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>SIMULATOR.com.zvn.markie.rs.ipadspike</string>
+	</array>
+</dict>
+</plist>

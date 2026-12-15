@@ -1,4 +1,6 @@
 //! App dispatch for the local bridge, and local/remote MCP setup.
+// The iPad runs no local bridge, so its request path goes unused there.
+#![cfg_attr(target_os = "ios", allow(dead_code, unused_imports))]
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -64,7 +66,11 @@ impl Workspace {
     pub(super) fn start_agent_bridge(&mut self, window: &Window, cx: &mut Context<Self>) {
         #[cfg(not(unix))]
         let _ = (window, cx);
-        #[cfg(unix)]
+        // iPad: no local agents can reach a socket in the app's sandbox, so no
+        // local bridge. Cloud (remote) agents still work.
+        #[cfg(target_os = "ios")]
+        let _ = (window, cx);
+        #[cfg(all(unix, not(target_os = "ios")))]
         {
             let (send, mut receive) =
                 futures::channel::mpsc::unbounded::<(Request, std::sync::mpsc::SyncSender<Reply>)>(
@@ -326,6 +332,10 @@ impl Workspace {
             fresh: None,
             error: None,
         });
+        // iPad: only Cloud agents, so the panel opens on them.
+        if cfg!(target_os = "ios") {
+            panel.update(cx, |p, cx| p.open_remote(cx));
+        }
         let template = self.setting_or("style_template", "markie");
         window.open_dialog(cx, move |dialog, _, cx| {
             // A stray click outside must not throw away a token that cannot
@@ -900,7 +910,7 @@ impl Render for AgentsPanel {
                 "Connect an agent to Markie"
             }))
             .child(Button::new("close-agents").small().ghost().label("×").on_click(cx.listener(|this, _, window, cx| {
-                if this.remote {
+                if this.remote && !cfg!(target_os = "ios") {
                     this.remote = false;
                     this.fresh = None;
                     cx.notify();

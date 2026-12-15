@@ -125,6 +125,10 @@ pub mod early_access {
 fn plan() -> Option<&'static Plan> {
     static PLAN: OnceLock<Option<Plan>> = OnceLock::new();
     PLAN.get_or_init(|| {
+        // iPad: the App Store updates the app; no updater, no menu item.
+        if cfg!(target_os = "ios") {
+            return None;
+        }
         decide(
             Channel::of_this_build(),
             std::env::current_exe().ok().as_deref(),

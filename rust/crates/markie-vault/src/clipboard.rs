@@ -151,6 +151,47 @@ impl Clipboard for MacPasteboard {
     }
 }
 
+/// The iPad's general pasteboard. The secret is local-only, so Universal
+/// Clipboard never sends it to the person's other devices, and it carries an
+/// expiry, so iOS drops it even if Markie is suspended before its own clear
+/// timer fires. The type is the plain text UTI, which every app pastes.
+#[cfg(target_os = "ios")]
+pub struct IosPasteboard;
+
+#[cfg(target_os = "ios")]
+impl Clipboard for IosPasteboard {
+    fn read_text(&self) -> Option<String> {
+        use objc2_ui_kit::UIPasteboard;
+        unsafe { UIPasteboard::generalPasteboard().string().map(|s| s.to_string()) }
+    }
+    fn write_secret(&self, text: &str) {
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSArray, NSDate, NSDictionary, NSNumber, NSString};
+        use objc2_ui_kit::{UIPasteboard, UIPasteboardOptionExpirationDate, UIPasteboardOptionLocalOnly};
+        fn any<T: objc2::Message>(object: Retained<T>) -> Retained<AnyObject> {
+            // SAFETY: every Objective-C object is an AnyObject.
+            unsafe { Retained::cast_unchecked(object) }
+        }
+        unsafe {
+            let item: Retained<NSDictionary<NSString, AnyObject>> =
+                NSDictionary::from_retained_objects(&[&*NSString::from_str("public.utf8-plain-text")], &[any(NSString::from_str(text))]);
+            let items = NSArray::from_retained_slice(&[item]);
+            let expires = NSDate::dateWithTimeIntervalSinceNow(CLEAR_AFTER.as_secs_f64());
+            let options: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_retained_objects(
+                &[UIPasteboardOptionLocalOnly, UIPasteboardOptionExpirationDate],
+                &[any(NSNumber::new_bool(true)), any(expires)],
+            );
+            UIPasteboard::generalPasteboard().setItems_options(&items, &options);
+        }
+    }
+    fn clear(&self) {
+        use objc2_foundation::NSArray;
+        use objc2_ui_kit::UIPasteboard;
+        unsafe { UIPasteboard::generalPasteboard().setItems(&NSArray::new()) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

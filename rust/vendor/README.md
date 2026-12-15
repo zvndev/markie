@@ -27,6 +27,7 @@ Left out of the published source: the `examples` and `tests` folders, their `[[e
 
 Changes so far:
 
+- iPad system services (lane E): `src/ios/system.rs` adds `key_window`, `top_view_controller`, `anchor_rect`, `share_paths` (a share sheet anchored as a popover) and `deliver_open_urls` (hands a `markie-rs://` callback URL to the app's open-URLs handler). `src/ios.rs` declares and re-exports it. In `src/ios/platform.rs`, `reveal_path` and `open_with_system` open the share sheet, since iOS has no Finder.
 - iOS text selection (lane C, ENG-9430). New `src/ios/text_selection.rs`, with hooks in `window.rs`, `text_input.rs`, `ios.rs` and the `objc2-ui-kit` features in `Cargo.toml`:
   - A `UITextInteraction` in editable mode on the Metal view, with the hidden `TextInputView` as its `UITextInput`. UIKit draws the loupe, the handles, the highlight and the edit menu from the input handler's geometry.
   - `gestureRecognizerShouldBegin:` routes each recognizer to its own rule. The back gesture keeps its rule; the trackpad scroll recognizer always begins (the back gesture's rule used to refuse it); UIKit's text gestures begin only inside the focused input's element. A single tap goes to UIKit only on the selection or the caret, so other taps still place the caret, follow links and press buttons in GPUI. A drag that is not a long press or a handle drag still scrolls.

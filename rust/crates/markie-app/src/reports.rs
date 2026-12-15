@@ -34,7 +34,9 @@
 //! Each fingerprint goes once per launch, at most [`MAX_PER_LAUNCH`] reports
 //! go per launch, and nothing here ever blocks the app or fails loudly.
 //! Little Friend receives reports only from the Mac app (`p: "macos"`), so
-//! other platforms never send.
+//! other platforms never send. The iPad build (rust/ipad) reports too, as
+//! `p: "ios"`, and its native crashes and hangs come from MetricKit
+//! ([`metrickit_reports`]); it is a dev build, so its reports are test traffic.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -54,7 +56,15 @@ pub const SITE_KEY: &str = "lf_8KxN3UVkWzJvjoLx7UW5phtv";
 pub const APP_ID: &str = "com.zvn.markie";
 /// `sv`: at most 24 characters reach the collector.
 pub const SDK: &str = concat!("markie-rs-", env!("CARGO_PKG_VERSION"));
+/// The app block's platform and device kind.
+#[cfg(not(target_os = "ios"))]
+const PLATFORM: (&str, &str) = ("macos", "desktop");
+#[cfg(target_os = "ios")]
+const PLATFORM: (&str, &str) = ("ios", "tablet");
 pub const PREFS_FILE: &str = "crash-reports.json";
+/// MetricKit payloads already turned into reports, by digest (iPad only).
+#[cfg(any(target_os = "ios", test))]
+pub const METRICKIT_SEEN_FILE: &str = "metrickit-seen.json";
 pub const PENDING_DIR: &str = "crash-reports";
 pub const MARKER_FILE: &str = "running.json";
 /// Reports sent per launch, and reports kept waiting on disk.
@@ -116,7 +126,7 @@ fn data_dir() -> PathBuf {
 /// Whether reports go from this process. `MARKIE_RS_REPORTS=0` turns them off
 /// for a scripted run.
 pub fn enabled() -> bool {
-    if !cfg!(target_os = "macos") || std::env::var("MARKIE_RS_REPORTS").is_ok_and(|v| v == "0") {
+    if !cfg!(any(target_os = "macos", target_os = "ios")) || std::env::var("MARKIE_RS_REPORTS").is_ok_and(|v| v == "0") {
         return false;
     }
     match CHOICE.load(Ordering::Relaxed) {
@@ -739,6 +749,156 @@ pub fn unclean_exit_report(ctx: &Context, marker: &Marker) -> Report {
     r
 }
 
+// ── MetricKit (iPad) ──
+
+#[cfg(any(target_os = "ios", test))]
+pub use metrickit::*;
+
+#[cfg(any(target_os = "ios", test))]
+mod metrickit {
+    use super::*;
+
+    /// One frame of a MetricKit call stack: the binary and the offset into its
+    /// text segment. Never a path: MetricKit gives binary names only.
+    fn metrickit_frame(frame: &Value) -> Frame {
+        let binary = frame.get("binaryName").and_then(Value::as_str).unwrap_or("?");
+        let offset = frame.get("offsetIntoBinaryTextSegment").and_then(Value::as_u64).unwrap_or(0);
+        let function = truncate(&format!("{binary} +0x{offset:x}"), MAX_FUNCTION);
+        Frame { function: Some(function), file: None, line: None, col: None }
+    }
+
+    /// The frames of the attributed thread (the crashed or hung one), innermost
+    /// first, at most [`MAX_FRAMES`]. MetricKit nests each caller as the only
+    /// `subFrames` entry of its callee.
+    fn metrickit_frames(tree: Option<&Value>) -> Vec<Frame> {
+        let Some(stacks) = tree.and_then(|t| t.get("callStacks")).and_then(Value::as_array) else { return Vec::new() };
+        let stack = stacks
+            .iter()
+            .find(|s| s.get("threadAttributed").and_then(Value::as_bool) == Some(true))
+            .or_else(|| stacks.first());
+        let mut out = Vec::new();
+        let mut next = stack.and_then(|s| s.get("callStackRootFrames")).and_then(Value::as_array).and_then(|f| f.first());
+        while let Some(frame) = next {
+            if out.len() >= MAX_FRAMES {
+                break;
+            }
+            out.push(metrickit_frame(frame));
+            next = frame.get("subFrames").and_then(Value::as_array).and_then(|f| f.first());
+        }
+        out
+    }
+
+    /// Mach exception types MetricKit reports by number.
+    fn exception_name(code: i64) -> Option<&'static str> {
+        Some(match code {
+            1 => "EXC_BAD_ACCESS",
+            2 => "EXC_BAD_INSTRUCTION",
+            3 => "EXC_ARITHMETIC",
+            4 => "EXC_EMULATION",
+            5 => "EXC_SOFTWARE",
+            6 => "EXC_BREAKPOINT",
+            10 => "EXC_CRASH",
+            11 => "EXC_RESOURCE",
+            12 => "EXC_GUARD",
+            _ => return None,
+        })
+    }
+
+    fn signal_name(signal: i64) -> Option<&'static str> {
+        Some(match signal {
+            4 => "SIGILL",
+            5 => "SIGTRAP",
+            6 => "SIGABRT",
+            7 => "SIGEMT",
+            8 => "SIGFPE",
+            9 => "SIGKILL",
+            10 => "SIGBUS",
+            11 => "SIGSEGV",
+            12 => "SIGSYS",
+            13 => "SIGPIPE",
+            _ => return None,
+        })
+    }
+
+    /// The reports in one MetricKit diagnostic payload (`MXDiagnosticPayload`'s
+    /// `JSONRepresentation`): one `NativeCrash` per crash and one `Hang` per hang.
+    /// The message is the exception, signal and termination reason, scrubbed; the
+    /// stack is binary names and offsets.
+    pub fn metrickit_reports(ctx: &Context, payload: &Value) -> Vec<Report> {
+        let at = |d: &Value| d.get("diagnosticMetaData").and_then(|m| m.get("appVersion")).and_then(Value::as_str).map(str::to_string);
+        let mut out = Vec::new();
+        for crash in payload.get("crashDiagnostics").and_then(Value::as_array).into_iter().flatten() {
+            let meta = crash.get("diagnosticMetaData").cloned().unwrap_or(Value::Null);
+            let exception = meta.get("exceptionType").and_then(Value::as_i64).and_then(exception_name);
+            let signal = meta.get("signal").and_then(Value::as_i64).and_then(signal_name);
+            let reason = meta.get("terminationReason").and_then(Value::as_str).map(|r| scrub_message(r, &ctx.home));
+            let parts: Vec<String> = [exception.map(str::to_string), signal.map(str::to_string), reason].into_iter().flatten().collect();
+            let msg = truncate(&if parts.is_empty() { "Markie crashed".to_string() } else { parts.join(" ") }, MAX_MESSAGE);
+            let mut r = report(ctx, "NativeCrash".into(), msg, None, metrickit_frames(crash.get("callStackTree")), false, "metrickit");
+            if let Some(v) = at(crash) {
+                r.release = v;
+            }
+            out.push(r);
+        }
+        for hang in payload.get("hangDiagnostics").and_then(Value::as_array).into_iter().flatten() {
+            let duration = hang.get("diagnosticMetaData").and_then(|m| m.get("hangDuration")).and_then(Value::as_str).unwrap_or("");
+            // "2.5 sec": whole seconds only, so hangs group together.
+            let secs = duration.split_whitespace().next().and_then(|n| n.parse::<f64>().ok()).map(|n| n.round() as u64);
+            let msg = match secs {
+                Some(n) => format!("Main thread hung for about {n} s"),
+                None => "Main thread hung".to_string(),
+            };
+            let mut r = report(ctx, "Hang".into(), msg, None, metrickit_frames(hang.get("callStackTree")), false, "metrickit");
+            if let Some(v) = at(hang) {
+                r.release = v;
+            }
+            out.push(r);
+        }
+        out
+    }
+
+    /// A payload's digest, to remember it was handled.
+    fn payload_digest(bytes: &[u8]) -> String {
+        format!("{:016x}", bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)))
+    }
+
+    /// Whether `digest` is new, remembering it if so. Keeps the last 64.
+    pub fn metrickit_first_time(dir: &Path, digest: &str) -> bool {
+        let path = dir.join(METRICKIT_SEEN_FILE);
+        let mut seen: Vec<String> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if seen.iter().any(|d| d == digest) {
+            return false;
+        }
+        seen.push(digest.to_string());
+        let skip = seen.len().saturating_sub(64);
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(&path, serde_json::to_string(&seen[skip..]).unwrap_or_default());
+        true
+    }
+
+    /// From MetricKit's subscriber (ios/metrics.rs): a payload's JSON, once.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub fn record_metrickit_json(bytes: &[u8]) {
+        let _ = std::panic::catch_unwind(|| {
+            let dir = data_dir();
+            if !enabled() || !metrickit_first_time(&dir, &payload_digest(bytes)) {
+                return;
+            }
+            let Ok(payload) = serde_json::from_slice::<Value>(bytes) else { return };
+            let ctx = Context::current();
+            let mut wrote = false;
+            for r in metrickit_reports(&ctx, &payload) {
+                if admit(&r) && write_pending(&dir, &r) {
+                    wrote = true;
+                }
+            }
+            if wrote {
+                schedule_send(Duration::from_secs(1));
+            }
+        });
+    }
+}
+
 /// What groups a report, the way Little Friend's `errorFingerprint` reads
 /// its fields: kind, type, message and file. FNV-1a, for this launch only.
 pub fn fingerprint(r: &Report) -> u64 {
@@ -820,7 +980,7 @@ pub fn wire_batch(events: Vec<Value>, release: &str, test: bool) -> Value {
         "k": SITE_KEY,
         "m": "a",
         "sv": SDK,
-        "a": {"i": APP_ID, "p": "macos", "d": "desktop", "v": release},
+        "a": {"i": APP_ID, "p": PLATFORM.0, "d": PLATFORM.1, "v": release},
         "e": events,
     });
     if test {
@@ -1106,6 +1266,48 @@ fn record(build: impl FnOnce(&Context) -> Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrickit_crashes_and_hangs_become_scrubbed_reports() {
+        let payload = json!({
+            "timeStampBegin": "2026-12-13 00:00:00",
+            "crashDiagnostics": [{
+                "diagnosticMetaData": {"appVersion": "0.10.3", "exceptionType": 1, "signal": 11,
+                    "terminationReason": "Namespace SIGNAL, Code 11 at /Users/kirby/Documents/secret.md"},
+                "callStackTree": {"callStackPerThread": true, "callStacks": [
+                    {"threadAttributed": false, "callStackRootFrames": [{"binaryName": "libsystem_kernel.dylib", "offsetIntoBinaryTextSegment": 1}]},
+                    {"threadAttributed": true, "callStackRootFrames": [{"binaryName": "markie-rs", "offsetIntoBinaryTextSegment": 4096,
+                        "subFrames": [{"binaryName": "UIKitCore", "offsetIntoBinaryTextSegment": 255}]}]}
+                ]}
+            }],
+            "hangDiagnostics": [{
+                "diagnosticMetaData": {"appVersion": "0.10.3", "hangDuration": "2.6 sec"},
+                "callStackTree": {"callStacks": [{"threadAttributed": true, "callStackRootFrames": [{"binaryName": "markie-rs", "offsetIntoBinaryTextSegment": 16}]}]}
+            }]
+        });
+        let reports = metrickit_reports(&ctx(), &payload);
+        assert_eq!(reports.len(), 2);
+        let crash = &reports[0];
+        assert_eq!(crash.name, "NativeCrash");
+        assert!(crash.msg.starts_with("EXC_BAD_ACCESS SIGSEGV"), "{}", crash.msg);
+        assert!(!crash.msg.contains("secret.md") && !crash.msg.contains("kirby"), "{}", crash.msg);
+        assert_eq!(crash.frames.iter().map(|f| f.function.clone().unwrap()).collect::<Vec<_>>(), ["markie-rs +0x1000", "UIKitCore +0xff"]);
+        assert!(crash.frames.iter().all(|f| f.file.is_none()));
+        assert_eq!(crash.source, "metrickit");
+        let hang = &reports[1];
+        assert_eq!(hang.name, "Hang");
+        assert_eq!(hang.msg, "Main thread hung for about 3 s");
+        assert_eq!(hang.frames.len(), 1);
+        assert!(metrickit_reports(&ctx(), &json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_metrickit_payload_is_handled_once() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(metrickit_first_time(dir.path(), "a"));
+        assert!(!metrickit_first_time(dir.path(), "a"));
+        assert!(metrickit_first_time(dir.path(), "b"));
+    }
 
     fn ctx() -> Context {
         Context {

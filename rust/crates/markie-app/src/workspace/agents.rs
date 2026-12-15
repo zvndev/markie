@@ -1045,7 +1045,13 @@ impl AgentsPanel {
     }
 
     fn remote_body(&self, cx: &mut Context<Self>) -> Div {
-        let mut content = v_flex().gap_2().child(paragraph("For an agent that does not run on this computer, such as Claude on your phone or in the cloud. It connects to Markie Cloud with a token you make here. A token can create documents, and it can read and edit only the documents that same token created. It cannot reach your other documents, the ones another token made, or the ones an agent on this computer put in your Cloud. The documents a token makes stay private to you and open in the Markie app.", cx).mb_2());
+        // iPad: every agent is a remote one, and none runs on the iPad.
+        let intro = if cfg!(target_os = "ios") {
+            "For an agent such as Claude on your computer, your phone or in the cloud. It connects to Markie Cloud with a token you make here. A token can create documents, and it can read and edit only the documents that same token created. It cannot reach your other documents or the ones another token made. The documents a token makes stay private to you and open in the Markie app."
+        } else {
+            "For an agent that does not run on this computer, such as Claude on your phone or in the cloud. It connects to Markie Cloud with a token you make here. A token can create documents, and it can read and edit only the documents that same token created. It cannot reach your other documents, the ones another token made, or the ones an agent on this computer put in your Cloud. The documents a token makes stay private to you and open in the Markie app."
+        };
+        let mut content = v_flex().gap_2().child(paragraph(intro, cx).mb_2());
         if self.checking {
             return content.child(paragraph("Checking your Markie Cloud sign-in…", cx));
         }

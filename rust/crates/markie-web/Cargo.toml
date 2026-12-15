@@ -23,6 +23,9 @@ raw-window-handle = { version = "0.6", optional = true }
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIView", "UIResponder", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+# Links in a web view open through UIApplication: iPadOS has no /usr/bin/open.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSURL", "NSString", "NSDictionary"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -5749,7 +5749,9 @@ version = "0.10.3"
 dependencies = [
  "base64 0.22.1",
  "markie-export",
+ "objc2 0.6.5",
  "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
  "objc2-ui-kit",
  "raw-window-handle",
  "sha2 0.10.9",

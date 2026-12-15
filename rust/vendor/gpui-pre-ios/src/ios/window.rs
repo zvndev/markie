@@ -1828,14 +1828,16 @@ impl PlatformWindow for IosWindow {
         handler
     }
 
+    // Markie patch (lane J): a UIKit alert. GPUI's own in-window prompt
+    // cannot be answered by touch on iOS.
     fn prompt(
         &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
+        level: PromptLevel,
+        msg: &str,
+        detail: Option<&str>,
+        answers: &[PromptButton],
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
+        super::alert::show(&self.window, level, msg, detail, answers)
     }
 
     fn activate(&self) {

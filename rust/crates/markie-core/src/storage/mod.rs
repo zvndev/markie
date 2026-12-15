@@ -12,6 +12,7 @@
 pub mod bookmarks;
 pub mod container;
 pub mod icloud;
+pub mod outside;
 
 use std::path::Path;
 
@@ -26,9 +27,10 @@ pub fn is_ours(path: &Path) -> bool {
 pub enum Reach {
     /// Markie owns the folder: a temp file beside the original, renamed over it.
     Replace,
-    /// Access covers the file only (a file from the Files app). It is
-    /// written where it is, as the Files app's own editors do.
-    InPlace,
+    /// Access covers the file only (a file from the Files app). The new
+    /// bytes are staged in a folder Markie owns and swapped in whole
+    /// ([`outside`]).
+    Outside,
 }
 
 /// Runs a read of `path`. On iOS: access to an outside file is started again
@@ -49,7 +51,9 @@ pub fn reading<T>(path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::i
 }
 
 /// Runs a save of `path`, telling the closure how to reach the file. On iOS,
-/// as [`reading`], with a coordinated write for iCloud Drive.
+/// as [`reading`], inside a coordinated write for replacing, both for iCloud
+/// Drive and for a file from outside the app. An outside file's bookmark is
+/// made again after the save, because the swap gave it a new identity.
 pub fn writing<T>(path: &Path, f: impl FnOnce(Reach) -> std::io::Result<T>) -> std::io::Result<T> {
     #[cfg(target_os = "ios")]
     {
@@ -58,7 +62,9 @@ pub fn writing<T>(path: &Path, f: impl FnOnce(Reach) -> std::io::Result<T>) -> s
         }
         if !container::is_inside(path) {
             bookmarks::ensure(path);
-            return f(Reach::InPlace);
+            let saved = icloud::coordinate::write(path, || f(Reach::Outside))?;
+            bookmarks::refresh(path);
+            return Ok(saved);
         }
     }
     let _ = path;

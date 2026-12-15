@@ -1,5 +1,7 @@
 //! UIKit-backed implementation details for the iOS GPUI platform.
 
+// Markie patch (lane J): prompts as UIKit alerts.
+mod alert;
 mod application;
 mod display;
 mod events;

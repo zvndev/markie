@@ -1897,7 +1897,7 @@ impl Workspace {
     /// File › Make Private… and the other ways in: the open document, or `path`.
     pub(super) fn make_private_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !path.is_file() {
-            window.push_notification("Only a file on this Mac can be made private.", cx);
+            window.push_notification(super::ui::device_words("Only a file on this Mac can be made private."), cx);
             return;
         }
         let cloud = self.cloud.bindings.get(&path).is_some_and(|b| b.record.cloud_doc_id.is_some()) || self.cloud.remote(&path).is_some_and(|r| r.shared);

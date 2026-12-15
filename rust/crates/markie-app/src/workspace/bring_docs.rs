@@ -128,10 +128,12 @@ pub(super) fn done_notice(added: usize, folders: usize) -> String {
 /// The line under a folder: what is in it, or why there is nothing to show.
 pub(super) fn status_line(row: &Row) -> String {
     match &row.count {
+        CountState::NotYet if cfg!(target_os = "ios") => "Markie looks inside when you tap it.".into(),
         CountState::NotYet => "Markie looks inside when you tap it. macOS will ask first.".into(),
         CountState::Counting => format!("Counting\u{2026} {}", bring::thousands(row.found())),
         CountState::Counted { counts, capped } if counts.total() == 0 && !capped => "No documents here".into(),
         CountState::Counted { counts, capped } => format!("{}: {}", bring::total_label(counts.total(), *capped), bring::kinds_line(counts, *capped)),
+        CountState::NoAccess if cfg!(target_os = "ios") => "iPadOS didn\u{2019}t let Markie look inside. Choose the folder again with Choose another folder\u{2026}".into(),
         CountState::NoAccess => "macOS didn\u{2019}t let Markie look inside. Allow it in System Settings \u{203a} Privacy & Security \u{203a} Files and Folders.".into(),
         CountState::Missing => "This folder is no longer there.".into(),
     }

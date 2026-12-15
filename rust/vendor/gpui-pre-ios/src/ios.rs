@@ -3,6 +3,8 @@
 mod application;
 mod display;
 mod events;
+// Markie patch: the menu bar.
+mod menus;
 mod platform;
 mod text_input;
 mod window;

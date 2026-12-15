@@ -7,6 +7,9 @@
 #[cfg(target_os = "ios")]
 pub mod ios;
 
+// Markie patch: hardware keys and menu shortcuts, platform-free so its tests run on the host.
+pub mod keys;
+
 #[cfg(target_os = "ios")]
 pub use ios::{IosPlatform, current_platform};
 

@@ -127,9 +127,45 @@ pub(super) fn vrule(p: &Palette) -> Div {
 
 // ---------------------------------------------------------------- workspace
 
-/// The room between the traffic lights' 82pt and the 16pt right margin.
-fn title_bar_content_width(viewport: f32) -> f32 {
-    (viewport - 82. - 16.).max(0.)
+/// Where the title bar's content starts. On the Mac it clears the traffic
+/// lights (82pt from the left). On iPad there are none: it starts 16pt in,
+/// and the bar grows by the top safe area so its buttons sit below the
+/// status bar, where they can be tapped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TitleBarInsets {
+    pub top: f32,
+    pub left: f32,
+}
+
+impl TitleBarInsets {
+    pub(super) const MAC: Self = Self { top: 0., left: 82. };
+
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn for_window(_window: &Window) -> Self {
+        Self::MAC
+    }
+
+    /// iPad: the safe area GPUI's iOS backend reports.
+    #[cfg(target_os = "ios")]
+    pub(super) fn for_window(window: &Window) -> Self {
+        let safe = window.insets().safe_area;
+        Self::ipad(f32::from(safe.top), f32::from(safe.left))
+    }
+
+    #[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+    pub(super) fn ipad(safe_top: f32, safe_left: f32) -> Self {
+        Self { top: safe_top.max(0.), left: 16. + safe_left.max(0.) }
+    }
+
+    /// The bar's height: the Mac's 40pt, plus the status bar on iPad.
+    pub(super) fn height(self) -> f32 {
+        TITLE_BAR_HEIGHT + self.top
+    }
+}
+
+/// The room between the left inset and the 16pt right margin.
+fn title_bar_content_width(viewport: f32, insets: TitleBarInsets) -> f32 {
+    (viewport - insets.left - 16.).max(0.)
 }
 
 /// Below this the title bar drops the wordmark.
@@ -141,10 +177,23 @@ fn title_bar_narrow(viewport: f32) -> bool {
 mod title_bar_tests {
     #[test]
     fn the_title_bar_fits_the_window_and_drops_the_wordmark_when_narrow() {
-        assert_eq!(super::title_bar_content_width(1280.), 1280. - 98.);
-        assert_eq!(super::title_bar_content_width(40.), 0.);
+        use super::TitleBarInsets;
+        assert_eq!(super::title_bar_content_width(1280., TitleBarInsets::MAC), 1280. - 98.);
+        assert_eq!(super::title_bar_content_width(40., TitleBarInsets::MAC), 0.);
         assert!(super::title_bar_narrow(760.));
         assert!(!super::title_bar_narrow(1280.));
+    }
+
+    #[test]
+    fn on_ipad_the_title_bar_sits_below_the_status_bar_with_no_traffic_light_room() {
+        use super::{TITLE_BAR_HEIGHT, TitleBarInsets};
+        assert_eq!(TitleBarInsets::MAC.height(), TITLE_BAR_HEIGHT);
+        let ipad = TitleBarInsets::ipad(24., 0.);
+        assert_eq!(ipad, TitleBarInsets { top: 24., left: 16. });
+        assert_eq!(ipad.height(), TITLE_BAR_HEIGHT + 24.);
+        assert_eq!(super::title_bar_content_width(1032., ipad), 1032. - 32.);
+        // Landscape with a side inset keeps clear of it.
+        assert_eq!(TitleBarInsets::ipad(24., 20.).left, 36.);
     }
 }
 
@@ -395,9 +444,11 @@ impl Workspace {
                 cx.listener(|this, _, window, cx| this.open_share(window, cx)),
             ));
 
+        let insets = TitleBarInsets::for_window(window);
         TitleBar::new()
-            .h(px(TITLE_BAR_HEIGHT))
-            .pl(px(82.))
+            .h(px(insets.height()))
+            .pt(px(insets.top))
+            .pl(px(insets.left))
             .pr(px(16.))
             .bg(bg)
             .border_color(if p.dark { p.border } else { p.border })
@@ -405,7 +456,7 @@ impl Workspace {
                 // A definite width: the kit's bar never shrinks below its
                 // content, so without one a narrow window pushed Share off.
                 h_flex()
-                    .w(px(title_bar_content_width(f32::from(window.viewport_size().width))))
+                    .w(px(title_bar_content_width(f32::from(window.viewport_size().width), insets)))
                     .h_full()
                     .justify_between()
                     .gap(px(12.))

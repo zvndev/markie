@@ -93,6 +93,9 @@ pub fn build(state: MenuState) -> Vec<Menu> {
     ];
     // Under Open…, only when this build carries a Google Desktop OAuth client.
     file.splice(2..2, crate::workspace::google_docs::menu_items());
+    // iPad: a second scene. The Mac opens one window.
+    #[cfg(target_os = "ios")]
+    file.insert(1, item("New Window", crate::ios_windows::NewWindow));
     if state.nightly {
         file.push(item("Make Interactive", MakeInteractive));
     }

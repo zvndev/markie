@@ -1,4 +1,4 @@
-use super::window::{IosWindowState, WindowReference};
+use super::window::{IosWindowState, PressPhase, WindowReference, presses_for_uikit};
 use gpui::{
     Autocapitalize, PlatformInputHandler, TextInputAction, TextInputConfiguration,
     TextInputStateChange, px,
@@ -9,7 +9,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSCopying, NSDictionary,
-    NSObjectNSDelayedPerforming, NSObjectProtocol, NSRange, NSString,
+    NSObjectNSDelayedPerforming, NSObjectProtocol, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::*;
 use std::{
@@ -173,6 +173,9 @@ define_class!(
                 self.resignFirstResponder();
                 self.ivars().reconciling_responder.set(previous);
             }
+            // Markie patch: when no text is being edited, the Metal view takes
+            // the hardware keyboard.
+            self.ivars().window.with_window(IosWindowState::claim_keyboard_focus);
             if self.ivars().configuration_changed.replace(false) && self.isFirstResponder() {
                 self.reloadInputViews();
             }
@@ -191,6 +194,32 @@ define_class!(
             }
         }
 
+    }
+
+    // Markie patch: hardware keys. While this view edits text it is the
+    // first responder, so its presses go to GPUI first. UIKit's text system
+    // inserts only the presses GPUI leaves, so typed text arrives once.
+    impl TextInputView {
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if let Some(rest) = presses_for_uikit(&self.ivars().window, presses, PressPhase::Began) {
+                unsafe { let _: () = msg_send![super(self), pressesBegan: &*rest, withEvent: event]; }
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if let Some(rest) = presses_for_uikit(&self.ivars().window, presses, PressPhase::Ended) {
+                unsafe { let _: () = msg_send![super(self), pressesEnded: &*rest, withEvent: event]; }
+            }
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if let Some(rest) = presses_for_uikit(&self.ivars().window, presses, PressPhase::Ended) {
+                unsafe { let _: () = msg_send![super(self), pressesCancelled: &*rest, withEvent: event]; }
+            }
+        }
     }
 
     unsafe impl UIKeyInput for TextInputView {

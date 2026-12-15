@@ -66,7 +66,7 @@ struct Placement {
 
 impl Placement {
     fn set_bounds(&self, webview: &WebView, bounds: Bounds) -> Result<(), Error> {
-        if changed(&self.bounds, bounds) { webview.set_bounds(rect(bounds)) } else { Ok(()) }
+        if changed(&self.bounds, bounds) { set_frame(webview, bounds) } else { Ok(()) }
     }
 
     fn set_visible(&self, webview: &WebView, visible: bool) -> Result<(), Error> {
@@ -81,6 +81,38 @@ fn changed<T: PartialEq + Copy>(last: &Cell<Option<T>>, next: T) -> bool {
     }
     last.set(Some(next));
     true
+}
+
+/// A child web view just built, put at `bounds`. On the Mac and Windows wry
+/// does that from `with_bounds`. On iOS it gives the web view the whole window
+/// and never moves it, so Markie sets the frame itself.
+fn placed(webview: WebView, #[cfg_attr(not(target_os = "ios"), allow(unused))] bounds: Bounds) -> WebView {
+    #[cfg(target_os = "ios")]
+    ios_frame(&webview, bounds);
+    webview
+}
+
+/// Moves a child web view to `bounds`. wry's `set_bounds` is a no-op on iOS.
+fn set_frame(webview: &WebView, bounds: Bounds) -> Result<(), Error> {
+    #[cfg(target_os = "ios")]
+    {
+        ios_frame(webview, bounds);
+        Ok(())
+    }
+    #[cfg(not(target_os = "ios"))]
+    webview.set_bounds(rect(bounds))
+}
+
+/// The WKWebView's frame in its parent, GPUI's root UIView. Both count points
+/// from the top-left, as `Bounds` does, so no flip is needed. GPUI reports the
+/// pane's bounds on every frame, so a rotation or a resized split follows on
+/// the next frame.
+#[cfg(target_os = "ios")]
+fn ios_frame(webview: &WebView, b: Bounds) {
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use wry::WebViewExtIOS;
+    let frame = CGRect::new(CGPoint::new(b.x, b.y), CGSize::new(b.width.max(0.0), b.height.max(0.0)));
+    webview.webview().setFrame(frame);
 }
 
 fn rect(b: Bounds) -> Rect {
@@ -242,7 +274,7 @@ impl DarkmownFrame {
                     on_event(FrameEvent::LinkOpened(target));
                 }
             })
-            .build_as_child(window)?;
+            .build_as_child(window).map(|w| placed(w, bounds))?;
         Ok(Self { webview, placement: Placement::default() })
     }
 
@@ -349,6 +381,7 @@ impl Compiler {
                 *slot.borrow_mut() = Some(parse_compile_reply(body));
             })
             .build_as_child(window)
+            .map(|w| placed(w, Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }))
             .map_err(|_| "A local preview worker is unavailable. Your source remains available to edit and save.".to_string())?;
         Ok(Self { webview, result })
     }
@@ -421,7 +454,7 @@ impl SitePreview {
                 NewWindowResponse::Deny
             })
             .with_download_started_handler(|_, _| false)
-            .build_as_child(window)?;
+            .build_as_child(window).map(|w| placed(w, bounds))?;
         Ok(Self { webview, placement: Placement::default(), origin: origin.to_string() })
     }
 
@@ -484,7 +517,7 @@ impl VideoPlayer {
                 if file.seek(SeekFrom::Start(start)).and_then(|_| file.read_exact(&mut body)).is_err() { return not_found(); }
                 response.body(Cow::Owned(body)).unwrap()
             })
-            .build_as_child(window)?;
+            .build_as_child(window).map(|w| placed(w, bounds))?;
         Ok(Self { webview, placement: Placement::default() })
     }
     /// Plays a YouTube or Vimeo embed in place. Only the provider's player
@@ -520,7 +553,7 @@ impl VideoPlayer {
                 }
                 NewWindowResponse::Deny
             })
-            .build_as_child(window)?;
+            .build_as_child(window).map(|w| placed(w, bounds))?;
         Ok(Self { webview, placement: Placement::default() })
     }
 

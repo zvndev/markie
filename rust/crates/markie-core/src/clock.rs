@@ -72,7 +72,10 @@ pub fn resolve(path: &std::path::Path) -> std::path::PathBuf {
 /// snapshots, drafts and doc-meta in the Electron app.
 pub fn slug_for(path: &std::path::Path) -> String {
     let abs = resolve(path);
-    let hash = sha256_hex(abs.to_string_lossy().as_bytes());
+    // On iOS a path in the app container hashes as container-relative, so
+    // History and drafts keep their folder when iOS moves the container.
+    // Everywhere else this is the absolute path, as before.
+    let hash = sha256_hex(crate::storage::container::stable_text(&abs).as_bytes());
     let base: String = abs
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

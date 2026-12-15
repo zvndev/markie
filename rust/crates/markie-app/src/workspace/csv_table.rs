@@ -16,6 +16,7 @@
 //! and columns on screen are read, shaped and drawn, so a file of any length
 //! costs the same per frame.
 
+use markie_editor::touch::{TOUCH, TouchFit};
 use std::cell::Cell as StdCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1622,8 +1623,9 @@ impl CsvTable {
             .whitespace_nowrap()
             .when(disabled, |el| el.opacity(0.4))
             .when(!disabled, |el| el.cursor_pointer().hover(move |s| s.bg(hover).text_color(fg)))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .pointer_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             .child(label)
+            .touch_target()
     }
 
     /// The row above the table: the Table / Text switch, the filter, the
@@ -1711,7 +1713,7 @@ impl CsvTable {
                     .text_color(p.muted)
                     .when(no_rows, |el| el.opacity(0.5))
                     .when(!no_rows, |el| el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.set_header(!header_on, cx))))
-                    .tooltip(|window, cx| Tooltip::new("Use the first row as the column names").build(window, cx))
+                    .pointer_tooltip(|window, cx| Tooltip::new("Use the first row as the column names").build(window, cx))
                     .child(
                         div()
                             .size(px(13.))
@@ -1933,6 +1935,7 @@ impl CsvTable {
                 letter = letter.child(
                     div()
                         .id(("csv-letter-sort", column))
+                        .touch_target()
                         .absolute()
                         .top_0()
                         .bottom_0()
@@ -1944,9 +1947,10 @@ impl CsvTable {
                         .cursor_pointer()
                         .map(|el| match sorted {
                             Some(_) => el.text_color(p.accent).text_size(small * 0.7),
+                            None if TOUCH => el.text_color(p.muted),
                             None => el.text_color(p.muted).opacity(0.).group_hover(group, |s| s.opacity(1.)),
                         })
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .pointer_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.toggle_sort(column, cx);
@@ -2002,7 +2006,7 @@ impl CsvTable {
                         .border_color(if is_active { p.accent } else { p.line })
                         .bg(if selected && !is_active { p.head_select } else { p.head })
                         .font_weight(FontWeight::SEMIBOLD)
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .pointer_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.head_click(column, event.click_count(), window, cx)))
                         .child(
                             div()
@@ -2077,7 +2081,7 @@ impl CsvTable {
                 .border_b_1()
                 .border_color(p.line)
                 .occlude()
-                .tooltip(|window, cx| Tooltip::new("Select all").build(window, cx))
+                .pointer_tooltip(|window, cx| Tooltip::new("Select all").build(window, cx))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     this.focus.focus(window, cx);
                     this.select_all(cx);
@@ -2222,7 +2226,7 @@ impl CsvTable {
                     .top(px(top.max(self.head_height())))
                     .w(px(width))
                     .h(px(self.row_height()))
-                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)),
+                    .pointer_tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)),
             )
         });
         div()

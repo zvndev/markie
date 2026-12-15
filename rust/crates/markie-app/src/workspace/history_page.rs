@@ -20,6 +20,7 @@
 //! Word, RTF and ODT documents keep the dialog (`history_dialog.rs`), as
 //! Electron keeps its document shell's own recovery history for them.
 
+use markie_editor::touch::{TOUCH, TouchFit};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -744,7 +745,7 @@ impl Workspace {
                 .hover(|s| s.bg(fill).border_color(p.fg(0.07)))
                 .role(Role::Button)
                 .aria_label("Back to the document")
-                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Back to the document (Esc)").build(window, cx))
+                .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Back to the document (Esc)").build(window, cx))
                 .child(icon("markie/arrow-left.svg", 16., p.muted).group_hover("vh-back", |s| s.text_color(fg)))
                 .on_click(cx.listener(|this, _, window, cx| this.close_history_page(window, cx))),
         );
@@ -926,7 +927,7 @@ impl Workspace {
                 .border_color(transparent_black())
                 .role(Role::Button)
                 .aria_label(label)
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
                 .when_else(
                     enabled,
                     |el| {
@@ -1206,6 +1207,7 @@ impl Workspace {
         let kebab_id = id.clone();
         let kebab = div()
             .id(SharedString::from(format!("vh-kebab-{key}")))
+            .touch_target()
             .size(px(24.))
             .flex()
             .flex_none()
@@ -1217,7 +1219,7 @@ impl Workspace {
             .role(Role::Button)
             .aria_label("Version actions")
             .aria_expanded(menu_open)
-            .when(!(selected || menu_open), |el| el.opacity(0.).group_hover("vh-row", |s| s.opacity(1.)))
+            .when(!(selected || menu_open || TOUCH), |el| el.opacity(0.).group_hover("vh-row", |s| s.opacity(1.)))
             .child(icon("markie/kebab.svg", 14., muted))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();

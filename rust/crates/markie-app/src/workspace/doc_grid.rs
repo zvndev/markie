@@ -28,6 +28,7 @@
 //! (`DocGridState::scroll`), so a card's preview and the page share it as
 //! `doc_mini::Latch` says.
 
+use markie_editor::touch::{TOUCH, TouchFit};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -708,6 +709,7 @@ fn more_button<V: 'static>(card_id: &SharedString, group: &SharedString, menu_op
     let id = card_id.clone();
     div()
         .id(SharedString::from(format!("doc-more-{card_id}")))
+        .touch_target()
         .size(px(22.))
         .flex_none()
         .rounded(px(5.))
@@ -722,7 +724,7 @@ fn more_button<V: 'static>(card_id: &SharedString, group: &SharedString, menu_op
         // Always there, quiet until the pointer or the cursor is on the card.
         .when(!menu_open && !at_cursor, |d| d.opacity(0.55).group_hover(group.clone(), |s| s.opacity(1.)))
         .hover(move |s| s.text_color(fg).bg(hover))
-        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Actions").build(window, cx))
+        .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Actions").build(window, cx))
         .child("⋯")
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -738,6 +740,7 @@ fn action_button<V: 'static>(card_id: &SharedString, label: SharedString, on_eve
     let id = card_id.clone();
     div()
         .id(SharedString::from(format!("doc-action-{card_id}")))
+        .touch_target()
         .flex_none()
         .h(px(20.))
         .px(px(6.))
@@ -772,7 +775,7 @@ fn marks(card_id: &SharedString, marks: &[Mark], p: &Palette) -> Vec<AnyElement>
                 .flex()
                 .items_center()
                 .justify_center()
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
+                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
                 .child(icon(mark.icon, 13., mark.color(p)))
                 .into_any_element()
         })
@@ -790,7 +793,7 @@ fn interactive<V: 'static>(el: Stateful<Div>, card: &DocCard, state_of: fn(&mut 
     let p = *p;
     el.when(openable, |el| el.cursor_pointer())
         .when(has_menu, |el| {
-            el.on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| menu(this, &menu_id, CardEvent::Menu(ev.position), window, cx)))
+            el.on_secondary_press(cx.listener(move |this, ev: &MouseDownEvent, window, cx| menu(this, &menu_id, CardEvent::Menu(ev.position), window, cx)))
         })
         .when_some(card.drag.clone(), |el, drag| {
             let el = el.on_drag(drag, move |d: &super::projects::DragItems, _, _, cx| {
@@ -826,6 +829,7 @@ fn check_box<V: 'static>(card: &DocCard, group: &SharedString, selecting: bool, 
     let (blue, border, bg) = (p.blue, mix(p.foreground, p.border, 0.35), if p.dark { p.surface2 } else { hex("#ffffff") });
     div()
         .id(SharedString::from(format!("doc-check-{}", card.id)))
+        .touch_target()
         .size(px(18.))
         .flex_none()
         .rounded_full()
@@ -836,8 +840,8 @@ fn check_box<V: 'static>(card: &DocCard, group: &SharedString, selecting: bool, 
         .cursor_pointer()
         .when(on, |el| el.bg(blue).border_color(blue).child(svg().data(CHECK).size(px(11.)).text_color(gpui_kit::white())))
         .when(!on, |el| el.bg(bg.opacity(0.92)).border_color(border).hover(move |s| s.border_color(blue)))
-        .when(!on && !selecting, |el| el.invisible().group_hover(group.clone(), |s| s.visible()))
-        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if on { "Deselect" } else { "Select" }).build(window, cx))
+        .when(!on && !selecting && !TOUCH, |el| el.invisible().group_hover(group.clone(), |s| s.visible()))
+        .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if on { "Deselect" } else { "Select" }).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
@@ -946,7 +950,7 @@ fn render_card<V: 'static>(
                 .items_center()
                 .pl(px(8.))
                 .bg(surface)
-                .when(!at_cursor && !card.menu_open, |el| el.invisible().group_hover(group.clone(), |s| s.visible()))
+                .when(!at_cursor && !card.menu_open && !TOUCH, |el| el.invisible().group_hover(group.clone(), |s| s.visible()))
                 .child(button)
                 .into_any_element()
         }
@@ -1101,7 +1105,7 @@ fn render_row<V: 'static>(card: DocCard, at_cursor: bool, two_columns: bool, sel
                 .gap(px(8.))
                 .children(first.as_ref().map(|l| line_el(l, card.missing, &p)))
                 .children(card.action.clone().map(|label| {
-                    let show = card.missing || at_cursor || card.menu_open;
+                    let show = card.missing || at_cursor || card.menu_open || TOUCH;
                     div().flex_none().when(!show, |el| el.invisible().group_hover(group.clone(), |s| s.visible())).child(action_button(&card.id, label, on_event.clone(), &p, cx))
                 })),
         )
@@ -1282,6 +1286,7 @@ pub fn view_toggle<V: 'static>(view: GridView, p: &Palette, cx: &mut Context<V>,
         let pick = on_pick.clone();
         div()
             .id(SharedString::from(format!("doc-view-{label}")))
+            .touch_target()
             .w(px(30.))
             .h(px(28.))
             .flex()
@@ -1290,7 +1295,7 @@ pub fn view_toggle<V: 'static>(view: GridView, p: &Palette, cx: &mut Context<V>,
             .rounded(px(7.))
             .cursor_pointer()
             .when(on, |el| el.bg(super::chrome::segment_on(&p)))
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+            .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
             .child(icon(glyph, 14., if on { p.foreground } else { p.muted }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 pick(this, which, cx);

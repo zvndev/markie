@@ -15,6 +15,7 @@
 //! workspace's 13 px, `.markie-doc-toolbar button` their 0 6 px padding and
 //! 4 px radius, and the inputs and selects stay at 11 px.
 
+use markie_editor::touch::TouchFit;
 use std::cell::Cell;
 use std::ops::Range;
 
@@ -391,7 +392,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .child(status)
-                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(detail).build(window, cx)),
+                    .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(detail).build(window, cx)),
             )
             .child(div().flex_none().child(words))
     }

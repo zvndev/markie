@@ -6,6 +6,7 @@
 //! share requests and accepted or blocked people, which the Cloud page and
 //! the account sheet embed with [`Workspace::render_share_requests`] and
 //! [`Workspace::render_people_settings`].
+use markie_editor::touch::TouchFit;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1360,7 +1361,7 @@ impl Workspace {
                             .text_color(if copied { p.green } else { blue })
                             .hover(|s| s.bg(blue.opacity(0.09)))
                             .cursor_pointer()
-                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(link.clone()).build(window, cx))
+                            .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(link.clone()).build(window, cx))
                             .child(svg().path(if copied { "markie/check.svg" } else { "markie/link.svg" }).size(px(if copied { 14. } else { 15. })).text_color(if copied { p.green } else { blue }))
                             .child(if copied { "Link copied" } else { "Copy link" })
                             .on_click(cx.listener(|w, _, _, cx| w.share_copy(cx))),
@@ -1486,6 +1487,7 @@ impl Workspace {
             .when(enabled, |el| el.hover(|s| s.bg(p.fg(0.07))).cursor_pointer().on_click(on_click))
             .child(div().truncate().child(label))
             .child(svg().path("markie/select-caret.svg").absolute().right(px(7.2)).top(relative(0.55)).mt(px(-2.64)).w(px(9.6)).h(px(4.8)).text_color(p.muted))
+            .touch_target()
     }
 
     fn share_pill_button(&self, id: &'static str, label: &'static str, primary: bool, disabled: bool, p: &Palette) -> Stateful<Div> {
@@ -1503,6 +1505,7 @@ impl Workspace {
             .when(disabled, |el| el.opacity(0.55))
             .cursor_pointer()
             .child(label)
+            .touch_target()
     }
 }
 

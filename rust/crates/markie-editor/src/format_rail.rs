@@ -15,6 +15,7 @@
 //! centred form (URL, text, "Open in new tab"). Markie RS opens its own link
 //! and picture prompt bar, the one ⌘K and the toolbar use.
 
+use crate::touch::TouchFit;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -174,7 +175,7 @@ impl RichView {
         };
         let title = if key == RailKey::Link && active { "Remove link" } else { title };
         div()
-            .id(id.clone())
+            .id(id.clone()).touch_target()
             .group(id)
             .w(px(32.))
             .h(px(28.))
@@ -194,7 +195,7 @@ impl RichView {
             })
             .when(!active && !disabled, |d| d.hover(move |s| s.bg(accent.opacity(0.45))))
             .when(disabled, |d| d.opacity(0.35))
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title).build(window, cx))
+            .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .when(!disabled, |d| d.on_click(cx.listener(move |this, _, window, cx| this.rail_run(key, window, cx))))
             .child(content)
@@ -223,7 +224,7 @@ impl RichView {
         let ink = if advanced { fg } else { muted };
         col = col.child(
             div()
-                .id("rail-advanced")
+                .id("rail-advanced").touch_target()
                 .group("rail-advanced")
                 .w(px(32.))
                 .h(px(28.))
@@ -245,7 +246,7 @@ impl RichView {
                 })
                 .when(!advanced && !disabled, |d| d.hover(move |s| s.bg(accent.opacity(0.45))))
                 .when(disabled, |d| d.opacity(0.35))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(toggle_title).build(window, cx))
+                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(toggle_title).build(window, cx))
                 .when(!disabled, |d| {
                     d.on_click(cx.listener(|this, _, _, cx| {
                         this.rail_advanced = !this.rail_advanced;
@@ -268,7 +269,7 @@ impl RichView {
             .border_color(border)
             .bg(surface)
             .when(disabled, |d| {
-                d.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("You have read-only access to this document").build(window, cx))
+                d.pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("You have read-only access to this document").build(window, cx))
             })
             .child(col);
         Some(rail.into_any_element())

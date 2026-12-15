@@ -7,6 +7,7 @@
 //! Drawing the dialogs here, instead of through GPUI Kit's dialog, is what
 //! lets them match Electron's sizes and colours and open on the next frame.
 
+use markie_editor::touch::TouchFit;
 use std::path::PathBuf;
 
 use gpui_kit::component::WindowExt as _;
@@ -299,6 +300,7 @@ impl Workspace {
             .hover(move |el| el.bg(hover))
             .child(chrome::stroke_icon(chrome::PATH_CLOSE, t.muted, 14., 2.))
             .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx)))
+            .touch_target()
     }
 }
 

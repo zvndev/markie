@@ -18,6 +18,7 @@
 //! (`MARKIE_GOOGLE_DESKTOP_CLIENT_ID`, see markie-google config.rs). The
 //! refresh token lives in the Keychain service "<profile> Google"; scenes use
 //! memory. Google data never goes to Markie Cloud.
+use markie_editor::touch::TouchFit;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1025,7 +1026,7 @@ impl Workspace {
                             .text_color(t.muted)
                             .truncate()
                             .child(folder_shown)
-                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(folder_full.clone()).build(window, cx)),
+                            .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(folder_full.clone()).build(window, cx)),
                     ),
             )
             .child(button("google-folder", "Change\u{2026}").on_click(cx.listener(|this, _, window, cx| this.google_change_folder(window, cx))));
@@ -1353,6 +1354,7 @@ fn small_switch(on: bool, t: &Tokens) -> Div {
         .flex()
         .when(on, |el| el.justify_end())
         .child(div().size(px(11.)).rounded_full().bg(gpui_kit::white()))
+        .touch_target()
 }
 
 /// `overlay_button` with an id made at runtime, for list rows.
@@ -1371,6 +1373,7 @@ fn overlay_button_owned(id: String, label: &str, t: &Tokens) -> Stateful<Div> {
         .cursor_pointer()
         .hover(move |el| el.text_color(fg).bg(hover))
         .child(label.to_string())
+        .touch_target()
 }
 
 /// File › Import from Google Docs…, or nothing when Google Docs is hidden.

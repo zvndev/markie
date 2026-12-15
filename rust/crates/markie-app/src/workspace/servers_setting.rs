@@ -6,6 +6,7 @@
 //! adds it (`ServerStore::probe_target`, `record_probe`, `add`). Signing in
 //! to an added server sends the email and password to that server only, and
 //! its session is kept under its own origin in the shared token store.
+use markie_editor::touch::TouchFit;
 use std::collections::HashMap;
 
 use gpui_kit::component::Sizable as _;
@@ -689,6 +690,7 @@ fn small_button(id: impl Into<ElementId>, label: &str, t: &Tokens) -> Stateful<D
         .cursor_pointer()
         .hover(move |el| el.text_color(fg).bg(hover))
         .child(label.to_string())
+        .touch_target()
 }
 
 fn primary_button(id: impl Into<ElementId>, label: &str, t: &Tokens) -> Stateful<Div> {
@@ -704,6 +706,7 @@ fn primary_button(id: impl Into<ElementId>, label: &str, t: &Tokens) -> Stateful
         .cursor_pointer()
         .hover(|el| el.opacity(0.9))
         .child(label.to_string())
+        .touch_target()
 }
 
 /// `markie-overlay-field`: 13 px text in a bordered field.

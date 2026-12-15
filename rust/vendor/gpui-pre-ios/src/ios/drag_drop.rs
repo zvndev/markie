@@ -65,6 +65,11 @@ pub(super) struct DragDropState {
     entered: Cell<bool>,
     /// The drop of this window's own files was submitted; conclude it.
     submitted_local: Cell<bool>,
+    /// Markie patch (lane F, ENG-9433): where the current file drag was
+    /// lifted, so a lift released in place can open the context menu.
+    lifted_at: Cell<Option<Point<Pixels>>>,
+    /// Markie patch (lane F): the lifted drag has moved away from there.
+    moved: Cell<bool>,
 }
 
 define_class!(
@@ -159,6 +164,26 @@ define_class!(
             _session: &ProtocolObject<dyn UIDragSession>,
         ) -> bool {
             self.restricted_impl(_interaction, _session)
+        }
+
+        // Markie patch (lane F, ENG-9433): see `lift_cancelled`.
+        #[unsafe(method(dragInteraction:willAnimateLiftWithAnimator:session:))]
+        fn will_animate_lift(
+            &self,
+            _interaction: &UIDragInteraction,
+            animator: &ProtocolObject<dyn objc2_ui_kit::UIDragAnimating>,
+            _session: &ProtocolObject<dyn UIDragSession>,
+        ) {
+            self.watch_lift(animator)
+        }
+
+        #[unsafe(method(dragInteraction:sessionDidMove:))]
+        fn session_did_move(
+            &self,
+            _interaction: &UIDragInteraction,
+            session: &ProtocolObject<dyn UIDragSession>,
+        ) {
+            self.session_did_move_impl(session)
         }
 
         #[unsafe(method(dragInteraction:session:didEndWithOperation:))]
@@ -358,6 +383,8 @@ impl DragDropDelegate {
             return NSArray::new();
         }
         self.ivars().outgoing.replace(Some(paths));
+        self.ivars().lifted_at.set(Some(position));
+        self.ivars().moved.set(false);
         NSArray::from_retained_slice(&items)
     }
 
@@ -419,6 +446,8 @@ impl DragDropDelegate {
         _session: &ProtocolObject<dyn UIDragSession>,
         _operation: UIDropOperation,
     ) {
+        // Markie patch (lane F): the drag ran its course; see `lift_cancelled`.
+        self.ivars().lifted_at.take();
         if self.ivars().outgoing.take().is_some()
             && let Some(window) = self.window()
         {
@@ -428,6 +457,50 @@ impl DragDropDelegate {
 }
 
 impl DragDropDelegate {
+    /// Markie patch (lane F, ENG-9433): the lift takes the long press from
+    /// GPUI (both wait half a second, and the lift cancels GPUI's touch), so
+    /// an element that drags files never sees a long press. A lift let go
+    /// before the drag moves, which UIKit reports as a lift animation that
+    /// ends where it started, is that long press: it ends GPUI's drag and
+    /// opens the element's context menu, as a right click does. A lift that
+    /// moves is a drag, as before.
+    fn session_did_move_impl(&self, session: &ProtocolObject<dyn UIDragSession>) {
+        let state = self.ivars();
+        if let (Some(at), Some(window)) = (state.lifted_at.get(), self.window())
+            && !released_in_place(at, location(session, &window))
+        {
+            state.moved.set(true);
+        }
+    }
+
+    fn watch_lift(&self, animator: &ProtocolObject<dyn objc2_ui_kit::UIDragAnimating>) {
+        use objc2::Message;
+        use objc2_ui_kit::UIDragAnimating;
+        let this = self.retain();
+        let block = RcBlock::new(move |position: objc2_ui_kit::UIViewAnimatingPosition| {
+            // `Start`: the lift was reversed, so no drag began.
+            if position == objc2_ui_kit::UIViewAnimatingPosition::Start {
+                this.lift_cancelled();
+            }
+        });
+        animator.addCompletion(&block);
+    }
+
+    fn lift_cancelled(&self) {
+        let state = self.ivars();
+        let Some(at) = state.lifted_at.take() else {
+            return;
+        };
+        if state.moved.replace(false) || state.outgoing.take().is_none() {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        window.dispatch_input(PlatformInput::FileDrop(FileDropEvent::Ended));
+        secondary_press(&window, at);
+    }
+
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(DragDropState::default());
         unsafe { msg_send![super(this), init] }
@@ -536,6 +609,33 @@ pub(super) fn install(window: &std::rc::Rc<IosWindowState>, view: &UIView) -> Dr
         _drop: drop,
         _drag: drag,
     }
+}
+
+/// Markie patch (lane F): how far a lifted finger may move and still count
+/// as a long press in place rather than a drag.
+const IN_PLACE: f32 = 12.;
+
+fn released_in_place(lifted: Point<Pixels>, released: Point<Pixels>) -> bool {
+    (released.x - lifted.x).abs() <= px(IN_PLACE) && (released.y - lifted.y).abs() <= px(IN_PLACE)
+}
+
+/// Markie patch (lane F): a right click at `at`, which GPUI elements answer
+/// with their context menu.
+fn secondary_press(window: &IosWindowState, at: Point<Pixels>) {
+    let modifiers = Modifiers::default();
+    window.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Right,
+        position: at,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    }));
+    window.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Right,
+        position: at,
+        modifiers,
+        click_count: 1,
+    }));
 }
 
 fn location(

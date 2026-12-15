@@ -23,6 +23,7 @@
 //! Each place remembers its mode (Rich, Source or Split) and scroll, and
 //! Back and Forward put them back.
 
+use markie_editor::touch::TouchFit;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::WindowExt as _;
@@ -483,7 +484,7 @@ impl Workspace {
                     .role(Role::Button)
                     .aria_label(label)
                     .aria_keyshortcuts(if back { "Meta+[" } else { "Meta+]" })
-                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                    .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
                     .when_else(
                         enabled,
                         |el| {

@@ -1597,7 +1597,8 @@ impl WordView {
                 .text_size(px(11.))
                 .text_color(if size.is_some() { fg } else { muted })
                 .when(!can_format, |d| d.opacity(0.5))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(size_tip).build(window, cx))
+                // No tooltip on touch (iPad): a tap would leave it on screen.
+                .when(!cfg!(target_os = "ios"), |d| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(size_tip).build(window, cx)))
                 .child(
                     Input::new(&self.size_field)
                         .appearance(false)

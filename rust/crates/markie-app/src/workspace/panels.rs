@@ -1,5 +1,6 @@
 //! The outline (section rail), statistics, and the CSV table.
 
+use markie_editor::touch::TouchFit;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Position;
 use gpui_kit::component::{ActiveTheme, IconName, Sizable as _, h_flex, v_flex};
@@ -129,7 +130,7 @@ impl Workspace {
                     .child(
                         // `markie-overlay-close`: a 1.5 rem square, 6 px corners.
                         div()
-                            .id("stats-close")
+                            .id("stats-close").touch_target()
                             .size(px(24.))
                             .flex()
                             .items_center()
@@ -140,7 +141,7 @@ impl Workspace {
                             .text_color(t.muted)
                             .hover(move |s| s.bg(hover))
                             .cursor_pointer()
-                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Close statistics").build(window, cx))
+                            .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Close statistics").build(window, cx))
                             .child("×")
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_side(SidePanel::Stats, cx))),
                     ),

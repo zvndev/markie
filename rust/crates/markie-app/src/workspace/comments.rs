@@ -10,6 +10,7 @@
 //!   the `nightly` setting): a panel on the right, passages tinted in View,
 //!   detached threads listed apart. Stored in Markie RS's own data folder in
 //!   Electron's `doc-meta` format.
+use markie_editor::touch::TouchFit;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -454,7 +455,7 @@ impl Workspace {
                     .bg(hex(color_for_name(&author)))
                     .shadow_md()
                     .cursor_pointer()
-                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                    .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                     .child(t.comments.len().to_string())
                     .on_click(cx.listener(move |w, _, window, cx| {
                         let open = &mut w.collab.comments.open_thread;

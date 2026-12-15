@@ -22,6 +22,7 @@
 //! Which documents have a cloud copy is the sync work's to say: it calls
 //! [`Workspace::attach_cloud_doc`]. For tests against a local server only,
 //! `MARKIE_RS_TEST_SESSION` names a JSON file with a session and documents.
+use markie_editor::touch::TouchFit;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -941,7 +942,7 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .tooltip({
+                            .pointer_tooltip({
                                 let label = format!("Live session: {}", status.label());
                                 move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                             })
@@ -956,7 +957,7 @@ impl Workspace {
                                 avatar(&peer.user.name, hex(&peer.user.color), ring, 20., 8.)
                                     .id(SharedString::from(format!("peer-{}", peer.client_id)))
                                     .when(i > 0, |el| el.ml(px(-6.)))
-                                    .tooltip({
+                                    .pointer_tooltip({
                                         let name = peer.user.name.clone();
                                         move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
                                     })
@@ -1058,7 +1059,7 @@ impl Workspace {
                                 .text_color(p.muted)
                                 .hover(|s| s.text_color(p.foreground))
                                 .cursor_pointer()
-                                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(view::LIVE_SAVE_COPY_TIP).build(window, cx))
+                                .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(view::LIVE_SAVE_COPY_TIP).build(window, cx))
                                 .child("Save a copy")
                                 .on_click(cx.listener(|this, _, window, cx| this.save_a_copy(window, cx))),
                         ),

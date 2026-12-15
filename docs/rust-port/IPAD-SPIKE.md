@@ -183,6 +183,16 @@ The desktop UI works by touch today, but it is built for a pointer. Counted in t
 
 Agent time: about 6 to 8 agent-days, which is 3 to 4 days with two agents.
 
+Status (lane F, ENG-9433). `markie-editor/src/touch.rs` holds the helpers. Each one is a no-op on the Mac:
+
+- `touch_target()` grows a control's hit area to 44 points without changing how it is drawn. A tap inside a control stays with it. A tap beside two controls goes to the nearer one. It is on the title bar, toolbars, format rail, library rows and tabs, cards, settings, switches and dialog buttons.
+- Hover-only controls (row and card ⋯, the select circle, stars, kebabs, the CSV sort arrow) always show on iOS. Hover labels on the rail are off.
+- `pointer_tooltip()` replaces `.tooltip()`. Tooltips are off on iOS.
+- `on_secondary_press()` adds a long press to Markie's own right-click menus: library rows, cards, project rows, the projects background, browse rows and skills. A file row that can be dragged out gets its long press from the drag lift in gpui_ios (see `rust/vendor/README.md`).
+- The 7-point panel resize edge takes a finger drag 24 points wide.
+
+Still pointer-only: the editor's right-click (lane G owns it), the image resize corners, CSV column resize, and moving files between folders by drag inside the app. Rows keep their drawn height, and a hit area is clipped by a parent that clips its content. `rust/ios/UITests/Tests/IpadFTouchFitTests.swift` walks it, with screenshots in `docs/rust-port/ipad/F-*.png`.
+
 ## Plan to full desktop parity on iPad
 
 | Phase | Work | Agents | Wall clock |

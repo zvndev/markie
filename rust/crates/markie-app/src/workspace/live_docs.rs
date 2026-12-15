@@ -14,6 +14,7 @@
 //! is the shell around them. The project list lives in Markie RS's own data
 //! folder, never Electron's.
 
+use markie_editor::touch::TouchFit;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -395,6 +396,7 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, p: &Palette)
         .cursor_pointer()
         .hover(move |s| s.bg(hover).text_color(fg))
         .child(label.into())
+        .touch_target()
 }
 
 impl Workspace {

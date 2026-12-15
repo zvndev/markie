@@ -1,6 +1,7 @@
 //! The formatting toolbar (`formatting-toolbar.tsx`), the find bar and the
 //! one-line prompt, around the document.
 
+use crate::touch::TouchFit;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -456,7 +457,7 @@ impl RichView {
         let theme = cx.theme();
         let (fg, muted, accent) = (theme.foreground, theme.muted_foreground, theme.accent);
         div()
-            .id(id)
+            .id(id).touch_target()
             .group(id)
             .h(px(28.))
             .min_w(px(28.))
@@ -470,7 +471,7 @@ impl RichView {
             .when(active, |d| d.bg(accent))
             .when(disabled, |d| d.opacity(0.35))
             .when(!disabled && !active, |d| d.hover(move |s| s.bg(accent.opacity(0.4)).text_color(fg)).cursor_pointer())
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+            .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
             .child(content)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .when(!disabled, |d| {
@@ -536,9 +537,9 @@ impl RichView {
         let current = t.style;
         let style_select = self.select(style_label.into(), if compact { 112. } else { 140. }, cx);
         let style_menu = if !can_edit {
-            div().id("rich-style").opacity(0.35).child(style_select.cursor_default()).into_any_element()
+            div().id("rich-style").touch_target().opacity(0.35).child(style_select.cursor_default()).into_any_element()
         } else {
-            div().id("rich-style").child(style_select).popup_menu_anchored(move |menu, _, _| {
+            div().id("rich-style").touch_target().child(style_select).popup_menu_anchored(move |menu, _, _| {
             let mut menu = menu;
             for (label, style) in BLOCK_STYLES {
                 let w = w.clone();
@@ -561,7 +562,7 @@ impl RichView {
             DOC_FONTS.iter().find(|(id, _, _)| *id == self.doc_font).map(|(_, l, _)| *l).unwrap_or("Theme font")
         };
         let w = weak.clone();
-        let font_menu = div().id("rich-font").child(self.select(font_label.into(), if compact { 104. } else { 140. }, cx)).popup_menu_anchored(move |menu, _, _| {
+        let font_menu = div().id("rich-font").touch_target().child(self.select(font_label.into(), if compact { 104. } else { 140. }, cx)).popup_menu_anchored(move |menu, _, _| {
             let mut menu = menu;
             for (id, label, stack) in DOC_FONTS {
                 let w = w.clone();
@@ -599,7 +600,7 @@ impl RichView {
             .id("rt-size")
             .w(px(38.))
             .justify_center()
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(size_title).build(window, cx))
+            .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(size_title).build(window, cx))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
                 if !k.modifiers.modified() && (k.key == "up" || k.key == "down") {
@@ -616,7 +617,7 @@ impl RichView {
         let hover_bg = theme.accent.opacity(0.4);
         let w = weak.clone();
         let colour_menu = div()
-            .id("rich-color")
+            .id("rich-color").touch_target()
             .h(px(28.))
             .px(px(4.))
             .flex_none()
@@ -627,7 +628,7 @@ impl RichView {
             .text_color(muted)
             .hover(move |s| s.bg(hover_bg).text_color(fg))
             .cursor_pointer()
-            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Text colour - Saved as HTML in the file").build(window, cx))
+            .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Text colour - Saved as HTML in the file").build(window, cx))
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).line_height(px(13.)).child("A"))
             .child(div().text_size(px(10.)).child("▾"))
             .popup_menu_anchored(move |menu, _, _| {
@@ -643,7 +644,7 @@ impl RichView {
             });
         let w = weak.clone();
         let highlight_menu = div()
-            .id("rich-highlight")
+            .id("rich-highlight").touch_target()
             .h(px(28.))
             .px(px(4.))
             .flex_none()
@@ -654,7 +655,7 @@ impl RichView {
             .text_color(muted)
             .hover(move |s| s.bg(hover_bg).text_color(fg))
             .cursor_pointer()
-            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Highlight colour - Saved as HTML in the file").build(window, cx))
+            .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Highlight colour - Saved as HTML in the file").build(window, cx))
             .group("rich-highlight")
             .child(svg().path("icons/highlighter.svg").size(px(15.)).text_color(muted).group_hover("rich-highlight", move |s| s.text_color(fg)))
             .child(div().text_size(px(10.)).child("▾"))
@@ -828,7 +829,7 @@ impl RichView {
         let (muted, fg, hover_bg, accent) = (theme.muted_foreground, theme.foreground, theme.accent.opacity(0.4), theme.accent);
         let open = self.more_open;
         div()
-            .id("rich-more")
+            .id("rich-more").touch_target()
             .h(px(28.))
             .min_w(px(28.))
             .px(px(6.))
@@ -841,7 +842,7 @@ impl RichView {
             .when(open, |d| d.bg(accent))
             .hover(move |s| s.bg(hover_bg).text_color(fg))
             .cursor_pointer()
-            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("More formatting and viewing controls").build(window, cx))
+            .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("More formatting and viewing controls").build(window, cx))
             .group("rich-more")
             .child(svg().path("icons/ellipsis.svg").size(px(15.)).text_color(if open { fg } else { muted }).group_hover("rich-more", move |s| s.text_color(fg)))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -1005,7 +1006,7 @@ impl RichView {
         };
         let toggle = |id: &'static str, label: &'static str, tip: &'static str, on: bool| {
             div()
-                .id(id)
+                .id(id).touch_target()
                 .h(px(20.))
                 .min_w(px(22.))
                 .px(px(6.))
@@ -1018,12 +1019,12 @@ impl RichView {
                 .when(on, |d| d.bg(accent))
                 .when(!on, |d| d.hover(move |s| s.bg(accent.opacity(0.4)).text_color(fg)))
                 .cursor_pointer()
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
                 .child(label)
         };
         let action = |id: &'static str, label: &'static str, tip: &'static str, disabled: bool| {
             div()
-                .id(id)
+                .id(id).touch_target()
                 .h(px(22.))
                 .px(px(8.))
                 .flex()
@@ -1033,7 +1034,7 @@ impl RichView {
                 .text_color(muted)
                 .when(disabled, |d| d.opacity(0.4))
                 .when(!disabled, |d| d.hover(move |s| s.bg(accent.opacity(0.4)).text_color(fg)).cursor_pointer())
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
                 .child(label)
         };
         let close = |this: &mut RichView, window: &mut Window, cx: &mut Context<RichView>| {

@@ -8,6 +8,7 @@
 //! The state and every action live in `projects.rs`; this module only draws
 //! and routes input to them.
 
+use markie_editor::touch::TouchFit;
 use std::path::PathBuf;
 
 use gpui_kit::component::input::Input;
@@ -95,7 +96,7 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().child(super::rail::filter_field(&pr.filter, 12., &p)))
                     .child(
                         div()
-                            .id("projects-new-folder")
+                            .id("projects-new-folder").touch_target()
                             .size(px(32.))
                             .flex_none()
                             .rounded(px(7.))
@@ -106,7 +107,7 @@ impl Workspace {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(hover_fill(&p)))
-                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("New Folder  ⇧⌘N").build(window, cx))
+                            .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("New Folder  ⇧⌘N").build(window, cx))
                             .child(glyph(PLUS_FOLDER, 15., p.muted))
                             .on_click(cx.listener(|this, _, window, cx| this.new_folder(None, window, cx))),
                     ),
@@ -165,7 +166,7 @@ impl Workspace {
                                 this.projects.selection.clear();
                                 cx.notify();
                             }))
-                            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            .on_secondary_press(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                 this.projects.focus.focus(window, cx);
                                 this.projects.selection.clear();
                                 this.open_projects_menu(Vec::new(), ev.position, cx);
@@ -225,7 +226,7 @@ impl Workspace {
             )
             .child(
                 div()
-                    .id("projects-empty-new")
+                    .id("projects-empty-new").touch_target()
                     .mt(px(2.))
                     .px(px(12.))
                     .py(px(5.))
@@ -241,7 +242,7 @@ impl Workspace {
             )
             .child(
                 div()
-                    .id("projects-empty-bring")
+                    .id("projects-empty-bring").touch_target()
                     .text_size(px(11.5))
                     .text_color(p.blue)
                     .cursor_pointer()
@@ -294,7 +295,7 @@ impl Workspace {
                 let open_now = *open;
                 el.child(
                     div()
-                        .id(SharedString::from(format!("pdisc-{id}")))
+                        .id(SharedString::from(format!("pdisc-{id}"))).touch_target()
                         .size(px(14.))
                         .flex_none()
                         .flex()
@@ -349,7 +350,7 @@ impl Workspace {
                             .child(name.clone()),
                     )
                     .when(*missing, |el| el.child(div().flex_none().text_size(px(10.5)).text_color(p.red).child("Missing")))
-                    .tooltip({
+                    .pointer_tooltip({
                         let shown = markie_core::path_display::compact_dir(path.parent().unwrap_or(path), &markie_core::paths::home_dir(), 3);
                         move |window, cx| gpui_kit::component::tooltip::Tooltip::new(shown.clone()).build(window, cx)
                     })
@@ -417,7 +418,7 @@ impl Workspace {
                 cx.notify();
             }));
             let (menu_item, menu_order) = (item.clone(), order_v.clone());
-            el = el.on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+            el = el.on_secondary_press(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 this.projects.focus.focus(window, cx);
                 if !this.projects.selection.contains(&menu_item) {
                     this.projects.selection.press(&menu_item, false, false, &menu_order);
@@ -727,7 +728,7 @@ impl Workspace {
                     .gap(px(8.))
                     .child(
                         div()
-                            .id("delete-folder-cancel")
+                            .id("delete-folder-cancel").touch_target()
                             .px(px(12.))
                             .py(px(6.))
                             .rounded(px(7.))
@@ -741,7 +742,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .id("delete-folder-confirm")
+                            .id("delete-folder-confirm").touch_target()
                             .px(px(12.))
                             .py(px(6.))
                             .rounded(px(7.))
@@ -806,7 +807,7 @@ impl Workspace {
             .child(
                 h_flex().mt(px(12.)).justify_end().child(
                     div()
-                        .id("move-to-cancel")
+                        .id("move-to-cancel").touch_target()
                         .px(px(12.))
                         .py(px(6.))
                         .rounded(px(7.))
@@ -871,7 +872,7 @@ impl Workspace {
             )
             .child(
                 div()
-                    .id("auto-organize-switch")
+                    .id("auto-organize-switch").touch_target()
                     .flex_none()
                     .mt(px(14.))
                     .w(px(34.))

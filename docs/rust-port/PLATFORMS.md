@@ -83,6 +83,8 @@ Timing: the full port is best started after the Mac cutover, so it ports a settl
 
 > Superseded 2026-11-28 by section 6: the iPad gets a SwiftUI app on the Rust core, not the GPUI desktop UI.
 
+> Measured 2026-12-14: [IPAD-SPIKE.md](IPAD-SPIKE.md). The desktop app builds and runs on an iPad simulator. The spike recommends this route over SwiftUI, with caveats.
+
 Zed's GPUI has an iOS backend (`gpui_ios`: windows, touch events, keyboard text input), and the GPUI build Markie RS uses already ships it. It is young, about 3,600 lines, and not proven in an App Store app. There is no Android backend, so Android tablets would stay on the mobile app.
 
 Unknowns a 1 to 2 day spike answers: launching Markie RS on the iPad simulator, text input with autocorrect and selection handles, scrolling feel, the Files app and sandboxed documents, and how much of the desktop UI needs touch-sized targets and no-hover menus.

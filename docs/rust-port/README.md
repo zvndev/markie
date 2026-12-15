@@ -17,6 +17,7 @@ Docs written before 2026-11-24 call Markie RS a "side build". That is still true
 | Doc | Status | What it is for |
 |---|---|---|
 | [PLATFORMS.md](PLATFORMS.md) | Current | The platform plan: which app runs where, and the order of the work |
+| [IPAD-SPIKE.md](IPAD-SPIKE.md) | Current | The 2026-12-14 spike: Markie RS on GPUI's iOS backend, measured on an iPad simulator, with the plan and the SwiftUI comparison |
 | [SCORE.md](SCORE.md) | Current | The parity score across the five audits, its rules, and the rows still open |
 | [NIGHTLY.md](NIGHTLY.md) | Current | The Rust app as the Mac super-nightly: identity, the update from Electron, first-run import, release and roll back |
 | [PUBLIC.md](PUBLIC.md) | Current | The public Mac lane from 0.10.0: Apple silicon on Markie RS, the public feeds, the stable-profile import, the MCP path, default apps, and `public-release.sh` |

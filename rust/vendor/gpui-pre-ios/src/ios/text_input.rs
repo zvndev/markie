@@ -156,27 +156,6 @@ define_class!(
             resigned
         }
 
-        // Markie patch: iOS only hands pasteboard contents to a paste the user
-        // started. The keyboard bar, the edit menu and Command-V all send
-        // `paste:`, so read the pasteboard here and give the whole item, images
-        // and rich text included, to GPUI's input handler.
-        #[unsafe(method(paste:))]
-        fn paste(&self, _sender: Option<&AnyObject>) {
-            let Some(item) = super::clipboard::read() else { return; };
-            self.with_handler(|handler| handler.paste(item));
-        }
-
-        // Markie patch: offer Paste whenever a GPUI field has focus and the
-        // pasteboard holds text, an image or a URL.
-        #[unsafe(method(canPerformAction:withSender:))]
-        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
-            if action == sel!(paste:) {
-                self.can_paste()
-            } else {
-                unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] }
-            }
-        }
-
         #[unsafe(method(reconcileTextInput))]
         fn reconcile_text_input(&self) {
             self.ivars().update_pending.set(false);
@@ -583,16 +562,6 @@ impl TextInputView {
         *self.ivars().session.borrow_mut() = Rc::new(());
     }
 
-    // Markie patch: see `paste:`. Asking whether the pasteboard has content
-    // does not trigger the paste prompt; reading it would.
-    fn can_paste(&self) -> bool {
-        if self.with_handler(|_| ()).is_none() {
-            return false;
-        }
-        let pasteboard = UIPasteboard::generalPasteboard();
-        unsafe { pasteboard.hasStrings() || pasteboard.hasImages() || pasteboard.hasURLs() }
-    }
-
     fn with_handler<R>(&self, callback: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {
         self.ivars()
             .window
@@ -695,7 +664,12 @@ impl TextInputView {
             match command {
                 EditCommand::Copy => !selection.range.is_empty(),
                 EditCommand::Cut => editable && !selection.range.is_empty(),
-                EditCommand::Paste => editable && unsafe { UIPasteboard::generalPasteboard().hasStrings() },
+                // Markie patch (lane B): images and file URLs paste too
+                // (clipboard.rs). Asking does not trigger the paste prompt.
+                EditCommand::Paste => editable && unsafe {
+                    let pasteboard = UIPasteboard::generalPasteboard();
+                    pasteboard.hasStrings() || pasteboard.hasImages() || pasteboard.hasURLs()
+                },
                 EditCommand::SelectAll => !document.is_empty() && selection.range != document,
             }
         }).unwrap_or(false)

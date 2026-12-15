@@ -878,11 +878,9 @@ impl RichView {
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
-        self.paste_item(item, cx);
-    }
-    /// The Paste action and the platform's own paste (the iPad keyboard bar
-    /// and edit menu, through `EntityInputHandler::paste`) share this.
-    fn paste_item(&mut self, item: ClipboardItem, cx: &mut Context<Self>) {
+        // iPad: the keyboard's Paste button and the edit menu arrive here as
+        // Command-V (gpui_ios text_input.rs), inside the paste the user
+        // started, so iOS lets the pasteboard be read.
         // iPad: a pasteboard holding only an image pastes the image.
         #[cfg(target_os = "ios")]
         if item.text().is_none()
@@ -1555,12 +1553,6 @@ impl RichView {
 }
 
 impl EntityInputHandler for RichView {
-    // iOS hands pasteboard data only to a paste the user started, which
-    // arrives here rather than as the Paste action. The Mac never calls it.
-    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
-        self.paste_item(item, cx);
-    }
-
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         let (_, s) = self.ime_text();
         let a = Self::utf16_to_unit(&s, range.start);

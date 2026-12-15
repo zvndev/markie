@@ -7,11 +7,14 @@ use gpui::{
 };
 use gpui::{
     HighlightStyle, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, LayoutId,
-    LongPressEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement as _, Path,
+    MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement as _, Path,
     Pixels, Point, Position, ShapedLine, SharedString, Size, Style, Styled as _, TextAlign,
     TextRun, TextStyle, TouchDragEvent, TouchPhase, UnderlineStyle, Window, fill, point, px,
     relative, size,
 };
+// Markie patch: the long press listener is not registered on iOS.
+#[cfg(not(target_os = "ios"))]
+use gpui::LongPressEvent;
 use ropey::Rope;
 use smallvec::SmallVec;
 use std::{collections::BTreeSet, ops::Range, rc::Rc};
@@ -819,6 +822,10 @@ impl<M: InputModeKind> TextElement<M> {
         // A long press is touch's way to select: the word under the finger,
         // then whatever the finger sweeps over. Claiming it keeps the moves
         // out of the pan recognizer, so the input does not scroll instead.
+        // Markie patch: on iOS, UIKit's text interaction selects on a long
+        // press, with its own loupe, handles and edit menu, from this input's
+        // `EntityInputHandler` geometry.
+        #[cfg(not(target_os = "ios"))]
         window.on_mouse_event({
             let state = self.state.clone();
             let hitbox = hitbox.clone();
@@ -1137,7 +1144,8 @@ impl<M: InputModeKind> TextElement<M> {
     /// Project a buffer range through the visible (non-folded) shaped lines.
     /// Half-open intersections give soft-wrap ends their trailing affinity and
     /// prevent ranges on later lines from painting an earlier line's first glyph.
-    fn layout_range_corners(
+    // Markie patch: shared with `selection_bounds_for_range` for iOS selection.
+    pub(super) fn layout_range_corners(
         range: &Range<usize>,
         last_layout: &LastLayout,
     ) -> Option<Vec<Corners<Point<Pixels>>>> {
@@ -1340,6 +1348,12 @@ impl<M: InputModeKind> TextElement<M> {
         for selection in state.selections.iter() {
             let is_active = selection.id == active_id;
             let mut selected_range = *selection;
+
+            // Markie patch: on iOS, UIKit draws the active selection, with its
+            // handles; painting it here as well would show two.
+            if is_active && cfg!(target_os = "ios") && !state.masked {
+                continue;
+            }
 
             // IME composition replaces the active selection with a collapsed
             // caret, so it never paints a selection highlight.

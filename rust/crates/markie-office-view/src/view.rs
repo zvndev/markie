@@ -672,7 +672,11 @@ impl WordView {
             segments = vec![(display.len(), None, false)];
         }
         // Split at the selection.
-        let selection = if self.composition.is_some() { None } else { self.editor.selection_in(&paragraph.id) };
+        // On iOS, UIKit draws a selection inside the focus paragraph, with
+        // its handles, from the input handler's geometry; drawing it here as
+        // well would show two.
+        let uikit_draws = cfg!(target_os = "ios") && !self.editor.is_cross();
+        let selection = if self.composition.is_some() || uikit_draws { None } else { self.editor.selection_in(&paragraph.id) };
         let mut out = Vec::new();
         let mut at = 0;
         for (len, run, marked) in segments {
@@ -1987,6 +1991,26 @@ impl EntityInputHandler for WordView {
         let end = caret_point(&painted, bytes.end);
         let right = if end.y == start.y && end.x > start.x { end.x } else { start.x + px(1.) };
         Some(Bounds::from_corners(start, point(right, start.y + line_height)))
+    }
+
+    /// The line fragments of a range of the focus paragraph, for iOS selection.
+    fn selection_bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
+        let Some(painted) = self.focus_painted() else { return Vec::new() };
+        let display = self.focus_display();
+        painted.layout.selection_rects(text::utf16_range_to_utf8(&display, range))
+    }
+
+    /// iOS sets the selection inside the focus paragraph: a long press, a
+    /// double tap, a handle drag. The Mac sets it with the mouse instead.
+    fn set_selected_text_range(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composition.is_some() {
+            return;
+        }
+        let display = self.focus_display();
+        let bytes = text::utf16_range_to_utf8(&display, range);
+        let id = self.editor.focus.paragraph_id.clone();
+        self.editor.select(TextPosition { paragraph_id: id.clone(), offset: bytes.start }, TextPosition { paragraph_id: id, offset: bytes.end });
+        self.changed(window, cx);
     }
 
     fn character_index_for_point(&mut self, position: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {

@@ -9,6 +9,8 @@ mod platform;
 // Markie patch: print, share and sign-in helpers for the iPad app.
 mod system;
 mod text_input;
+// Markie patch: iOS text selection.
+mod text_selection;
 mod window;
 
 use std::cell::{Cell, RefCell};

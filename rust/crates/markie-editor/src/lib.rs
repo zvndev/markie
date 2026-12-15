@@ -1482,6 +1482,17 @@ impl RichView {
 
     // ---- input method ----
 
+    /// Window rectangles covering a UTF-16 range of the head leaf, one per
+    /// line it spans.
+    fn leaf_selection_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        let (p, s) = self.ime_text();
+        let a = Self::utf16_to_unit(&s, range.start);
+        let b = Self::utf16_to_unit(&s, range.end);
+        let Some(pl) = self.placement(p) else { return Vec::new() };
+        let o = pl.bounds.origin;
+        pl.laid.selection_rects(a..b).into_iter().map(|r| Bounds::new(point(o.x + r.origin.x, o.y + r.origin.y), r.size)).collect()
+    }
+
     /// The head leaf's text as the input method sees it: atoms are U+FFFC.
     fn ime_text(&self) -> (Pos, String) {
         let p = self.editor.head;
@@ -1645,8 +1656,34 @@ impl EntityInputHandler for RichView {
         let (p, s) = self.ime_text();
         let u = Self::utf16_to_unit(&s, range.start);
         let pl = self.placement(p)?;
+        // iOS asks for the first line of a range (`firstRectForRange`) to
+        // place the edit menu; the Mac input method only needs the start.
+        #[cfg(target_os = "ios")]
+        if !range.is_empty() {
+            if let Some(first) = self.leaf_selection_rects(range.clone()).into_iter().next() {
+                return Some(first);
+            }
+        }
         let c = pl.laid.caret(u, false);
         Some(Bounds::new(point(pl.bounds.origin.x + c.origin.x, pl.bounds.origin.y + c.origin.y), size(px(2.), c.size.height)))
+    }
+
+    /// The line fragments of a range of the focused leaf, for iOS selection.
+    fn selection_bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
+        self.leaf_selection_rects(range)
+    }
+
+    /// iOS sets the selection inside the focused leaf: a long press, a
+    /// double tap, a handle drag. The Mac sets it with the mouse instead.
+    fn set_selected_text_range(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
+        let (p, s) = self.ime_text();
+        let a = Self::utf16_to_unit(&s, range.start);
+        let b = Self::utf16_to_unit(&s, range.end);
+        self.editor.set_selection(Pos { offset: a, ..p }, Pos { offset: b, ..p });
+        cx.notify();
     }
 
     fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {

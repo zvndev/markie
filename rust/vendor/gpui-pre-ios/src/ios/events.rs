@@ -1,12 +1,13 @@
 //! Conversion from UIKit events to GPUI input events.
 
 use gpui::{
-    BackGestureEvent, BackGesturePhase, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent,
-    ScrollSource, TouchId, TouchPhase, px,
+    BackGestureEvent, BackGesturePhase, Modifiers, PinchEvent, Pixels, Point, ScrollDelta,
+    ScrollEvent, ScrollSource, TouchId, TouchPhase, px,
 };
 use objc2_core_foundation::CGPoint;
 use objc2_ui_kit::{
-    UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
+    UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIPinchGestureRecognizer,
+    UIRectEdge,
     UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
 };
 
@@ -106,6 +107,39 @@ pub fn scroll_event(recognizer: &UIPanGestureRecognizer, view: &UIView) -> Optio
         modifiers: modifiers(recognizer.modifierFlags()),
         touch_phase,
         source: ScrollSource::Pointer,
+    })
+}
+
+/// Markie patch (lane H, ENG-9447): one step of a two-finger pinch, as the
+/// Mac's trackpad magnification: `delta` is the change in scale since the
+/// last step (0.1 is 10% larger). `last_scale` keeps the scale UIKit reported
+/// last, since UIKit's `scale` runs from 1 at the start of the gesture.
+pub fn pinch_event(
+    recognizer: &UIPinchGestureRecognizer,
+    view: &UIView,
+    last_scale: &std::cell::Cell<f64>,
+) -> Option<PinchEvent> {
+    let phase = match recognizer.state() {
+        UIGestureRecognizerState::Began => TouchPhase::Started,
+        UIGestureRecognizerState::Changed => TouchPhase::Moved,
+        UIGestureRecognizerState::Ended => TouchPhase::Ended,
+        UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => {
+            TouchPhase::Cancelled
+        }
+        _ => return None,
+    };
+    let scale = recognizer.scale();
+    let delta = crate::pinch_support::pinch_delta(
+        if phase == TouchPhase::Started { 1. } else { last_scale.get() },
+        scale,
+    );
+    last_scale.set(scale);
+    let location = recognizer.locationInView(Some(view));
+    Some(PinchEvent {
+        position: Point::new(px(location.x as f32), px(location.y as f32)),
+        delta,
+        modifiers: modifiers(recognizer.modifierFlags()),
+        phase,
     })
 }
 

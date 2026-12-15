@@ -222,7 +222,9 @@ define_class!(
             if self.ivars().native_edit.get() {
                 return;
             }
+            let started = std::time::Instant::now();
             let state = self.snapshot();
+            super::trace::trace!("sync snapshot took {:.3} ms", started.elapsed().as_secs_f64() * 1000.0);
             let previous = self.ivars().known_state.replace(state.clone());
             if self.ivars().absorb_sync.replace(false) {
                 return;
@@ -296,10 +298,30 @@ define_class!(
         }
         #[unsafe(method(insertText:))]
         fn insert_text(&self, text: &NSString) {
-            self.edit(|handler| handler.replace_text_in_range(None, &text.to_string()));
+            let text = text.to_string();
+            let started = std::time::Instant::now();
+            // Markie patch (lane H): Return and Tab from the on-screen
+            // keyboard are those keys (window.rs `type_key`), and type nothing,
+            // as on the Mac; unless an input method is composing, or the text
+            // is a hardware press GPUI already passed on.
+            if let Some(key) = self.typed_key(crate::keys::text_key(&text)) {
+                self.ivars().window.with_window(|window| window.type_key(key));
+            } else {
+                self.edit(|handler| handler.replace_text_in_range(None, &text));
+            }
+            super::trace::trace!("insertText {text:?} took {:.3} ms", started.elapsed().as_secs_f64() * 1000.0);
         }
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {
+            // Markie patch (lane H): the on-screen Delete is the Backspace key
+            // first, as on the Mac, so the editors' Backspace bindings run
+            // (list and quote markup, cells). What GPUI leaves is deleted here.
+            if let Some(key) = self.typed_key(Some("backspace")) {
+                self.collapse_keyboard_selection();
+                if self.ivars().window.with_window(|window| window.type_key(key)).unwrap_or(false) {
+                    return;
+                }
+            }
             self.edit(|handler| {
                 let Some(selection) = handler.selected_text_range(false) else { return; };
                 let mut range = selection.range;
@@ -374,6 +396,7 @@ define_class!(
         }
         #[unsafe(method(replaceRange:withText:))]
         fn replace_range(&self, range: Option<&UITextRange>, text: &NSString) {
+            super::trace::trace!("replaceRange {:?}", text.to_string());
             if let Some(range) = self.validated_range_opt(range) {
                 self.edit(|handler| {
                     if allowed_range(handler, &range) {
@@ -652,6 +675,44 @@ impl TextInputView {
         // Retaining the token in native objects prevents identity reuse, even
         // after returning to a field or destroying and recreating a responder.
         *self.ivars().session.borrow_mut() = Rc::new(());
+    }
+
+    /// The key an on-screen keyboard edit stands for, if GPUI should get
+    /// it as that key: not while an input method composes, and not for a
+    /// hardware press GPUI has already seen and passed on.
+    fn typed_key(&self, key: Option<&'static str>) -> Option<&'static str> {
+        let key = key?;
+        if self.composing() {
+            return None;
+        }
+        let held = self.ivars().window.with_window(|window| window.system_holds_key(key)).unwrap_or(false);
+        (!held).then_some(key)
+    }
+
+    /// Markie patch (lane H): the on-screen keyboard selects the character
+    /// it is about to delete before it sends `deleteBackward`. Backspace on
+    /// that selection would delete it as a selection, skipping the editors'
+    /// rules for Backspace at a caret (list markup), so a selection of one
+    /// character becomes a caret after it. Backspace there deletes the same
+    /// character when no rule applies, as it would for a user's selection.
+    fn collapse_keyboard_selection(&self) {
+        self.with_handler(|handler| {
+            let Some(selection) = handler.selected_text_range(false) else { return };
+            let range = selection.range;
+            if range.is_empty() || range.len() > COMPOSED_WINDOW {
+                return;
+            }
+            let Some(text) = read_text(handler, range.clone()) else { return };
+            if composed_character_range(&text, 0).is_some_and(|character| character.end == text.length()) {
+                super::trace::trace!("keyboard selection {range:?} becomes a caret");
+                handler.set_selected_text_range(range.end..range.end);
+            }
+        });
+    }
+
+    /// Whether an input method is composing marked text.
+    fn composing(&self) -> bool {
+        self.with_handler(|handler| handler.marked_text_range()).flatten().is_some()
     }
 
     fn with_handler<R>(&self, callback: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {

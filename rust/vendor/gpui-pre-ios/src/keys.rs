@@ -232,6 +232,40 @@ pub fn route_after_dispatch(handled: bool) -> PressRoute {
     }
 }
 
+/// Markie patch (lane H, ENG-9447): where a key-down goes, by key. Return
+/// is GPUI's whether or not a binding stopped it, as on the Mac, where
+/// AppKit turns Return into `insertNewline:` and GPUI dispatches it once as
+/// a key and never types a line break for it. Passing an unhandled Return
+/// on to UIKit typed a second, stray line break: a single-line field's Enter
+/// propagates on purpose, so Go to Line went to the line and then broke it.
+pub fn route_key_after_dispatch(key: &str, handled: bool) -> PressRoute {
+    if key == "enter" {
+        PressRoute::Gpui
+    } else {
+        route_after_dispatch(handled)
+    }
+}
+
+/// Markie patch (lane H): the key behind text UIKit inserts, for the keys
+/// of the on-screen keyboard that reach the app as text, not as presses:
+/// Return and Tab. On the Mac both reach GPUI as keys and type nothing.
+pub fn text_key(text: &str) -> Option<&'static str> {
+    match text {
+        "\n" | "\r" | "\r\n" => Some("enter"),
+        "\t" => Some("tab"),
+        _ => None,
+    }
+}
+
+/// What a key types, as GPUI's keystrokes carry it.
+pub fn key_char(key: &str) -> Option<&'static str> {
+    match key {
+        "enter" => Some("\n"),
+        "tab" => Some("\t"),
+        _ => None,
+    }
+}
+
 /// A key a `UIKeyCommand` can name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuKeyInput {
@@ -402,6 +436,18 @@ mod tests {
     fn only_handled_keys_stay_with_gpui() {
         assert_eq!(route_after_dispatch(true), PressRoute::Gpui);
         assert_eq!(route_after_dispatch(false), PressRoute::System);
+        // Lane H: Return is GPUI's either way; other keys follow `handled`.
+        assert_eq!(route_key_after_dispatch("enter", false), PressRoute::Gpui);
+        assert_eq!(route_key_after_dispatch("enter", true), PressRoute::Gpui);
+        assert_eq!(route_key_after_dispatch("a", false), PressRoute::System);
+        assert_eq!(route_key_after_dispatch("left", true), PressRoute::Gpui);
+        assert_eq!(text_key("\n"), Some("enter"));
+        assert_eq!(text_key("\r"), Some("enter"));
+        assert_eq!(text_key("\t"), Some("tab"));
+        assert_eq!(text_key("a\n"), None);
+        assert_eq!(text_key(" "), None);
+        assert_eq!(key_char("enter"), Some("\n"));
+        assert_eq!(key_char("backspace"), None);
     }
 
     #[test]

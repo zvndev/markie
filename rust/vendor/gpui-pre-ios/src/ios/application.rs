@@ -373,6 +373,7 @@ impl IosApplicationState {
                 .any(|entry| entry.scene.is_some() && !entry.is_scene(scene)),
             _ => true,
         };
+        super::trace::trace!("scene lifecycle {phase:?}, app-wide {app_wide}");
         if app_wide {
             self.app_lifecycle.with(|callback| callback(phase));
         }

@@ -51,7 +51,7 @@ use objc2_ui_kit::{
 };
 use objc2_ui_kit::{
     UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
+    UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
     UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITraitCollection,
     UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
     UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
@@ -266,6 +266,13 @@ define_class!(
                 .with_window(|window| window.handle_scroll(recognizer));
         }
 
+        // Markie patch (lane H): a two-finger pinch.
+        #[unsafe(method(handlePinch:))]
+        fn handle_pinch(&self, recognizer: &UIPinchGestureRecognizer) {
+            self.ivars()
+                .with_window(|window| window.handle_pinch(recognizer));
+        }
+
         // Markie patch: iOS text selection (text_selection.rs).
         #[unsafe(method(handleTextLoupe:))]
         fn handle_text_loupe(&self, recognizer: &UIGestureRecognizer) {
@@ -366,7 +373,15 @@ impl MetalView {
             // that pass their touches up the responder chain. Those touches
             // belong to UIKit's gestures, not to GPUI.
             let view: &UIView = self;
-            if touch.view().is_some_and(|hit| !std::ptr::eq(&*hit, view)) {
+            if let Some(hit) = touch.view().filter(|hit| !std::ptr::eq(&**hit, view)) {
+                if touch.phase() == objc2_ui_kit::UITouchPhase::Began {
+                    super::trace::trace!(
+                        "touch at {:?} left to UIKit's {} {:?}",
+                        touch.locationInView(Some(view)),
+                        hit.class().name().to_string_lossy(),
+                        hit.frame()
+                    );
+                }
                 continue;
             }
             self.ivars()
@@ -403,6 +418,9 @@ pub(crate) struct IosWindowState {
     /// Markie patch: the recognizers this window owns, and UIKit's text
     /// interaction for iOS selection.
     scroll_recognizer: Retained<UIPanGestureRecognizer>,
+    /// Markie patch (lane H): the pinch, and the scale it reported last.
+    _pinch_recognizer: Retained<UIPinchGestureRecognizer>,
+    pinch_scale: Cell<f64>,
     back_recognizer: Retained<UIScreenEdgePanGestureRecognizer>,
     _text_interaction: Retained<objc2_ui_kit::UITextInteraction>,
     edit_menu: Retained<objc2_ui_kit::UIEditMenuInteraction>,
@@ -570,6 +588,21 @@ impl IosWindow {
         scroll_recognizer.setCancelsTouchesInView(false);
         view.addGestureRecognizer(&scroll_recognizer);
 
+        // Markie patch (lane H, ENG-9447): GPUI's portable touch recognizer
+        // follows one finger and has no pinch, so UIKit's pinch delivers
+        // GPUI's PinchEvent, as a trackpad pinch does on the Mac. When it
+        // begins it cancels the fingers' touches, so GPUI drops any pan.
+        let pinch_target: &AnyObject = &view;
+        // SAFETY: `MetalView` implements `handlePinch:` and owns the recognizer.
+        let pinch_recognizer = unsafe {
+            UIPinchGestureRecognizer::initWithTarget_action(
+                UIPinchGestureRecognizer::alloc(main_thread),
+                Some(pinch_target),
+                Some(sel!(handlePinch:)),
+            )
+        };
+        view.addGestureRecognizer(&pinch_recognizer);
+
         // The leading-edge swipe is iOS's back gesture. The delegate lets it
         // begin only when an element claims it; it then cancels the touches it
         // took over, so GPUI's own recognizer abandons any pan it had started.
@@ -636,6 +669,8 @@ impl IosWindow {
             view,
             text_input_view,
             scroll_recognizer,
+            _pinch_recognizer: pinch_recognizer,
+            pinch_scale: Cell::new(1.),
             back_recognizer,
             _text_interaction: text_interaction,
             edit_menu,
@@ -940,6 +975,16 @@ impl IosWindowState {
         self.modifiers.set(event.modifiers);
         self.input_callback
             .with(|callback| callback(PlatformInput::Scroll(event)));
+    }
+
+    /// Markie patch (lane H): delivers one step of a two-finger pinch.
+    fn handle_pinch(&self, recognizer: &UIPinchGestureRecognizer) {
+        let Some(event) = pinch_event(recognizer, &self.view, &self.pinch_scale) else {
+            return;
+        };
+        super::trace::trace!("pinch {:?} delta {}", event.phase, event.delta);
+        self.input_callback
+            .with(|callback| callback(PlatformInput::Pinch(event)));
     }
 
     /// Markie patch: whether a recognizer on the Metal view may begin.
@@ -1314,6 +1359,7 @@ impl IosWindowState {
         characters_ignoring_modifiers: &str,
         flags: UIKeyModifierFlags,
     ) -> bool {
+        super::trace::trace!("press began {code} {characters:?}");
         self.stop_key_repeat();
         self.update_capslock(flags);
         let mut held = self.held_modifiers.get();
@@ -1348,7 +1394,8 @@ impl IosWindowState {
             prefer_character_input: false,
         };
         let handled = self.dispatch_key_down(event.clone());
-        let route = keys::route_after_dispatch(handled);
+        super::trace::trace!("key down {:?} handled {handled}", event.keystroke);
+        let route = keys::route_key_after_dispatch(&keystroke.key, handled);
         self.presses
             .borrow_mut()
             .insert(code, (route, Some(keystroke)));
@@ -1400,6 +1447,38 @@ impl IosWindowState {
         if let Some(modifiers) = changed {
             self.dispatch_modifiers(modifiers);
         }
+    }
+
+    /// Markie patch (lane H, ENG-9447): the on-screen keyboard's Return,
+    /// Tab and Delete arrive as text edits, never as presses. GPUI gets each
+    /// as its key first, as a hardware key and the Mac's do, so a field's
+    /// Enter, the editors' Enter, Tab and Backspace bindings (list markup,
+    /// indenting, a CSV cell move) see it. Returns whether GPUI handled it.
+    pub(super) fn type_key(&self, key: &str) -> bool {
+        let keystroke = Keystroke {
+            modifiers: Modifiers::default(),
+            key: key.into(),
+            key_char: keys::key_char(key).map(str::to_string),
+        };
+        let handled = self.dispatch_key_down(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        super::trace::trace!("on-screen {key} handled {handled}");
+        self.input_callback
+            .with(|callback| callback(PlatformInput::KeyUp(KeyUpEvent { keystroke })));
+        // The key changed the text or selection behind UIKit's back.
+        self.text_input_view.note_edit();
+        handled
+    }
+
+    /// Whether UIKit holds a hardware press of this key that GPUI left to
+    /// it: its text edit is that press's, which GPUI has already seen.
+    pub(super) fn system_holds_key(&self, key: &str) -> bool {
+        self.presses.borrow().values().any(|(route, keystroke)| {
+            *route == PressRoute::System && keystroke.as_ref().is_some_and(|k| k.key == key)
+        })
     }
 
     /// Sends a key-down to GPUI. Returns whether GPUI handled it.

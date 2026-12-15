@@ -69,7 +69,8 @@ impl EditCommand {
     }
 
     /// The keystrokes to try, in order. Markie's editors bind Command, as on
-    /// the Mac; gpui-base binds Control on every platform but the Mac.
+    /// the Mac, and so does gpui-base on iOS since lane H (vendor/README.md);
+    /// Control stays as a fallback.
     pub(super) fn events(self) -> [(PlatformInput, PlatformInput); 2] {
         let key = |modifiers: Modifiers| Keystroke {
             modifiers,
@@ -374,11 +375,16 @@ pub(super) fn hit_test(handler: &mut PlatformInputHandler, point: Point<Pixels>)
         .flatten();
     let on_selection = !selection.is_empty() && {
         let rects = handler.selection_bounds_for_range(selection.clone());
-        let start = handler.bounds_for_range(selection.start..selection.start);
-        let end = handler.bounds_for_range(selection.end..selection.end);
-        rects.iter().any(|rect| rect.dilate(SELECTION_SLOP).contains(&point))
-            || start.is_some_and(|caret| handle_reach(caret, true).contains(&point))
-            || end.is_some_and(|caret| handle_reach(caret, false).contains(&point))
+        // Markie patch (lane H, ENG-9447): a selection with no rects (a
+        // picture selected on its own, which draws its own frame and resize
+        // corners) gets no UIKit handles, so nothing near it is UIKit's.
+        !rects.is_empty() && {
+            let start = handler.bounds_for_range(selection.start..selection.start);
+            let end = handler.bounds_for_range(selection.end..selection.end);
+            rects.iter().any(|rect| rect.dilate(SELECTION_SLOP).contains(&point))
+                || start.is_some_and(|caret| handle_reach(caret, true).contains(&point))
+                || end.is_some_and(|caret| handle_reach(caret, false).contains(&point))
+        }
     };
     let near_caret = caret.is_some_and(|caret| caret.dilate(CARET_SLOP).contains(&point));
     if !inside && !on_selection && !near_caret {

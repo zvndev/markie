@@ -39,13 +39,16 @@ fn advance_focus(window: &mut Window, cx: &mut App, advance: fn(&mut Window, &mu
     }
 }
 
+// Markie patch (iPad lane H, ENG-9447): an iPad keyboard is a Mac keyboard,
+// so iOS takes the macOS bindings (Command-Z, Option-arrow, Command-Backspace)
+// instead of the Control ones. Nothing changes on the Mac.
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", Tab, Some(CONTEXT)),
         KeyBinding::new("shift-tab", TabPrev, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         KeyBinding::new("cmd-c", Copy, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         KeyBinding::new("ctrl-c", Copy, Some(CONTEXT)),
     ]);
 }

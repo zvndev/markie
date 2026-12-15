@@ -20,6 +20,8 @@ Unlike gpui-base, this copy is ours to change. Mark each change with a "Markie p
 
 Left out of the published source: the `examples` and `tests` folders, their `[[example]]` and `[[test]]` tables, and the `staticlib` crate type, which only the upstream example app used.
 
-Changes so far: none.
+Changes so far:
+
+- iPad system services (lane E): `src/ios/system.rs` adds `key_window`, `top_view_controller`, `anchor_rect`, `share_paths` (a share sheet anchored as a popover) and `deliver_open_urls` (hands a `markie-rs://` callback URL to the app's open-URLs handler). `src/ios.rs` declares and re-exports it. In `src/ios/platform.rs`, `reveal_path` and `open_with_system` open the share sheet, since iOS has no Finder.
 
 Check it with `cargo check -p markie-app --target aarch64-apple-ios-sim`.

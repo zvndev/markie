@@ -19,7 +19,22 @@ pub enum Tone {
     Danger,
 }
 
+/// The Mac's copy, as it reads on the device it runs on. On iPad, "Touch ID"
+/// becomes the iPad's biometric (usually Face ID) and "this Mac" becomes
+/// "this iPad". Everywhere else the text is unchanged.
+pub fn device_words(text: impl Into<SharedString>) -> SharedString {
+    let text = text.into();
+    #[cfg(target_os = "ios")]
+    if text.contains("Touch ID") || text.contains("Mac") || text.contains("fingerprint") {
+        let bio = markie_vault::device::biometric_name();
+        let fingerprint = if bio == "Touch ID" { "your fingerprint" } else { bio };
+        return text.replace("Touch ID", bio).replace("your fingerprint", fingerprint).replace("this Mac", "this iPad").into();
+    }
+    text
+}
+
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Option<IconName>, tone: Tone, disabled: bool, p: &Palette) -> Stateful<Div> {
+    let label = device_words(label);
     let hover = p.fg(0.06);
     let base = h_flex()
         .id(id)
@@ -50,7 +65,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Op
     base.when(disabled, |el| el.opacity(0.45))
         .when(!disabled, |el| el.cursor_pointer())
         .when_some(icon, |el, icon| el.child(Icon::new(icon).small()))
-        .child(label.into())
+        .child(label)
 }
 
 /// A square icon button for a table row.
@@ -93,6 +108,7 @@ pub enum Kind {
 
 /// A one-line message in a tinted box, with an icon.
 pub fn banner(kind: Kind, text: impl Into<SharedString>, p: &Palette) -> Div {
+    let text = device_words(text);
     let (color, icon) = match kind {
         Kind::Error => (p.red, IconName::CircleAlert),
         Kind::Info => (p.muted, IconName::Info),
@@ -112,7 +128,7 @@ pub fn banner(kind: Kind, text: impl Into<SharedString>, p: &Palette) -> Div {
         .line_height(px(19.))
         .text_color(p.foreground)
         .child(div().mt(px(1.5)).flex_none().text_color(color).child(Icon::new(icon).small()))
-        .child(div().flex_1().min_w_0().child(text.into()))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// A small dot and a word: Unlocked, Saved, On.

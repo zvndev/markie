@@ -126,7 +126,52 @@ pub fn check(text: &str) -> Vec<Range<usize>> {
     out
 }
 
-#[cfg(not(target_os = "macos"))]
+/// iPad: UIKit's `UITextChecker`, in the first preferred language it has a
+/// dictionary for. It is main-thread only; the cache is drained on the main
+/// thread, and anywhere else nothing is marked.
+#[cfg(target_os = "ios")]
+pub fn check(text: &str) -> Vec<Range<usize>> {
+    use objc2::MainThreadMarker;
+    use objc2_foundation::{NSLocale, NSRange, NSString};
+    use objc2_ui_kit::UITextChecker;
+
+    let Some(mtm) = MainThreadMarker::new() else { return Vec::new() };
+    let available = UITextChecker::availableLanguages(mtm);
+    let has = |lang: &str| available.iter().any(|l| l.to_string() == lang);
+    let preferred: Vec<String> = NSLocale::preferredLanguages().iter().map(|l| l.to_string().replace('-', "_")).collect();
+    let lang = preferred
+        .iter()
+        .find_map(|p| {
+            if has(p) {
+                return Some(p.clone());
+            }
+            let base = p.split('_').next().unwrap_or(p);
+            available.iter().map(|l| l.to_string()).find(|l| l == base || l.starts_with(&format!("{base}_")))
+        })
+        .or_else(|| has("en_US").then(|| "en_US".to_string()))
+        .or_else(|| available.firstObject().map(|l| l.to_string()));
+    let Some(lang) = lang else { return Vec::new() };
+    let lang = NSString::from_str(&lang);
+    let checker = UITextChecker::new(mtm);
+    let ns = NSString::from_str(text);
+    let len16 = text.encode_utf16().count();
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < len16 {
+        let r = checker.rangeOfMisspelledWordInString_range_startingAt_wrap_language(&ns, NSRange::new(0, len16), at as isize, false, &lang);
+        if r.location >= isize::MAX as usize || r.length == 0 || r.location < at {
+            break;
+        }
+        let chars = utf16_to_chars(text, r.location..r.location + r.length);
+        if !in_address(text, &chars) {
+            out.push(chars);
+        }
+        at = r.location + r.length;
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn check(_text: &str) -> Vec<Range<usize>> {
     Vec::new()
 }

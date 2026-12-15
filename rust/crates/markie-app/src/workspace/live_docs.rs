@@ -678,6 +678,10 @@ impl Workspace {
 
     /// Palette: "Open Darkmown project preview…".
     pub(super) fn open_live_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // iPad: no child processes, so no dev server. The palette hides the command.
+        if cfg!(target_os = "ios") {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Preview".into()) });
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|p| p.into_iter().next()) else { return };

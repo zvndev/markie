@@ -102,6 +102,7 @@ impl Workspace {
 }
 
 /// The standard macOS About panel: name, version and icon from the bundle.
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(super) fn show_about(_cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
@@ -111,6 +112,52 @@ pub(super) fn show_about(_cx: &mut App) {
             let app = NSApplication::sharedApplication(mtm);
             app.orderFrontStandardAboutPanel(None);
         }
+    }
+}
+
+/// iPad: a small About page in a dialog, in place of the Mac's About panel.
+#[cfg(target_os = "ios")]
+impl Workspace {
+    pub(super) fn show_about_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        use markie_core::paths::{APP_NAME, APP_VERSION, BUILD_COMMIT, CHANNEL};
+        let template = self.setting_or("style_template", "markie");
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let t = Tokens::current(&template, cx);
+            let commit: String = BUILD_COMMIT.chars().take(9).collect();
+            let line = |text: String| div().text_size(px(12.)).text_color(t.muted).child(text);
+            dialog
+                .w(px(380.))
+                .centered()
+                .bg(t.panel_bg())
+                .border_color(t.panel_border())
+                .shadow(t.panel_shadow())
+                .child(
+                    div()
+                        .id("about-page")
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.))
+                        .py(px(16.))
+                        .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(t.foreground).child(APP_NAME))
+                        .child(line(format!("Version {APP_VERSION}")))
+                        .child(line(if commit.is_empty() { format!("{CHANNEL} build") } else { format!("{CHANNEL} build, {commit}") }))
+                        .child(div().h(px(8.)))
+                        .child(div().text_size(px(13.)).text_color(t.foreground).child("Markdown, Word and Darkmown documents, on iPad."))
+                        .child(div().h(px(8.)))
+                        .child(line("\u{a9} ZVN. Released under the MIT license.".into()))
+                        .child(
+                            div()
+                                .id("about-site")
+                                .text_size(px(12.))
+                                .text_color(t.accent)
+                                .cursor_pointer()
+                                .child("markiedocs.com")
+                                .on_click(|_, _, cx| cx.open_url("https://markiedocs.com")),
+                        ),
+                )
+        });
     }
 }
 

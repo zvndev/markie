@@ -33,13 +33,13 @@ impl GoogleKeychainStore {
     }
 
     fn entry(&self, account: &str) -> Option<keyring::Entry> {
-        (account == ACCOUNT).then(|| keyring::Entry::new(&self.service, account).ok()).flatten()
+        (account == ACCOUNT).then(|| markie_vault::keychain::entry(&self.service, account).ok()).flatten()
     }
 }
 
 impl SecretStore for GoogleKeychainStore {
     fn available(&self) -> bool {
-        cfg!(target_os = "macos")
+        markie_vault::keychain::available()
     }
     fn has(&self, account: &str) -> bool {
         self.get(account).is_some()

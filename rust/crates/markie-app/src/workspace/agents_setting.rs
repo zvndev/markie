@@ -93,8 +93,12 @@ impl Workspace {
                 t,
             ))
             .child(action_row(
-                "Connect an agent (MCP)",
-                "Let Claude, Codex or another agent read and edit your documents in Markie, through its MCP server.",
+                if cfg!(target_os = "ios") { "Connect a Cloud agent (MCP)" } else { "Connect an agent (MCP)" },
+                if cfg!(target_os = "ios") {
+                    "Let Claude, Codex or another agent read and edit your Markie Cloud documents, through the hosted MCP server. Agents cannot run on this iPad itself."
+                } else {
+                    "Let Claude, Codex or another agent read and edit your documents in Markie, through its MCP server."
+                },
                 overlay_button("agents-connect", "Connect\u{2026}", t)
                     .on_click(cx.listener(|this, _, window, cx| this.open_agents(window, cx))),
                 t,

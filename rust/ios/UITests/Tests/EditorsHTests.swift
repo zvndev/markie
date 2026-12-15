@@ -113,7 +113,9 @@ extension MarkieSpikeTests {
 
     /// Probe: leaves Source's Go to Line strip open with "9" typed, for a
     /// hardware Return sent with idb afterwards.
-    func testHProbeGoto() {
+    func testHProbeGoto() throws {
+        // A manual probe, run with H_PROBE set; the whole suite skips it.
+        guard env["H_PROBE"] != nil else { throw XCTSkip("a manual probe: set H_PROBE to run it") }
         open("editors.md")
         at(668, 240).tap()
         step()
@@ -139,7 +141,9 @@ extension MarkieSpikeTests {
     /// Probe: leaves a new, empty list item ("- ") after line 9 in Source,
     /// for a Backspace sent with idb afterwards, or the on-screen one with
     /// H_PROBE_SOFT_DELETE.
-    func testHProbeMarkup() {
+    func testHProbeMarkup() throws {
+        // A manual probe, run with H_PROBE set; the whole suite skips it.
+        guard env["H_PROBE"] != nil else { throw XCTSkip("a manual probe: set H_PROBE to run it") }
         open("editors.md")
         at(668, 240).tap()
         step()
@@ -459,9 +463,10 @@ extension MarkieSpikeTests {
     /// perf events to tmp/markie-perf.log and gpui_ios times each typed
     /// character in tmp/gpui-ios-trace.log; the script reads both. The wall
     /// clock lines here include XCUITest's own wait for the app to settle.
-    func testHPerf() {
-        guard let name = env["H_PERF_FILE"], let path = fixture(name)?.path, let data = dataFolder else {
-            return XCTFail("H_PERF_FILE and SPIKE_DOC are not set")
+    func testHPerf() throws {
+        // Run by scripts/ios-perf-large.sh only; the whole suite skips it.
+        guard let name = env["H_PERF_FILE"], !name.isEmpty, let path = fixture(name)?.path, let data = dataFolder else {
+            throw XCTSkip("H_PERF_FILE is not set (scripts/ios-perf-large.sh sets it)")
         }
         let perf = data.appendingPathComponent("tmp/markie-perf.log")
         try? FileManager.default.removeItem(at: perf)

@@ -139,7 +139,8 @@ final class IpadILibraryCloudTests: XCTestCase {
     /// document someone shared, which lands in Markie's folder in Files,
     /// then sign out.
     func testI2CloudSignInAndSharedDocument() throws {
-        guard let server = env["I_CLOUD"], let email = env["I_EMAIL"], let password = env["I_PASSWORD"] else {
+        guard let server = env["I_CLOUD"], let email = env["I_EMAIL"], let password = env["I_PASSWORD"],
+              !server.isEmpty, !email.isEmpty, !password.isEmpty else {
             throw XCTSkip("no scratch Cloud server (I_CLOUD, I_EMAIL, I_PASSWORD)")
         }
         guard let data = dataFolder else { return XCTFail("SPIKE_DOC is not set") }

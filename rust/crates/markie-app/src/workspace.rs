@@ -902,7 +902,9 @@ impl Workspace {
                 // from an earlier session stay in Recovery history.
                 if matches!(self.doc.as_ref().map(|d| &d.kind), Some(DocKind::Office(_))) {
                     if let Some(notice) = self.office_unsaved_notice(&doc.path) {
-                        window.push_notification(notice, cx);
+                        // Deferred, like the office error above: a file passed
+                        // at launch opens before the notification root exists.
+                        window.defer(cx, move |window, cx| window.push_notification(notice, cx));
                     }
                 }
                 self.keep_office_revision(true, cx);
@@ -936,7 +938,9 @@ impl Workspace {
                 self.collab_on_open(cx);
             }
             Err(err) => {
-                window.push_notification(err.to_string(), cx);
+                // Deferred for a file passed at launch, as above.
+                let message = err.to_string();
+                window.defer(cx, move |window, cx| window.push_notification(message, cx));
             }
         }
         cx.notify();

@@ -4,6 +4,9 @@
 //! Apple renderer. It owns iOS application lifecycle, windowing, native
 //! text input, safe-area and keyboard insets, and raw touch delivery.
 
+// Markie patch: helpers for the Files picker, drops and clipboard.
+mod files_support;
+
 #[cfg(target_os = "ios")]
 pub mod ios;
 

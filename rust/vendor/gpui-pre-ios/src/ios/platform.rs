@@ -31,7 +31,7 @@ use objc2_foundation::{
     NSBundle, NSDictionary, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString, NSURL,
 };
 use objc2_ui_kit::{
-    UIApplication, UIPasteboard, UIScreenModeDidChangeNotification, UITraitEnvironment,
+    UIApplication, UIScreenModeDidChangeNotification, UITraitEnvironment,
     UIUserInterfaceStyle, UIViewController,
 };
 #[allow(deprecated)]
@@ -319,33 +319,25 @@ impl Platform for IosPlatform {
         Task::ready(Ok(()))
     }
 
+    // Markie patch: the Files app picker (picker.rs) instead of an error.
     fn prompt_for_paths(
         &self,
-        _options: PathPromptOptions,
+        options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("File picker not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: File picker receiver was dropped");
-        }
-        rx
+        super::picker::prompt_for_paths(self.presented_view_controller(), options)
     }
 
+    // Markie patch: save through the Files app's export picker (picker.rs).
     fn prompt_for_new_path(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        directory: &Path,
+        suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("Save dialog not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: Save dialog receiver was dropped");
-        }
-        rx
+        super::picker::prompt_for_new_path(
+            self.presented_view_controller(),
+            directory,
+            suggested_name,
+        )
     }
 
     fn can_select_mixed_files_and_dirs(&self) -> bool {
@@ -440,18 +432,13 @@ impl Platform for IosPlatform {
         true // iOS always auto-hides scrollbars
     }
 
+    // Markie patch: strings with metadata, images and rich text (clipboard.rs).
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        let pasteboard = UIPasteboard::generalPasteboard();
-        if let Some(text) = item.text() {
-            unsafe { pasteboard.setString(Some(&NSString::from_str(&text))) };
-        }
+        super::clipboard::write(item);
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        let pasteboard = UIPasteboard::generalPasteboard();
-        Some(ClipboardItem::new_string(
-            unsafe { pasteboard.string() }?.to_string(),
-        ))
+        super::clipboard::read()
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -502,6 +489,13 @@ impl Platform for IosPlatform {
 
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
         Rc::new(DummyKeyboardMapper)
+    }
+}
+
+impl IosPlatformState {
+    /// Markie patch: for drag and drop work that returns to the main thread.
+    pub(super) fn foreground_executor(&self) -> ForegroundExecutor {
+        self.foreground_executor.clone()
     }
 }
 

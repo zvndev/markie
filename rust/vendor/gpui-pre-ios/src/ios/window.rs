@@ -428,6 +428,10 @@ pub(crate) struct IosWindowState {
     key_repeat: RefCell<Option<(isize, Task<()>)>>,
     min_size: Option<CGSize>,
     renderer: Mutex<MetalRenderer>,
+    /// Markie patch: UIKit drag and drop on the Metal view (drag_drop.rs).
+    drag_drop: RefCell<Option<super::drag_drop::DragDrop>>,
+    /// Markie patch: a drag source for UI tests (test_drag_source.rs).
+    test_drag_source: RefCell<Option<super::test_drag_source::TestSource>>,
 }
 
 impl IosWindow {
@@ -617,6 +621,8 @@ impl IosWindow {
             key_repeat: RefCell::default(),
             min_size,
             renderer: Mutex::new(renderer),
+            drag_drop: RefCell::new(None),
+            test_drag_source: RefCell::new(None),
         };
 
         Ok(Self {
@@ -635,10 +641,34 @@ impl IosWindow {
         self.text_input_view.set_window(window);
 
         self.state.register_keyboard_observers();
+        // Markie patch: drops in, drags out.
+        let drag_drop = super::drag_drop::install(&self.state, &self.view);
+        self.state.drag_drop.replace(Some(drag_drop));
+        self.state
+            .test_drag_source
+            .replace(super::test_drag_source::install_from_env(&self.view));
     }
 }
 
 impl IosWindowState {
+    /// Markie patch: delivers an input event to GPUI, for drag and drop.
+    /// None when GPUI is not listening (or is already dispatching).
+    pub(super) fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> {
+        self.input_callback.with(|callback| callback(input))
+    }
+
+    /// Markie patch: the view GPUI draws into, for drag and drop.
+    pub(super) fn metal_view(&self) -> &UIView {
+        &self.view
+    }
+
+    /// Markie patch: the executor for work that must return to the main thread.
+    pub(super) fn foreground_executor(&self) -> Option<gpui::ForegroundExecutor> {
+        self.platform
+            .upgrade()
+            .map(|platform| platform.foreground_executor())
+    }
+
     #[allow(deprecated)] // `effectiveGeometry` needs iOS 16.
     pub(super) fn attach_to_scene(&self, scene: &UIWindowScene) {
         self.window.setWindowScene(Some(scene));
@@ -1618,6 +1648,22 @@ impl PlatformWindow for IosWindow {
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
         self.text_input_view.state_changed(change);
+    }
+
+    // Markie patch: GPUI offers an internal drag's files here when a lift
+    // asks for them (drag_drop.rs).
+    fn can_start_external_drag(&self) -> bool {
+        self.drag_drop
+            .borrow()
+            .as_ref()
+            .is_some_and(|drag_drop| drag_drop.delegate.can_offer())
+    }
+
+    fn start_external_drag(&self, payload: &gpui::ExternalDragPayload) -> bool {
+        self.drag_drop
+            .borrow()
+            .as_ref()
+            .is_some_and(|drag_drop| drag_drop.delegate.offer(payload))
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {

@@ -693,7 +693,12 @@ impl TextInputView {
             match command {
                 EditCommand::Copy => !selection.range.is_empty(),
                 EditCommand::Cut => editable && !selection.range.is_empty(),
-                EditCommand::Paste => editable && unsafe { UIPasteboard::generalPasteboard().hasStrings() },
+                // Markie patch (lane B): images and file URLs paste too
+                // (clipboard.rs). Asking does not trigger the paste prompt.
+                EditCommand::Paste => editable && unsafe {
+                    let pasteboard = UIPasteboard::generalPasteboard();
+                    pasteboard.hasStrings() || pasteboard.hasImages() || pasteboard.hasURLs()
+                },
                 EditCommand::SelectAll => !document.is_empty() && selection.range != document,
             }
         }).unwrap_or(false)

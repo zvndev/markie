@@ -1206,9 +1206,12 @@ impl Workspace {
                 let item = markie_core::projects::folders::Item::File(doc.path.to_string_lossy().into_owned());
                 let drag = super::projects::DragItems::new(vec![item], &|_| doc.name.clone());
                 let p = *p;
-                el.on_drag(drag, move |d: &super::projects::DragItems, _, _, cx| {
+                let el = el.on_drag(drag, move |d: &super::projects::DragItems, _, _, cx| {
                     cx.new(|_| super::projects::DragPreview { label: d.label.clone(), count: d.items.len(), palette: p })
-                })
+                });
+                #[cfg(target_os = "ios")]
+                let el = el.external_drag_payload(super::projects::external_files);
+                el
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.shell.row_menu = None;

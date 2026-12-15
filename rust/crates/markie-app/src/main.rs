@@ -13,6 +13,9 @@ mod default_apps;
 mod electron_import;
 mod icons;
 mod instance;
+// iPad only: actions the XCUITest runner asks for (rust/ios/UITests).
+#[cfg(any(target_os = "ios", test))]
+mod ios_uitest;
 #[cfg(target_os = "ios")]
 mod ios_windows;
 mod library;
@@ -426,6 +429,8 @@ fn main() {
             if let Some(spec) = scene.take() {
                 workspace::scene::start(spec, window_handle, workspace.clone(), cx);
             }
+            #[cfg(target_os = "ios")]
+            ios_uitest::start(window_handle.into(), workspace.clone(), cx);
             watchdog::start(cx);
             watchdog::trace_appkit_input();
             // Once, after the first launch's import: say what came over.

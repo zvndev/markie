@@ -3,6 +3,12 @@
 mod application;
 mod display;
 mod events;
+// Markie patch: the Files picker, drag and drop, security-scoped access.
+mod clipboard;
+mod drag_drop;
+mod picker;
+mod security_scope;
+mod test_drag_source;
 // Markie patch: the menu bar.
 mod menus;
 mod platform;
@@ -54,6 +60,7 @@ impl<T> CallbackSlot<T> {
 }
 
 pub(crate) use display::*;
+pub use clipboard::{RichText, read_rich_text, write_rich_text};
 pub use platform::*;
 pub use system::*;
 pub use window::set_status_bar_style;

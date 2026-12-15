@@ -411,6 +411,23 @@ impl DragItems {
     }
 }
 
+/// iPad: the files a drag carries, offered to other apps when the drag leaves
+/// Markie's window. Folders are library ids, not paths, so only files go.
+/// The Mac keeps its in-window drags as before.
+#[cfg(target_os = "ios")]
+pub fn external_files(d: &DragItems, _: &mut Window, _: &mut App) -> Option<ExternalDragPayload> {
+    let files: Vec<(PathBuf, bool)> = d
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::File(path) => Some((PathBuf::from(path), false)),
+            _ => None,
+        })
+        .filter(|(path, _)| path.is_file())
+        .collect();
+    (!files.is_empty()).then(|| ExternalDragPayload::Files(FileDragPaths::new(files)))
+}
+
 /// The little tag under the pointer during a drag.
 pub struct DragPreview {
     pub label: String,

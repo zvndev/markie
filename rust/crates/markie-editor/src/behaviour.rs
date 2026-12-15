@@ -168,10 +168,16 @@ impl RichView {
         if files.is_empty() || self.read_only {
             return;
         }
-        cx.emit(RichEvent::GrantAttachments(files.clone()));
         if let Some(p) = self.hit(window.mouse_position()) {
             self.editor.set_caret(p, false);
         }
+        self.insert_attachments(files, cx);
+        self.focus(window, cx);
+    }
+
+    /// Inserts files at the caret: media as images, anything else as a link.
+    fn insert_attachments(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        cx.emit(RichEvent::GrantAttachments(files.clone()));
         let dir = self.base_dir.clone();
         self.edit(cx, |e| {
             for f in &files {
@@ -189,7 +195,25 @@ impl RichView {
                 }
             }
         });
-        self.focus(window, cx);
+    }
+
+    /// iPad: an image on the pasteboard (a screenshot, a photo) pastes as an
+    /// image. It is saved beside the document, or in Markie's data folder for
+    /// a document not yet saved, and inserted like a dropped image. The Mac
+    /// build pastes text only, as before.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn paste_image(&mut self, image: &gpui_kit::Image, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let dir = self.base_dir.clone().unwrap_or_else(|| markie_core::paths::data_dir().join("Pasted Images"));
+        let name = attach::pasted_image_file_name(image.id, image.format);
+        let path = dir.join(name);
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &image.bytes)) {
+            self.show_notice(format!("Couldn't paste the image: {e}"), cx);
+            return;
+        }
+        self.insert_attachments(vec![path], cx);
     }
 }
 

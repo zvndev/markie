@@ -877,7 +877,22 @@ impl RichView {
         self.edit(cx, |e| e.delete_forward());
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
+        let Some(item) = cx.read_from_clipboard() else { return };
+        // iPad: the keyboard's Paste button and the edit menu arrive here as
+        // Command-V (gpui_ios text_input.rs), inside the paste the user
+        // started, so iOS lets the pasteboard be read.
+        // iPad: a pasteboard holding only an image pastes the image.
+        #[cfg(target_os = "ios")]
+        if item.text().is_none()
+            && let Some(image) = item.entries().iter().find_map(|e| match e {
+                ClipboardEntry::Image(image) => Some(image),
+                _ => None,
+            })
+        {
+            self.paste_image(image, cx);
+            return;
+        }
+        let Some(text) = item.text() else { return };
         self.edit(cx, |e| e.paste_markdown(&text));
     }
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {

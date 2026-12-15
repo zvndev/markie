@@ -77,6 +77,25 @@ pub fn attachment_for(abs: &Path, doc_dir: Option<&Path>) -> Attachment {
     Attachment { kind: AttachmentKind::Media, href, label: stem }
 }
 
+/// The file a pasted image is saved as: named by its content hash, so pasting
+/// the same image twice reuses one file.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub fn pasted_image_file_name(id: u64, format: gpui_kit::ImageFormat) -> String {
+    use gpui_kit::ImageFormat as F;
+    let ext = match format {
+        F::Png => "png",
+        F::Jpeg => "jpg",
+        F::Webp => "webp",
+        F::Gif => "gif",
+        F::Svg => "svg",
+        F::Bmp => "bmp",
+        F::Tiff => "tiff",
+        F::Ico => "ico",
+        F::Pnm => "pnm",
+    };
+    format!("pasted-image-{:012x}.{ext}", id & 0xffff_ffff_ffff)
+}
+
 /// `externalWebTarget` (external-link.ts): an http(s) address with a host
 /// and no user name or password, or nothing.
 pub fn external_web_target(raw: &str) -> Option<String> {
@@ -124,6 +143,8 @@ mod tests {
         assert_eq!(z, Attachment { kind: AttachmentKind::File, href: "/e/archive.zip".into(), label: "archive.zip".into() });
         assert!(opens_as_document("Notes.MD"));
         assert!(!opens_as_document("pic.png"));
+        assert_eq!(pasted_image_file_name(0xabc, gpui_kit::ImageFormat::Jpeg), "pasted-image-000000000abc.jpg");
+        assert_eq!(attachment_for(Path::new("/d/pasted-image-000000000abc.png"), Some(Path::new("/d"))).kind, AttachmentKind::Media);
         for name in ["README", "readme", "LICENSE", "LICENSE.txt", "app.ini", "setup.cfg", "Cargo.TOML"] {
             assert!(opens_as_document(name), "{name}");
         }

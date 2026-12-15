@@ -76,6 +76,11 @@ tempfile.workspace = true
 # The iPad spike (docs/rust-port/IPAD-SPIKE.md): GPUI's UIKit platform.
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui-ios = { package = "gpui-pre-ios", version = "=0.3.12" }
+# The iPad's print sheet, sign-in sheet and MetricKit (src/ios).
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3.2", features = ["NSData", "NSString", "NSURL", "NSError", "NSArray"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "UIResponder", "UIView", "UIViewController", "UIWindow", "UIPrintInteractionController", "UIPrintInfo"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

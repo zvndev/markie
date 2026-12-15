@@ -6,6 +6,8 @@ mod events;
 // Markie patch: the menu bar.
 mod menus;
 mod platform;
+// Markie patch: print, share and sign-in helpers for the iPad app.
+mod system;
 mod text_input;
 mod window;
 
@@ -51,6 +53,7 @@ impl<T> CallbackSlot<T> {
 
 pub(crate) use display::*;
 pub use platform::*;
+pub use system::*;
 pub use window::set_status_bar_style;
 pub(crate) use window::*;
 

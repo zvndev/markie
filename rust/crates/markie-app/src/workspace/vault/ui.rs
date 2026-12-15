@@ -210,7 +210,7 @@ impl VaultPage {
                 v_flex()
                     .gap(px(4.))
                     .child(div().text_size(px(19.)).line_height(px(26.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_size(px(13.5)).line_height(px(20.)).text_color(p.muted).child(sub)),
+                    .child(div().text_size(px(13.5)).line_height(px(20.)).text_color(p.muted).child(super::super::ui::device_words(sub))),
             );
         if self.has_vault.is_none() {
             return self.locked_frame(body.child(hint("Checking encrypted storage…", &p)), &p);
@@ -473,7 +473,7 @@ impl VaultPage {
             .pt(px(96.))
             .child(div().size(px(48.)).flex().items_center().justify_center().rounded_full().bg(p.fg(0.06)).child(Icon::new(IconName::ShieldCheck)))
             .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("Your vault is empty"))
-            .child(div().text_center().text_size(px(13.5)).line_height(px(20.)).text_color(p.muted).child("Add API keys from a .env file, a private note, or an encrypted copy of any file. Everything stays encrypted on this Mac."))
+            .child(div().text_center().text_size(px(13.5)).line_height(px(20.)).text_color(p.muted).child(super::super::ui::device_words("Add API keys from a .env file, a private note, or an encrypted copy of any file. Everything stays encrypted on this Mac.")))
             .child(
                 h_flex()
                     .pt(px(6.))
@@ -502,8 +502,8 @@ impl VaultPage {
                     .flex_1()
                     .min_w_0()
                     .gap(px(3.))
-                    .child(h_flex().gap(px(8.)).items_center().child(label(title, p)).when_some(state, |el, (s, c)| el.child(chip(s, c, p))))
-                    .child(div().text_size(px(13.)).line_height(px(19.)).text_color(p.muted).child(text)),
+                    .child(h_flex().gap(px(8.)).items_center().child(label(super::super::ui::device_words(title), p)).when_some(state, |el, (s, c)| el.child(chip(s, c, p))))
+                    .child(div().text_size(px(13.)).line_height(px(19.)).text_color(p.muted).child(super::super::ui::device_words(text))),
             )
     }
 
@@ -1049,7 +1049,7 @@ impl VaultPage {
                             .gap(px(10.))
                             .items_center()
                             .child(div().text_color(p.muted).child(Icon::new(IconName::FingerprintPattern)))
-                            .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(19.)).child("Unlock with Touch ID next time? Your passphrase still works."))
+                            .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(19.)).child(super::super::ui::device_words("Unlock with Touch ID next time? Your passphrase still works.")))
                             .child(button("vault-offer-yes", "Turn on…", None, Tone::Primary, busy, &p).when(!busy, |b| {
                                 b.on_click(cx.listener(|this, _, _, cx| {
                                     this.offer_touch_id = false;

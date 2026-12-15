@@ -163,7 +163,10 @@ pub fn build(state: MenuState) -> Vec<Menu> {
 
 /// Electron's reveal label per platform.
 pub fn reveal_label() -> &'static str {
-    if cfg!(target_os = "macos") {
+    // iPad has no Finder: Reveal opens the share sheet.
+    if cfg!(target_os = "ios") {
+        "Share…"
+    } else if cfg!(target_os = "macos") {
         "Reveal in Finder"
     } else if cfg!(target_os = "windows") {
         "Show in Explorer"

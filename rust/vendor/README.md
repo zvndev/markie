@@ -28,5 +28,6 @@ Changes so far:
 - More than one window (`src/ios/application.rs`, `src/ios/window.rs`, `src/ios/platform.rs`). The app keeps one entry per scene session, each showing one GPUI window. A window opened while no scene is free asks iPadOS for a new scene and attaches when it connects. A scene iPadOS opens on its own calls `on_reopen`, so the app opens a window for it. Each scene's lifecycle reaches its own window. The app hears Background or Disconnected only when its last scene does. Closing a window from GPUI destroys its scene, unless it is the last one. Discarding a scene closes its window. A window takes its scene's size, and its minimum size limits the scene's in Stage Manager.
 - `active_window` returns the key window, and the platform executors are visible to the window code for key repeat.
 - `Cargo.toml` turns on the objc2-ui-kit features the above needs.
+- iPad system services (lane E): `src/ios/system.rs` adds `key_window`, `top_view_controller`, `anchor_rect`, `share_paths` (a share sheet anchored as a popover) and `deliver_open_urls` (hands a `markie-rs://` callback URL to the app's open-URLs handler). `src/ios.rs` declares and re-exports it. In `src/ios/platform.rs`, `reveal_path` and `open_with_system` open the share sheet, since iOS has no Finder.
 
 Check it with `cargo check -p markie-app --target aarch64-apple-ios-sim`.

@@ -48,6 +48,7 @@ pub mod render_boundary;
 pub mod save;
 pub mod search;
 pub mod stats;
+pub mod storage;
 pub mod theme;
 pub mod trash;
 pub mod version_diff;

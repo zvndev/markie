@@ -23,7 +23,7 @@ pub struct RecentFile {
     pub last_opened_at: String,
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     // RFC 3339 in UTC without pulling in a date crate.
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -60,7 +60,36 @@ impl Registry {
             std::fs::create_dir_all(dir)?;
         }
         let db = Connection::open(path)?;
-        Self::init(db)
+        let reg = Self::init(db)?;
+        #[cfg(target_os = "ios")]
+        reg.ios_storage(path);
+        Ok(reg)
+    }
+
+    /// iOS: a container that moved since the last run takes every stored
+    /// path along, then files from outside the app get their access back
+    /// from their bookmarks, once per run (`storage`).
+    #[cfg(target_os = "ios")]
+    fn ios_storage(&self, path: &Path) {
+        use crate::storage::{bookmarks, container};
+        if let Err(e) = bookmarks::ensure_table(&self.db) {
+            eprintln!("markie-rs: bookmarks unavailable: {e:#}");
+        }
+        if let Some(root) = container::current_root() {
+            let root = root.to_string_lossy();
+            match container::rebase(&self.db, &root) {
+                Ok(old) if !old.is_empty() => {
+                    eprintln!("markie-rs: the app container moved; {} earlier location(s) now point at {root}", old.len());
+                    if let Some(dir) = path.parent() {
+                        container::rebase_files(dir, &old, &root);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("markie-rs: stored paths could not follow the app container: {e:#}"),
+            }
+        }
+        static RESTORED: std::sync::Once = std::sync::Once::new();
+        RESTORED.call_once(|| bookmarks::restore(self));
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -155,6 +184,11 @@ impl Registry {
     }
 
     pub fn track_opened(&self, path: &Path) -> Result<()> {
+        // iOS: a file from outside the app keeps a bookmark, so it reopens.
+        #[cfg(target_os = "ios")]
+        if !crate::storage::is_ours(path) {
+            crate::storage::bookmarks::remember(self, path);
+        }
         let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         self.db.execute(
             "INSERT INTO files (path, name, last_opened_at) VALUES (?1, ?2, ?3)

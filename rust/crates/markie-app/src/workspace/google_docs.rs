@@ -534,16 +534,44 @@ impl Workspace {
                 })
                 .ok();
         }
+        #[cfg(target_os = "ios")]
+        let job_cancel = Some(cancel.clone());
         let g = self.google(cx);
         g.notice = None;
         g.job = Some(Job { kind, shared: shared.clone(), cancel });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
+            // iPad: whether the sign-in sheet was opened for this job.
+            #[cfg(target_os = "ios")]
+            let mut sheet = false;
             loop {
                 cx.background_executor().timer(Duration::from_millis(120)).await;
                 let url = shared.lock().unwrap().open_url.take();
                 if let Some(url) = url {
+                    // iPad: Google's page opens in the sign-in sheet; the
+                    // loopback redirect still reaches the listener, because
+                    // the app stays in front.
+                    #[cfg(target_os = "ios")]
+                    {
+                        sheet = crate::ios::web_auth::start(&url).is_ok();
+                    }
+                    #[cfg(not(target_os = "ios"))]
                     let _ = cx.update(|_, cx| cx.open_url(&url));
+                }
+                #[cfg(target_os = "ios")]
+                if sheet {
+                    let waiting = shared.lock().unwrap().waiting;
+                    if !waiting {
+                        // The grant came back: close the sheet.
+                        crate::ios::web_auth::cancel();
+                        sheet = false;
+                    } else if !crate::ios::web_auth::is_open() {
+                        // The person closed the sheet: stop waiting for Google.
+                        if let Some(c) = &job_cancel {
+                            c.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        sheet = false;
+                    }
                 }
                 match rx.try_recv() {
                     Ok(done) => {

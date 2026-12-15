@@ -24,6 +24,8 @@ mod reports;
 mod themes;
 mod updates;
 mod watchdog;
+#[cfg(target_os = "ios")]
+mod ios;
 mod workspace;
 
 use futures::StreamExt as _;
@@ -322,6 +324,12 @@ fn main() {
                 .detach();
             }
             perf::init(cx);
+            // iPad: native crashes and hangs come from MetricKit, into the
+            // same reports as panics (ios/metrics.rs).
+            #[cfg(target_os = "ios")]
+            if std::env::var_os("MARKIE_RS_SCENE").is_none() {
+                ios::metrics::start();
+            }
             bind_keys(cx);
             markie_editor::bind_keys(cx);
             workspace::source::bind_keys(cx);
@@ -427,6 +435,9 @@ fn main() {
             // The nightly only: the launch check, the one every few hours
             // and App › Check for Updates…. A no-op in every other build.
             updates::start(window_handle, cx);
+            // iPad simulator tests: launch probes (ios/probe.rs). Debug builds only.
+            #[cfg(target_os = "ios")]
+            ios::probe::run(window_handle.into(), cx);
             cx.on_action(move |_: &logs::RevealCrashLog, cx| {
                 let _ = window_handle.update(cx, |_, window, cx| logs::reveal_crash_log(window, cx));
             });

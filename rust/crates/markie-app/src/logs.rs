@@ -23,7 +23,9 @@ gpui_kit::actions!(markie_logs, [RevealCrashLog, RevealNativeCrashReport]);
 
 /// Finder on macOS, File Explorer on Windows, and neither name is right on Linux.
 pub fn reveal_menu_label() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "ios") {
+        "Share Crash Log…"
+    } else if cfg!(target_os = "macos") {
         "Reveal Crash Log in Finder"
     } else if cfg!(target_os = "windows") {
         "Show Crash Log in Explorer"
@@ -219,6 +221,9 @@ fn native_reports_are_discovered_only_for_the_side_app() {
 }
 
 pub fn reveal_in_file_manager(path: &Path) {
+    // iPad: no Finder; the share sheet offers Save to Files, AirDrop and the rest.
+    #[cfg(target_os = "ios")]
+    gpui_ios::ios::share_paths(&[path.to_path_buf()]);
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
     #[cfg(target_os = "windows")]

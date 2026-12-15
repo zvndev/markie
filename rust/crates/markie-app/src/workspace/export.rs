@@ -348,7 +348,14 @@ pub fn print_pdf(bytes: &[u8]) -> Result<bool, String> {
     Ok(op.runOperation())
 }
 
-#[cfg(not(target_os = "macos"))]
+/// iPad: the system print sheet (`UIPrintInteractionController`) with the
+/// same PDF. True when the sheet opened.
+#[cfg(target_os = "ios")]
+pub fn print_pdf(bytes: &[u8]) -> Result<bool, String> {
+    crate::ios::print::print_pdf(bytes, markie_core::paths::APP_NAME)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn print_pdf(_bytes: &[u8]) -> Result<bool, String> {
     Err("Printing is not available on this platform yet.".into())
 }

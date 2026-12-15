@@ -50,7 +50,7 @@ sqlite3 "$HOME/Library/Developer/CoreSimulator/Devices/$UDID/data/Library/TCC/TC
    values ('kTCCServicePasteboard', 'com.zvn.markie.rs.ipadspike', 0, 2, 4, 2)"
 echo "seeded: $LOCAL"
 status=0
-scripts/ios-uitest.sh "$1" "LaneBFilesTests${2:+/$2}" || status=$?
+MARKIE_UITEST_CLASS=LaneBFilesTests scripts/ios-uitest.sh "$1" ${2:+"$2"} || status=$?
 # The export test leaves a PDF in On My iPad.
 if [[ -z "${2:-}" || "${2:-}" == testB2* ]]; then
   pdf="$LOCAL/document.pdf"

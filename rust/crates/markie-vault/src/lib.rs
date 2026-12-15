@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod device;
 pub mod dotenv;
 pub mod envelope;
+pub mod keychain;
 pub mod error;
 pub mod passphrase;
 pub mod private;

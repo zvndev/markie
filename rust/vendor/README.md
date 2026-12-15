@@ -27,5 +27,6 @@ Changes so far:
 - Rich clipboard (lane B). `src/ios/clipboard.rs` reads and writes plain text, GPUI's text hash and metadata, HTML and RTF as plain text, images in every GPUI format, and file URLs as `ExternalPaths`, matching GPUI's Mac pasteboard types. `src/ios/platform.rs` routes the clipboard calls there.
 - Paste (lane B). `src/ios/text_input.rs` answers `paste:` and `canPerformAction:withSender:`. iOS hands pasteboard data only to a paste the user starts, so the keyboard's Paste button, the edit menu and Command-V read the pasteboard there and pass the whole item to the input handler's `paste`.
 - `Cargo.toml` adds the objc2 features these need, `objc2-uniform-type-identifiers`, `smallvec`, and uuid's `v4` feature.
+- iPad system services (lane E): `src/ios/system.rs` adds `key_window`, `top_view_controller`, `anchor_rect`, `share_paths` (a share sheet anchored as a popover) and `deliver_open_urls` (hands a `markie-rs://` callback URL to the app's open-URLs handler). `src/ios.rs` declares and re-exports it. In `src/ios/platform.rs`, `reveal_path` and `open_with_system` open the share sheet, since iOS has no Finder.
 
 Check it with `cargo check -p markie-app --target aarch64-apple-ios-sim`.

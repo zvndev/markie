@@ -10,6 +10,8 @@ mod picker;
 mod security_scope;
 mod test_drag_source;
 mod platform;
+// Markie patch: print, share and sign-in helpers for the iPad app.
+mod system;
 mod text_input;
 mod window;
 
@@ -56,6 +58,7 @@ impl<T> CallbackSlot<T> {
 pub(crate) use display::*;
 pub use clipboard::{RichText, read_rich_text, write_rich_text};
 pub use platform::*;
+pub use system::*;
 pub use window::set_status_bar_style;
 pub(crate) use window::*;
 

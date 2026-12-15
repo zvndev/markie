@@ -468,6 +468,8 @@ impl Workspace {
         this.start_agent_bridge(window, cx);
         this.start_cloud_poll(cx);
         this.google_start_sync(window, cx);
+        #[cfg(target_os = "ios")]
+        this.start_icloud(cx);
         if let Some(reg) = &this.registry {
             if let Some(z) = reg.setting("zoom").ok().flatten().and_then(|v| v.parse().ok()) {
                 this.zoom = z;
@@ -695,6 +697,25 @@ impl Workspace {
         let _ = reg.toggle_star(&doc.path, "file");
         self.refresh_lists(cx);
         cx.notify();
+    }
+
+    /// iOS: the Markie folder in iCloud Drive joins the Library's folders
+    /// once Foundation finds it, off the main thread. With no iCloud account
+    /// nothing happens and documents stay in the app's own folder.
+    #[cfg(target_os = "ios")]
+    fn start_icloud(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let found = cx.background_executor().spawn(async { markie_core::storage::icloud::find() }).await;
+            let Some(root) = found else { return };
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(reg) = &this.registry {
+                    let _ = reg.add_root(&root);
+                }
+                // A scan already running picks the folder up on the next one.
+                this.rescan(cx);
+            });
+        })
+        .detach();
     }
 
     fn rescan(&mut self, cx: &mut Context<Self>) {

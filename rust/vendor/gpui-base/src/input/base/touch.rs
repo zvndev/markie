@@ -160,6 +160,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Returns whether the started phase was claimed; the caller then captures
     /// the gesture so the moves keep coming even after the finger leaves the
     /// input.
+    // Markie patch: unused on iOS, where UIKit selects on a long press.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(super) fn on_long_press(
         &mut self,
         event: &LongPressEvent,

@@ -281,6 +281,30 @@ impl FlowLayout {
         (point(laid.origin.x + x, laid.origin.y + line.top), line.height)
     }
 
+    /// Window rectangles covering bytes `range`, one per line it spans: what
+    /// iOS draws its selection highlight and handles from.
+    pub fn selection_rects(&self, range: std::ops::Range<usize>) -> Vec<Bounds<Pixels>> {
+        let laid = self.0.borrow();
+        let Some(laid) = laid.as_ref() else { return Vec::new() };
+        let x_in = |line: &Line, index: usize| match line.pieces.iter().find(|p| index >= p.start && index < p.end).or_else(|| line.pieces.last().filter(|p| index >= p.end)) {
+            Some(p) => p.x + p.line.x_for_index(index.min(p.end) - p.start),
+            None => line.pieces.iter().find(|p| index <= p.start).map_or(line.empty_x, |p| p.x),
+        };
+        let mut out = Vec::new();
+        for line in &laid.lines {
+            let a = range.start.max(line.start);
+            let b = range.end.min(line.end);
+            if a >= b {
+                continue;
+            }
+            let (x0, x1) = (x_in(line, a), x_in(line, b));
+            if x1 > x0 {
+                out.push(Bounds::new(point(laid.origin.x + x0, laid.origin.y + line.top), size(x1 - x0, line.height)));
+            }
+        }
+        out
+    }
+
     /// The byte index nearest a window point.
     pub fn index_at(&self, position: Point<Pixels>) -> usize {
         let laid = self.0.borrow();

@@ -1,10 +1,11 @@
+use super::text_selection::EditCommand;
 use super::window::{IosWindowState, WindowReference};
 use gpui::{
     Autocapitalize, PlatformInputHandler, TextInputAction, TextInputConfiguration,
     TextInputStateChange, px,
 };
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -191,6 +192,28 @@ define_class!(
             }
         }
 
+        // Markie patch: the edit menu (text_selection.rs). UIKit offers the
+        // commands the first responder can perform.
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
+            match edit_command(action) {
+                Some(command) => self.can_perform(command),
+                None => unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] },
+            }
+        }
+        #[unsafe(method(cut:))]
+        fn cut(&self, _sender: Option<&AnyObject>) { self.perform(EditCommand::Cut); }
+        #[unsafe(method(copy:))]
+        fn copy_selection(&self, _sender: Option<&AnyObject>) { self.perform(EditCommand::Copy); }
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) { self.perform(EditCommand::Paste); }
+        #[unsafe(method(selectAll:))]
+        fn select_all(&self, _sender: Option<&AnyObject>) { self.perform(EditCommand::SelectAll); }
+
+        // Markie patch: GPUI draws the caret, so UIKit's own stays clear.
+        // UIKit still draws the selection, its handles and the loupe.
+        #[unsafe(method_id(insertionPointColor))]
+        fn insertion_point_color(&self) -> Retained<UIColor> { UIColor::clearColor() }
     }
 
     unsafe impl UIKeyInput for TextInputView {
@@ -260,15 +283,16 @@ define_class!(
 
     unsafe impl UITextInput for TextInputView {
         #[unsafe(method_id(textInRange:))]
-        fn text_in_range(&self, range: &UITextRange) -> Option<Retained<NSString>> {
+        // Markie patch: UIKit's text interaction can pass nil.
+        fn text_in_range(&self, range: Option<&UITextRange>) -> Option<Retained<NSString>> {
             (|| {
-            let range = self.validated_range(range)?;
+            let range = self.validated_range(range?)?;
             self.with_handler(|handler| read_text(handler, range)).flatten()
             })()
         }
         #[unsafe(method(replaceRange:withText:))]
-        fn replace_range(&self, range: &UITextRange, text: &NSString) {
-            if let Some(range) = self.validated_range(range) {
+        fn replace_range(&self, range: Option<&UITextRange>, text: &NSString) {
+            if let Some(range) = self.validated_range_opt(range) {
                 self.edit(|handler| {
                     if allowed_range(handler, &range) {
                         handler.replace_text_in_range(Some(range), &text.to_string());
@@ -285,7 +309,7 @@ define_class!(
         }
         #[unsafe(method(setSelectedTextRange:))]
         fn set_selected_text_range(&self, range: Option<&UITextRange>) {
-            if let Some(range) = range.and_then(|range| self.validated_range(range)) {
+            if let Some(range) = self.validated_range_opt(range) {
                 self.edit(|handler| {
                     if allowed_range(handler, &range) { handler.set_selected_text_range(range); }
                 });
@@ -323,25 +347,26 @@ define_class!(
             self.new_position(self.document_range().map_or(0, |range| range.end))
         }
         #[unsafe(method_id(textRangeFromPosition:toPosition:))]
-        fn text_range(&self, start: &UITextPosition, end: &UITextPosition) -> Option<Retained<UITextRange>> {
+        fn text_range(&self, start: Option<&UITextPosition>, end: Option<&UITextPosition>) -> Option<Retained<UITextRange>> {
             (|| {
-            let start = self.validated_offset(start)?;
-            let end = self.validated_offset(end)?;
+            let start = self.validated_offset_opt(start)?;
+            let end = self.validated_offset_opt(end)?;
             Some(self.new_range(start.min(end)..start.max(end)))
             })()
         }
         #[unsafe(method_id(positionFromPosition:offset:))]
-        fn position_offset(&self, position: &UITextPosition, offset: isize) -> Option<Retained<UITextPosition>> {
+        fn position_offset(&self, position: Option<&UITextPosition>, offset: isize) -> Option<Retained<UITextPosition>> {
             (|| {
-            let position = self.validated_offset(position)?;
+            let position = self.validated_offset_opt(position)?;
             let range = self.document_range()?;
             let offset = checked_offset(position, offset, range.end)?;
             (offset >= range.start).then(|| self.new_position(offset))
             })()
         }
         #[unsafe(method_id(positionFromPosition:inDirection:offset:))]
-        fn position_direction(&self, position: &UITextPosition, direction: UITextLayoutDirection, offset: isize) -> Option<Retained<UITextPosition>> {
+        fn position_direction(&self, position: Option<&UITextPosition>, direction: UITextLayoutDirection, offset: isize) -> Option<Retained<UITextPosition>> {
             (|| {
+            let position = position?;
             self.validated_offset(position)?;
             if direction == UITextLayoutDirection::Left {
                 return self.positionFromPosition_offset(position, offset.checked_neg()?);
@@ -355,8 +380,8 @@ define_class!(
             })()
         }
         #[unsafe(method(comparePosition:toPosition:))]
-        fn compare_position(&self, position: &UITextPosition, other: &UITextPosition) -> NSComparisonResult {
-            let (Some(position), Some(other)) = (self.validated_offset(position), self.validated_offset(other)) else {
+        fn compare_position(&self, position: Option<&UITextPosition>, other: Option<&UITextPosition>) -> NSComparisonResult {
+            let (Some(position), Some(other)) = (self.validated_offset_opt(position), self.validated_offset_opt(other)) else {
                 return NSComparisonResult::Same;
             };
             match position.cmp(&other) {
@@ -366,10 +391,10 @@ define_class!(
             }
         }
         #[unsafe(method(offsetFromPosition:toPosition:))]
-        fn offset_from_position(&self, start: &UITextPosition, end: &UITextPosition) -> isize {
+        fn offset_from_position(&self, start: Option<&UITextPosition>, end: Option<&UITextPosition>) -> isize {
             let (Some(start), Some(end)) = (
-                self.validated_offset(start).and_then(|offset| isize::try_from(offset).ok()),
-                self.validated_offset(end).and_then(|offset| isize::try_from(offset).ok()),
+                self.validated_offset_opt(start).and_then(|offset| isize::try_from(offset).ok()),
+                self.validated_offset_opt(end).and_then(|offset| isize::try_from(offset).ok()),
             ) else { return 0; };
             end.saturating_sub(start)
         }
@@ -385,48 +410,48 @@ define_class!(
             ProtocolObject::from_retained(tokenizer)
         }
         #[unsafe(method_id(positionWithinRange:farthestInDirection:))]
-        fn farthest_position(&self, range: &UITextRange, direction: UITextLayoutDirection) -> Option<Retained<UITextPosition>> {
+        fn farthest_position(&self, range: Option<&UITextRange>, direction: UITextLayoutDirection) -> Option<Retained<UITextPosition>> {
             (|| {
-            let range = self.validated_range(range)?;
+            let range = self.validated_range_opt(range)?;
             let offset = if direction == UITextLayoutDirection::Left || direction == UITextLayoutDirection::Up { range.start } else { range.end };
             Some(self.new_position(offset))
             })()
         }
         #[unsafe(method_id(characterRangeByExtendingPosition:inDirection:))]
-        fn extending_range(&self, position: &UITextPosition, direction: UITextLayoutDirection) -> Option<Retained<UITextRange>> {
+        fn extending_range(&self, position: Option<&UITextPosition>, direction: UITextLayoutDirection) -> Option<Retained<UITextRange>> {
             (|| {
-            let offset = self.validated_offset(position)?;
+            let offset = self.validated_offset_opt(position)?;
             let backwards = direction == UITextLayoutDirection::Left || direction == UITextLayoutDirection::Up;
             self.character_range(if backwards { offset.checked_sub(1)? } else { offset })
             })()
         }
         #[unsafe(method(baseWritingDirectionForPosition:inDirection:))]
-        fn base_writing_direction(&self, position: &UITextPosition, _direction: UITextStorageDirection) -> NSWritingDirection {
-            if self.validated_offset(position).is_none() { return NSWritingDirection::Natural; }
+        fn base_writing_direction(&self, position: Option<&UITextPosition>, _direction: UITextStorageDirection) -> NSWritingDirection {
+            if self.validated_offset_opt(position).is_none() { return NSWritingDirection::Natural; }
             NSWritingDirection::Natural
         }
         #[unsafe(method(setBaseWritingDirection:forRange:))]
-        fn set_base_writing_direction(&self, direction: NSWritingDirection, range: &UITextRange) {
-            if self.validated_range(range).is_none() { return; }
+        fn set_base_writing_direction(&self, direction: NSWritingDirection, range: Option<&UITextRange>) {
+            if self.validated_range_opt(range).is_none() { return; }
             if direction != NSWritingDirection::Natural {
                 log::warn!("GPUI input handlers do not support overriding paragraph writing direction");
             }
         }
         #[unsafe(method(firstRectForRange:))]
-        fn first_rect(&self, range: &UITextRange) -> CGRect {
-            self.validated_range(range).and_then(|range| self.bounds(range)).unwrap_or(CGRect::ZERO)
+        fn first_rect(&self, range: Option<&UITextRange>) -> CGRect {
+            self.validated_range_opt(range).and_then(|range| self.bounds(range)).unwrap_or(CGRect::ZERO)
         }
         #[unsafe(method(caretRectForPosition:))]
-        fn caret_rect(&self, position: &UITextPosition) -> CGRect {
-            self.validated_offset(position)
+        fn caret_rect(&self, position: Option<&UITextPosition>) -> CGRect {
+            self.validated_offset_opt(position)
                 .and_then(|offset| self.bounds(offset..offset))
                 .map(nonempty_caret_rect)
                 .unwrap_or(CGRect::ZERO)
         }
         #[unsafe(method_id(selectionRectsForRange:))]
-        fn selection_rects(&self, range: &UITextRange) -> Retained<NSArray<UITextSelectionRect>> {
+        fn selection_rects(&self, range: Option<&UITextRange>) -> Retained<NSArray<UITextSelectionRect>> {
             (|| {
-            let Some(range) = self.validated_range(range) else { return NSArray::new(); };
+            let Some(range) = self.validated_range_opt(range) else { return NSArray::new(); };
             let bounds = self.with_handler(|handler| {
                 if !allowed_range(handler, &range) { return Vec::new(); }
                 handler.selection_bounds_for_range(range)
@@ -453,9 +478,9 @@ define_class!(
                 .map(|offset| self.new_position(offset))
         }
         #[unsafe(method_id(closestPositionToPoint:withinRange:))]
-        fn closest_position_within_range(&self, point: CGPoint, range: &UITextRange) -> Option<Retained<UITextPosition>> {
+        fn closest_position_within_range(&self, point: CGPoint, range: Option<&UITextRange>) -> Option<Retained<UITextPosition>> {
             (|| {
-            let range = self.validated_range(range)?;
+            let range = self.validated_range_opt(range)?;
             let position = self.closestPositionToPoint(point)?;
             Some(self.new_position(self.validated_offset(&position)?.clamp(range.start, range.end)))
             })()
@@ -500,6 +525,15 @@ impl TextInputView {
 
     pub(super) fn set_window(&self, window: std::rc::Weak<IosWindowState>) {
         *self.ivars().window.0.borrow_mut() = window;
+    }
+
+    // Markie patch: UIKit's text interaction can pass nil.
+    fn validated_offset_opt(&self, position: Option<&UITextPosition>) -> Option<usize> {
+        self.validated_offset(position?)
+    }
+
+    fn validated_range_opt(&self, range: Option<&UITextRange>) -> Option<Range<usize>> {
+        self.validated_range(range?)
     }
 
     fn validated_offset(&self, position: &UITextPosition) -> Option<usize> {
@@ -582,6 +616,64 @@ impl TextInputView {
         .flatten()
     }
 
+    /// Markie patch: reconciles the responder now, for a text gesture that
+    /// needs it before UIKit shows a selection.
+    pub(super) fn reconcile_now(&self) {
+        unsafe { msg_send![self, reconcileTextInput] }
+    }
+
+    /// Markie patch: selects the word around an empty selection, the way a
+    /// long press does in iOS text. Returns whether it selected one.
+    pub(super) fn select_word_at_caret(&self) -> bool {
+        let Some(selected) = self.selectedTextRange() else { return false; };
+        if selected.isEmpty() { } else { return false; }
+        let caret = selected.start();
+        let tokenizer = self.tokenizer();
+        let word = [UITextStorageDirection::Forward, UITextStorageDirection::Backward]
+            .into_iter()
+            .find_map(|direction| tokenizer.rangeEnclosingPosition_withGranularity_inDirection(&caret, UITextGranularity::Word, direction.0));
+        let Some(range) = word.and_then(|word| self.validated_range(&word)) else { return false; };
+        if range.is_empty() { return false; }
+        self.with_handler(|handler| {
+            if allowed_range(handler, &range) { handler.set_selected_text_range(range); }
+        });
+        self.ivars().selection_changed.set(true);
+        self.refresh_keyboard();
+        true
+    }
+
+    /// Markie patch: tells UIKit an edit command changed the text and selection.
+    pub(super) fn note_edit(&self) {
+        self.ivars().content_changed.set(true);
+        self.ivars().selection_changed.set(true);
+        self.refresh_keyboard();
+    }
+
+    /// Markie patch: the first line of the selection, in the Metal view's
+    /// coordinates, for placing the edit menu.
+    pub(super) fn selection_first_rect(&self) -> Option<CGRect> {
+        let range = self.with_handler(|handler| handler.selected_text_range(false)).flatten()?.range;
+        self.bounds(range)
+    }
+
+    pub(super) fn can_perform(&self, command: EditCommand) -> bool {
+        self.with_handler(|handler| {
+            let Some(document) = document_range(handler) else { return false; };
+            let Some(selection) = handler.selected_text_range(false) else { return false; };
+            let editable = handler.query_accepts_focused_text_input();
+            match command {
+                EditCommand::Copy => !selection.range.is_empty(),
+                EditCommand::Cut => editable && !selection.range.is_empty(),
+                EditCommand::Paste => editable && unsafe { UIPasteboard::generalPasteboard().hasStrings() },
+                EditCommand::SelectAll => !document.is_empty() && selection.range != document,
+            }
+        }).unwrap_or(false)
+    }
+
+    fn perform(&self, command: EditCommand) {
+        self.ivars().window.with_window(|window| window.perform_edit_command(command));
+    }
+
     pub(super) fn set_keyboard_visible(&self, visible: bool) {
         self.ivars().keyboard_desired.set(visible);
         self.refresh_keyboard();
@@ -644,6 +736,20 @@ impl TextInputView {
                 self.refresh_keyboard();
             }
         }
+    }
+}
+
+pub(super) fn edit_command(action: Sel) -> Option<EditCommand> {
+    if action == sel!(cut:) {
+        Some(EditCommand::Cut)
+    } else if action == sel!(copy:) {
+        Some(EditCommand::Copy)
+    } else if action == sel!(paste:) {
+        Some(EditCommand::Paste)
+    } else if action == sel!(selectAll:) {
+        Some(EditCommand::SelectAll)
+    } else {
+        None
     }
 }
 

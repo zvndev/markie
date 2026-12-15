@@ -4,13 +4,18 @@ Crates here replace their crates.io release through `[patch.crates-io]` in `rust
 
 ## gpui-base 0.10.0
 
-One change, in `src/input/editor/display_map/text_wrapper.rs` (`TextWrapper::update_lines`, marked "Markie patch"):
+Two changes. The first is in `src/input/editor/display_map/text_wrapper.rs` (`TextWrapper::update_lines`, marked "Markie patch"):
 
 - Without soft wrap, the rows of a changed range are found in one pass over the rope's chunks with `memchr`, instead of one `slice_line` (a rope seek) per row. Markie opens files of 1 MB and more without soft wrap. At 100 MB (1.6 million lines) the old loop cost about one second on the first frame.
 - The rows are the same as before. The test `unwrapped_rows_match_the_per_row_loop` checks them against the per-row loop, for line endings, empty lines, multibyte text, a text over many rope chunks, and edits.
 - `memchr` is added to its dependencies. It was already in the lock file.
 
 Run its test with `cargo test --manifest-path vendor/gpui-base/Cargo.toml --lib unwrapped_rows`.
+
+A second change, for iOS text selection (lane C, ENG-9430), marked "Markie patch" in `src/input/base/state.rs` and `src/input/base/element.rs`. Nothing changes on the Mac:
+
+- `InputBaseState` reports `text_length_utf16` (gpui_ios raises the keyboard only for a handler that does) and `selection_bounds_for_range`, one rectangle per visual line from `TextElement::layout_range_corners`, which is now `pub(super)`.
+- On iOS only: the input no longer claims a long press, a double tap no longer opens gpui-base's own handles and menu, and the active selection is not painted. UIKit's text interaction does all three.
 
 ## gpui-pre-ios 0.3.12
 
@@ -20,6 +25,16 @@ Unlike gpui-base, this copy is ours to change. Mark each change with a "Markie p
 
 Left out of the published source: the `examples` and `tests` folders, their `[[example]]` and `[[test]]` tables, and the `staticlib` crate type, which only the upstream example app used.
 
-Changes so far: none.
+Changes so far:
+
+- iOS text selection (lane C, ENG-9430). New `src/ios/text_selection.rs`, with hooks in `window.rs`, `text_input.rs`, `ios.rs` and the `objc2-ui-kit` features in `Cargo.toml`:
+  - A `UITextInteraction` in editable mode on the Metal view, with the hidden `TextInputView` as its `UITextInput`. UIKit draws the loupe, the handles, the highlight and the edit menu from the input handler's geometry.
+  - `gestureRecognizerShouldBegin:` routes each recognizer to its own rule. The back gesture keeps its rule; the trackpad scroll recognizer always begins (the back gesture's rule used to refuse it); UIKit's text gestures begin only inside the focused input's element. A single tap goes to UIKit only on the selection or the caret, so other taps still place the caret, follow links and press buttons in GPUI. A drag that is not a long press or a handle drag still scrolls.
+  - A long press or double tap in a paragraph other than the focused one first sends GPUI a tap there. Markie's rich editor and Word view expose only the focused paragraph to the input system.
+  - UIKit's editable long press is a loupe that only moves the caret. A press that ends where it started selects the word under the caret and shows the edit menu, from a `UIEditMenuInteraction` on `TextInputView`. A tap on the caret shows the same menu, with Paste.
+  - A touch that starts on the selection, a handle knob or the caret is UIKit's: GPUI does not see it, so a handle drag never scrolls the text under it. Touches whose view is one of UIKit's handle or loupe views are skipped too. The other touches still reach GPUI.
+  - The edit menu: `canPerformAction:withSender:`, `cut:`, `copy:`, `paste:` and `selectAll:` on `TextInputView`, and the same on the Metal view, which `UITextInteraction` asks for its own menu. Each command is sent to GPUI as the keystroke the focused view binds it to (Command first, then Control for gpui-base), so each editor's own action runs. UIKit then hears that the text and selection changed.
+  - The `UITextInput` methods take their position and range arguments as optional. UIKit passes nil to some of them, which used to panic.
+  - `insertionPointColor` is clear: GPUI draws the caret.
 
 Check it with `cargo check -p markie-app --target aarch64-apple-ios-sim`.

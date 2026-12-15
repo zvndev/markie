@@ -5,6 +5,8 @@ mod display;
 mod events;
 mod platform;
 mod text_input;
+// Markie patch: iOS text selection.
+mod text_selection;
 mod window;
 
 use std::cell::{Cell, RefCell};

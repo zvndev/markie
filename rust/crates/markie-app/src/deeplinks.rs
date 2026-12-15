@@ -207,6 +207,10 @@ pub fn downloads_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("MARKIE_RS_DOWNLOADS_DIR") {
         return PathBuf::from(dir);
     }
+    // iPad: Documents is what the Files app shows; see cloud_strip::downloads_dir.
+    if cfg!(target_os = "ios") {
+        return markie_core::paths::home_dir().join("Documents").join("Downloads");
+    }
     dirs::download_dir().unwrap_or_else(|| markie_core::paths::home_dir().join("Downloads"))
 }
 

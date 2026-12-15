@@ -631,7 +631,11 @@ impl Workspace {
                 cx,
                 |this, window, cx| {
                     this.select_view(LeftView::Browse, cx);
-                    this.browse_focus_filter(window, cx);
+                    // On iPad a focused field raises the on-screen keyboard
+                    // over half the page; a tap on the field focuses it.
+                    if !cfg!(target_os = "ios") {
+                        this.browse_focus_filter(window, cx);
+                    }
                 },
             ))
             .child(self.rail_button(
@@ -1531,13 +1535,13 @@ impl Workspace {
                         .py(px(40.))
                         .child(div().text_size(px(13.5)).child(if typed { "Nothing matches" } else { "No documents found yet" }))
                         .child(div().mt(px(4.)).text_size(px(12.)).text_color(p.muted).child(if typed {
-                            if lib.has_filters() {
+                            SharedString::from(if lib.has_filters() {
                                 "Try another word, or include more document types."
                             } else {
                                 "Try another word or a shorter phrase."
-                            }
+                            })
                         } else {
-                            "Markie is still indexing this Mac, or nothing of these types was found."
+                            super::ui::device_words("Markie is still indexing this Mac, or nothing of these types was found.")
                         })),
                 )
             })
@@ -1802,12 +1806,43 @@ pub(super) fn format_badge(format: FormatKind, p: &Palette) -> impl IntoElement 
 /// `compactHomePath` in path-display.ts: `Notes`, or `~/Notes` with the
 /// full-path toggle on, for a folder under home.
 fn compact_home(dir: &Path, home: &Path, full: bool) -> String {
+    // The iPad has no home folder a person ever sees: name the place the
+    // way the Files app does instead of showing a sandbox path.
+    #[cfg(target_os = "ios")]
+    if full && let Some(place) = files_app_place(dir, home, markie_core::storage::icloud::root()) {
+        return place;
+    }
     match dir.strip_prefix(home) {
         Ok(rel) if rel.as_os_str().is_empty() => if full { "~".into() } else { String::new() },
         Ok(rel) if full => format!("~/{}", rel.display()),
         Ok(rel) => rel.display().to_string(),
         Err(_) => dir.display().to_string(),
     }
+}
+
+/// Where a folder sits as the iPad's Files app shows it, for one under the
+/// app's own Documents folder, On My iPad or Markie's iCloud folder.
+/// `None` for anything else.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn files_app_place(dir: &Path, home: &Path, icloud: Option<&Path>) -> Option<String> {
+    let app = markie_core::paths::APP_NAME;
+    let join = |head: String, rest: &Path| {
+        let rest = rest.to_string_lossy();
+        if rest.is_empty() { head } else { format!("{head}/{rest}") }
+    };
+    if let Some(rest) = icloud.and_then(|root| dir.strip_prefix(root).ok()) {
+        return Some(join(format!("iCloud Drive/{app}"), rest));
+    }
+    if let Ok(rest) = dir.strip_prefix(home.join("Documents")) {
+        return Some(join(format!("On My iPad/{app}"), rest));
+    }
+    let mut parts = dir.components();
+    while let Some(part) = parts.next() {
+        if part.as_os_str() == "File Provider Storage" {
+            return Some(join("On My iPad".into(), parts.as_path()));
+        }
+    }
+    None
 }
 
 /// `compactDir`: home folded to `~`, only the last `keep` folders.
@@ -1880,6 +1915,21 @@ mod tests {
         assert_eq!(compact_home(Path::new("/tmp/x"), home, false), "/tmp/x");
         assert_eq!(compact_dir(Path::new("/Users/k/a/b/c/d"), home, 3), "…/b/c/d");
         assert_eq!(compact_dir(Path::new("/Users/k/a"), home, 3), "~/a");
+    }
+
+    #[test]
+    fn ipad_folders_are_named_as_the_files_app_names_them() {
+        use super::files_app_place;
+        let app = markie_core::paths::APP_NAME;
+        let home = Path::new("/c/Data/App");
+        let icloud = Path::new("/c/Mobile Documents/iCloud~x/Documents");
+        let place = |p: &str| files_app_place(Path::new(p), home, Some(icloud));
+        assert_eq!(place("/c/Data/App/Documents"), Some(format!("On My iPad/{app}")));
+        assert_eq!(place("/c/Data/App/Documents/Markie"), Some(format!("On My iPad/{app}/Markie")));
+        assert_eq!(place("/c/Mobile Documents/iCloud~x/Documents/Notes"), Some(format!("iCloud Drive/{app}/Notes")));
+        assert_eq!(place("/g/AppGroup/1/File Provider Storage/Field notes"), Some("On My iPad/Field notes".into()));
+        assert_eq!(place("/c/Data/App/Library/x"), None);
+        assert_eq!(place("/tmp/x"), None);
     }
 }
 

@@ -83,6 +83,10 @@ pub(in crate::workspace) struct Query<'a> {
     /// nothing in it is then empty, not gone.
     pub narrowed: bool,
     pub by_updated: bool,
+    /// iPad: the places a person knows (Markie's own folder, each folder
+    /// added from Files, iCloud Drive), with their names. The tree's top
+    /// level is these, not the device paths they share. Empty on the Mac.
+    pub places: &'a [(PathBuf, String)],
 }
 
 /// Everything the page draws, built once per change, never per frame.
@@ -194,9 +198,70 @@ fn shortcuts(nodes: &[FolderNode], home: &Path) -> Vec<Shortcut> {
         .collect()
 }
 
+/// iPad: the tree's roots become `places`. The topmost folders at or inside
+/// each place move under it, named from the place down; folders outside
+/// every place stay where they were. Shells left empty are dropped.
+fn by_place(mut nodes: Vec<FolderNode>, places: &[(PathBuf, String)]) -> Vec<FolderNode> {
+    fn take_inside(level: &mut Vec<FolderNode>, place: &Path, out: &mut Vec<FolderNode>) {
+        let mut i = 0;
+        while i < level.len() {
+            if level[i].path == place || tree::is_under(&level[i].path, place) {
+                out.push(level.remove(i));
+                continue;
+            }
+            if tree::is_under(place, &level[i].path) {
+                take_inside(&mut level[i].children, place, out);
+            }
+            i += 1;
+        }
+    }
+    fn settle(level: &mut Vec<FolderNode>) {
+        for node in level.iter_mut() {
+            settle(&mut node.children);
+            node.total = node.files.len() + node.children.iter().map(|c| c.total).sum::<usize>();
+            node.latest_mtime_ms = node.files.iter().map(|f| f.mtime_ms).chain(node.children.iter().map(|c| c.latest_mtime_ms)).fold(0.0, f64::max);
+        }
+        level.retain(|n| n.total > 0);
+    }
+    let mut roots = Vec::new();
+    for (place, name) in places {
+        let mut inside = Vec::new();
+        take_inside(&mut nodes, place, &mut inside);
+        if inside.is_empty() {
+            continue;
+        }
+        if inside.len() == 1 && inside[0].path == *place {
+            let mut node = inside.remove(0);
+            node.label = name.clone();
+            roots.push(node);
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut children = Vec::new();
+        for mut node in inside {
+            if node.path == *place {
+                files.append(&mut node.files);
+                children.append(&mut node.children);
+            } else {
+                node.label = node.path.strip_prefix(place).map_or(node.label.clone(), |rel| rel.display().to_string());
+                children.push(node);
+            }
+        }
+        children.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+        roots.push(FolderNode { path: place.clone(), label: name.clone(), files, children, total: 0, latest_mtime_ms: 0.0 });
+    }
+    settle(&mut nodes);
+    roots.extend(nodes);
+    settle(&mut roots);
+    roots
+}
+
 /// Build the page from Browse's hits (`entries`, in hit order).
 pub(in crate::workspace) fn build_view(entries: Vec<FileEntry>, q: &Query) -> View {
     let mut nodes = tree::build_folder_tree(entries);
+    if !q.places.is_empty() {
+        nodes = by_place(nodes, q.places);
+    }
     if q.by_updated {
         tree::sort_by_updated(&mut nodes);
     }
@@ -214,8 +279,20 @@ pub(in crate::workspace) fn build_view(entries: Vec<FileEntry>, q: &Query) -> Vi
             };
         }
     }
+    // iPad: a place keeps the name it was given.
+    for root in &mut nodes {
+        if let Some((_, name)) = q.places.iter().find(|(path, _)| *path == root.path) {
+            root.label = name.clone();
+        }
+    }
     let in_home = nodes.iter().all(|n| n.path == q.home || nodes_in_home(&n.path, q.home));
-    let top_label = if in_home && nodes.len() <= 1 { "Home".to_string() } else { "This Mac".to_string() };
+    let top_label = if !q.places.is_empty() {
+        "This iPad".to_string()
+    } else if in_home && nodes.len() <= 1 {
+        "Home".to_string()
+    } else {
+        "This Mac".to_string()
+    };
     let top_count = nodes.iter().map(|n| n.total).sum();
     let top_path = single.then(|| nodes[0].path.clone());
 
@@ -418,6 +495,28 @@ impl Workspace {
         self.shell.panel_open && self.shell.view == LeftView::Browse
     }
 
+    /// iPad: the places Browse's tree starts from. Markie's own folder (the
+    /// container's Documents, "On My iPad › Markie RS" in Files), then each
+    /// folder added from Files, then Markie's folder in iCloud Drive. The
+    /// Mac has none: its tree starts from the home folder.
+    fn browse_places(&self, home: &Path) -> Vec<(PathBuf, String)> {
+        if !cfg!(target_os = "ios") {
+            return Vec::new();
+        }
+        let mut places = vec![(home.join("Documents"), markie_core::paths::APP_NAME.to_string())];
+        let roots = self.registry.as_ref().and_then(|r| r.roots().ok()).unwrap_or_default();
+        for root in roots {
+            if !tree::is_under(&root, home) && root != home && !places.iter().any(|(p, _)| *p == root) {
+                let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+                places.push((root, name));
+            }
+        }
+        if let Some(icloud) = markie_core::storage::icloud::root() {
+            places.push((icloud.to_path_buf(), "iCloud Drive".into()));
+        }
+        places
+    }
+
     /// The home folder the index was walked from. A scratch data folder
     /// stands in for it, so a test run never names a real folder.
     pub(super) fn browse_home() -> PathBuf {
@@ -457,6 +556,7 @@ impl Workspace {
                 typed: !self.library.text().trim().is_empty(),
                 narrowed: self.browse_narrowed(),
                 by_updated: self.library.sort == SortOrder::Recent,
+                places: &self.browse_places(&home),
             },
         );
         let b = &mut self.shell.browse;
@@ -698,7 +798,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     // Named, not `super::*`: that would bring in GPUI's own `test` macro.
-    use super::{Crumb, FileEntry, KeyEffect, PaneRow, Query, View, build_view, key_effect, pane_summary, place_label, shown_crumbs, status_line};
+    use super::{Crumb, FileEntry, KeyEffect, PaneRow, Query, View, build_view, by_place, key_effect, pane_summary, place_label, shown_crumbs, status_line};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
@@ -735,11 +835,12 @@ mod tests {
         typed: bool,
         narrowed: bool,
         by_updated: bool,
+        places: Vec<(PathBuf, String)>,
     }
 
     impl Default for Ask {
         fn default() -> Self {
-            Self { open: HashSet::new(), closed: HashSet::new(), touched: false, selected: None, typed: false, narrowed: false, by_updated: false }
+            Self { open: HashSet::new(), closed: HashSet::new(), touched: false, selected: None, typed: false, narrowed: false, by_updated: false, places: Vec::new() }
         }
     }
 
@@ -755,12 +856,51 @@ mod tests {
                 typed: ask.typed,
                 narrowed: ask.narrowed,
                 by_updated: ask.by_updated,
+                places: &ask.places,
             },
         )
     }
 
     fn at(path: &str) -> Ask {
         Ask { selected: Some(PathBuf::from(path)), ..Default::default() }
+    }
+
+    /// iPad (lane I): the tree starts from the places a person knows, never
+    /// from the device paths Markie's folder and a Files folder share.
+    #[test]
+    fn ipad_places_are_the_tree_top_level() {
+        let app = "/var/mobile/Containers/Data/Application/0B31";
+        let files = "/var/mobile/Containers/Shared/AppGroup/C72F/File Provider Storage";
+        let lib = entries(&[
+            (&format!("{app}/Documents/Markie/Plan.md"), 1.),
+            (&format!("{app}/Documents/Markie/Notes/Idea.md"), 2.),
+            (&format!("{app}/Documents/Loose.md"), 3.),
+            (&format!("{files}/Field notes/Trail log.md"), 4.),
+            (&format!("{files}/Field notes/Gear/Stove.md"), 5.),
+            ("/var/mobile/Elsewhere/Stray.md", 6.),
+        ]);
+        let places = vec![
+            (PathBuf::from(format!("{app}/Documents")), "Markie RS".to_string()),
+            (PathBuf::from(format!("{files}/Field notes")), "Field notes".to_string()),
+        ];
+        let nodes = by_place(super::tree::build_folder_tree(lib.clone()), &places);
+        let labels: Vec<&str> = nodes.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels[..2], ["Markie RS", "Field notes"]);
+        assert_eq!(nodes[0].total, 3, "Markie's folder holds its loose file and the Markie folder");
+        assert_eq!(nodes[0].children.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Markie"]);
+        assert_eq!(nodes[1].total, 2);
+        assert_eq!(nodes[2].total, 1, "a folder outside every place stays as it was");
+        let v = view(lib, &Ask { places, ..Default::default() });
+        assert_eq!(v.tree.iter().filter(|r| r.depth == 0).map(|r| r.label.as_str()).collect::<Vec<_>>()[..2], ["Markie RS", "Field notes"]);
+        assert_eq!(v.top_count, 6);
+    }
+
+    #[test]
+    fn without_places_the_tree_is_the_macs() {
+        let plain = view(library(), &Ask::default());
+        let none = view(library(), &Ask { places: Vec::new(), ..Default::default() });
+        assert_eq!(plain.top_label, none.top_label);
+        assert_eq!(plain.tree.len(), none.tree.len());
     }
 
     fn crumb_labels(v: &View) -> Vec<&str> {

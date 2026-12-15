@@ -161,5 +161,14 @@ final class IpadAKeysMenusWindowsTests: XCTestCase {
         shot("a5-2-second-window-document")
         // Close Window (Cmd-W) is not driven here: with two scenes up,
         // XCUITest's UI queries time out before it can send the key.
+        // iPadOS brings both scenes back at the next launch, so the next
+        // test class would start with two windows and its element queries
+        // would time out. Relaunch and close the extra one (lane I, ENG-9448).
+        app.terminate()
+        app.launchEnvironment["MARKIE_UITEST_ACTIONS"] = "one-window@3"
+        app.launch()
+        step(6)
+        shot("a5-3-back-to-one-window")
+        app.terminate()
     }
 }

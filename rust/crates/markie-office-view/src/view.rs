@@ -32,6 +32,11 @@ use crate::flow::{FlowAlign, FlowLayout, FlowRun, FlowText};
 use crate::layout::{self, Alignment, BreakHint, DEFAULT_FONT, PX_PER_POINT};
 use crate::text;
 
+// iPad: the whole document as iOS's text input sees it (ios_input.rs).
+#[cfg(any(target_os = "ios", test))]
+#[path = "ios_input.rs"]
+mod ios_input;
+
 /// Page layout or one continuous sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
@@ -168,6 +173,9 @@ pub struct WordView {
     toolbar_width: Rc<Cell<f32>>,
     overflow_open: bool,
     picker: Option<(Picker, Point<Pixels>)>,
+    /// iPad: where each paragraph sits in the text iOS's input system sees.
+    #[cfg(target_os = "ios")]
+    ios_doc: RefCell<ios_input::WordMap>,
 }
 
 impl EventEmitter<WordViewEvent> for WordView {}
@@ -284,6 +292,8 @@ impl WordView {
             toolbar_width: Rc::new(Cell::new(0.0)),
             overflow_open: false,
             picker: None,
+            #[cfg(target_os = "ios")]
+            ios_doc: RefCell::default(),
         }
     }
 
@@ -675,7 +685,8 @@ impl WordView {
         // On iOS, UIKit draws a selection inside the focus paragraph, with
         // its handles, from the input handler's geometry; drawing it here as
         // well would show two.
-        let uikit_draws = cfg!(target_os = "ios") && !self.editor.is_cross();
+        // Across paragraphs too (ios_input.rs).
+        let uikit_draws = cfg!(target_os = "ios");
         let selection = if self.composition.is_some() || uikit_draws { None } else { self.editor.selection_in(&paragraph.id) };
         let mut out = Vec::new();
         let mut at = 0;
@@ -1891,8 +1902,13 @@ impl WordView {
     }
 }
 
+// On iOS each method answers for the whole document first (ios_input.rs);
+// the Mac's input method keeps the focus paragraph.
+#[cfg_attr(target_os = "ios", allow(unreachable_code, unused_variables))]
 impl EntityInputHandler for WordView {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        #[cfg(target_os = "ios")]
+        return self.ios_text_for_range(range, adjusted);
         let display = self.focus_display();
         let bytes = text::utf16_range_to_utf8(&display, range);
         adjusted.replace(text::utf8_range_to_utf16(&display, bytes.clone()));
@@ -1900,6 +1916,8 @@ impl EntityInputHandler for WordView {
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        #[cfg(target_os = "ios")]
+        return self.ios_selected_text_range();
         let display = self.focus_display();
         let selection = self.display_selection();
         let reversed = self.composition.is_none() && !self.editor.is_cross() && self.editor.focus.offset < self.editor.anchor.offset;
@@ -1907,6 +1925,8 @@ impl EntityInputHandler for WordView {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        #[cfg(target_os = "ios")]
+        return self.ios_marked_text_range();
         let c = self.composition.as_ref()?;
         let display = self.focus_display();
         Some(text::utf8_range_to_utf16(&display, c.start..c.start + c.text.len()))
@@ -1921,6 +1941,16 @@ impl EntityInputHandler for WordView {
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, new_text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if new_text.chars().all(|c| c.is_control()) && !new_text.is_empty() {
+            return;
+        }
+        // iOS names the range in the whole document, so it may span
+        // paragraphs (ios_input.rs).
+        #[cfg(target_os = "ios")]
+        if let Some(range) = range.clone().filter(|_| self.composition.is_none() && self.editor.can_mutate()) {
+            if let Some((start, end)) = self.ios_positions(range) {
+                self.editor.replace_range(start, end, new_text);
+                self.edited(window, cx);
+            }
             return;
         }
         if let Some(composition) = self.composition.take() {
@@ -1953,6 +1983,17 @@ impl EntityInputHandler for WordView {
         if !self.editor.can_mutate() {
             return;
         }
+        // iOS names the range in the whole document: make it the focus
+        // paragraph's, which composition works in (ios_input.rs).
+        #[cfg(target_os = "ios")]
+        let range = match range {
+            Some(range) if self.composition.is_none() => self.ios_positions(range).and_then(|(start, end)| {
+                let focus = &self.editor.focus.paragraph_id;
+                (&start.paragraph_id == focus && &end.paragraph_id == focus)
+                    .then(|| text::utf8_range_to_utf16(&self.focus_display(), start.offset..end.offset))
+            }),
+            other => other,
+        };
         let composition = match self.composition.take() {
             Some(mut c) => {
                 c.text = new_text.to_string();
@@ -1985,6 +2026,8 @@ impl EntityInputHandler for WordView {
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        #[cfg(target_os = "ios")]
+        return self.ios_bounds_for_range(range);
         let painted = self.focus_painted()?;
         let display = self.focus_display();
         let bytes = text::utf16_range_to_utf8(&display, range);
@@ -1996,6 +2039,8 @@ impl EntityInputHandler for WordView {
 
     /// The line fragments of a range of the focus paragraph, for iOS selection.
     fn selection_bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
+        #[cfg(target_os = "ios")]
+        return self.ios_selection_rects(range);
         let Some(painted) = self.focus_painted() else { return Vec::new() };
         let display = self.focus_display();
         painted.layout.selection_rects(text::utf16_range_to_utf8(&display, range))
@@ -2004,6 +2049,8 @@ impl EntityInputHandler for WordView {
     /// iOS sets the selection inside the focus paragraph: a long press, a
     /// double tap, a handle drag. The Mac sets it with the mouse instead.
     fn set_selected_text_range(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        return self.ios_set_selected_text_range(range, window, cx);
         if self.composition.is_some() {
             return;
         }
@@ -2015,12 +2062,16 @@ impl EntityInputHandler for WordView {
     }
 
     fn character_index_for_point(&mut self, position: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        #[cfg(target_os = "ios")]
+        return self.ios_character_index_for_point(position);
         let painted = self.focus_painted()?;
         let display = self.focus_display();
         Some(text::utf8_to_utf16(&display, index_at(&painted, position)))
     }
 
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        #[cfg(target_os = "ios")]
+        return Some(self.ios_text_length());
         Some(text::utf16_len(&self.focus_display()))
     }
 

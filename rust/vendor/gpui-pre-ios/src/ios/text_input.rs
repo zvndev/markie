@@ -125,6 +125,24 @@ pub(super) struct TextInputIvars {
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
     native_edit: Cell<bool>,
+    /// Markie patch (lane G): the selection, text length and selection
+    /// geometry UIKit was last told about, and whether a check is queued.
+    /// GPUI views move the caret on a tap or a key without telling the
+    /// platform, so each frame is compared with this (`syncTextState`).
+    known_state: RefCell<Option<KnownState>>,
+    sync_pending: Cell<bool>,
+    /// A native edit changed the state; the next check records it silently.
+    absorb_sync: Cell<bool>,
+}
+
+/// Markie patch (lane G): what UIKit knows about the focused text.
+#[derive(Clone, Debug, PartialEq)]
+struct KnownState {
+    selection: Range<usize>,
+    length: usize,
+    /// The selection's first rectangle, rounded, while text is selected: it
+    /// moves when the text scrolls, and UIKit's highlight must follow.
+    geometry: Option<(i32, i32, i32, i32)>,
 }
 
 define_class!(
@@ -195,6 +213,32 @@ define_class!(
             }
         }
 
+        // Markie patch (lane G): tells UIKit about selection, text and
+        // scroll changes GPUI made on its own, so its highlight and handles
+        // never stay where the selection was.
+        #[unsafe(method(syncTextState))]
+        fn sync_text_state(&self) {
+            self.ivars().sync_pending.set(false);
+            if self.ivars().native_edit.get() {
+                return;
+            }
+            let state = self.snapshot();
+            let previous = self.ivars().known_state.replace(state.clone());
+            if self.ivars().absorb_sync.replace(false) {
+                return;
+            }
+            let (Some(previous), Some(state)) = (previous, state) else { return; };
+            if previous == state {
+                return;
+            }
+            super::trace::trace!("sync: {previous:?} -> {state:?}");
+            if previous.length != state.length {
+                self.ivars().content_changed.set(true);
+            }
+            self.ivars().selection_changed.set(true);
+            self.refresh_keyboard();
+        }
+
         // Markie patch: the edit menu (text_selection.rs). UIKit offers the
         // commands the first responder can perform.
         #[unsafe(method(canPerformAction:withSender:))]
@@ -262,9 +306,18 @@ define_class!(
                 if range.is_empty() {
                     let start = handler.text_input_editable_range().map_or(0, |range| range.start);
                     if range.start <= start { return; }
-                    let Some(text) = read_text(handler, start..range.start) else { return; };
+                    // Markie patch (lane G): read a few characters back, not
+                    // the whole document before the caret.
+                    let near = range.start.saturating_sub(COMPOSED_WINDOW).max(start);
+                    let (base, text) = match read_text(handler, near..range.start) {
+                        Some(text) => (near, text),
+                        None => {
+                            let Some(text) = read_text(handler, start..range.start) else { return; };
+                            (start, text)
+                        }
+                    };
                     let Some(character) = composed_character_range(&text, text.length().saturating_sub(1)) else { return; };
-                    range.start = start + character.start;
+                    range.start = base + character.start;
                 }
                 if allowed_range(handler, &range) {
                     handler.replace_text_in_range(Some(range), "");
@@ -521,6 +574,13 @@ define_class!(
                 self.character_range(self.validated_offset(&position)?)
             })()
         }
+        // Markie patch (lane G): the menu UIKit's text interaction shows
+        // after a handle drag or a tap on the selection, in the order iOS
+        // text views use (text_selection.rs).
+        #[unsafe(method_id(editMenuForTextRange:suggestedActions:))]
+        fn edit_menu_for_text_range(&self, _range: &UITextRange, suggested: &NSArray<UIMenuElement>) -> Option<Retained<UIMenu>> {
+            Some(super::text_selection::ordered_edit_menu(suggested, self.mtm()))
+        }
         #[unsafe(method_id(textInputView))]
         fn text_input_view(&self) -> Retained<UIView> {
             // GPUI's bounds and hit testing use the rendering view's coordinate space,
@@ -548,6 +608,9 @@ impl TextInputView {
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
             native_edit: Cell::new(false),
+            known_state: RefCell::new(None),
+            sync_pending: Cell::new(false),
+            absorb_sync: Cell::new(false),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -611,6 +674,16 @@ impl TextInputView {
             }
         });
         self.ivars().native_edit.set(previous);
+        // Markie patch (lane G): UIKit made this change; the next frame's
+        // check records it without telling UIKit again.
+        self.ivars().absorb_sync.set(true);
+        // Typing hides the edit menu, as in any iOS text view.
+        for interaction in self.interactions() {
+            let interaction: &AnyObject = interaction.as_ref();
+            if let Some(menu) = interaction.downcast_ref::<UIEditMenuInteraction>() {
+                menu.dismissMenu();
+            }
+        }
     }
 
     fn document_range(&self) -> Option<Range<usize>> {
@@ -629,11 +702,96 @@ impl TextInputView {
     }
 
     fn character_range(&self, offset: usize) -> Option<Retained<UITextRange>> {
-        let (document_range, text) = self.document_text()?;
-        let character = composed_character_range(&text, offset.checked_sub(document_range.start)?)?;
-        Some(self.new_range(
-            (document_range.start + character.start)..(document_range.start + character.end),
-        ))
+        // Markie patch (lane G): read the characters around the offset, not
+        // the whole document; editors now expose all of it.
+        let near = self.with_handler(|handler| {
+            let document = document_range(handler)?;
+            let start = offset.saturating_sub(COMPOSED_WINDOW).max(document.start);
+            let end = offset.saturating_add(COMPOSED_WINDOW).min(document.end);
+            Some((start, read_text(handler, start..end)?))
+        }).flatten();
+        let (base, text) = match near {
+            Some(near) => near,
+            None => {
+                let (document_range, text) = self.document_text()?;
+                (document_range.start, text)
+            }
+        };
+        let character = composed_character_range(&text, offset.checked_sub(base)?)?;
+        Some(self.new_range((base + character.start)..(base + character.end)))
+    }
+
+    /// Markie patch (lane G): the focused text as UIKit should see it now.
+    fn snapshot(&self) -> Option<KnownState> {
+        self.with_handler(|handler| {
+            if !handler.query_accepts_focused_text_input() {
+                return None;
+            }
+            let document = document_range(handler)?;
+            let selection = handler.selected_text_range(false)?.range;
+            let geometry = (!selection.is_empty())
+                .then(|| handler.bounds_for_range(selection.clone()))
+                .flatten()
+                .map(|bounds| {
+                    let round = |value: gpui::Pixels| f32::from(value).round() as i32;
+                    (round(bounds.origin.x), round(bounds.origin.y), round(bounds.size.width), round(bounds.size.height))
+                });
+            Some(KnownState { selection, length: document.len(), geometry })
+        })
+        .flatten()
+    }
+
+    /// Markie patch (lane G): compares the focused text with what UIKit
+    /// knows, after the frame that is being drawn (`syncTextState`).
+    pub(super) fn schedule_sync(&self) {
+        if self.ivars().sync_pending.replace(true) {
+            return;
+        }
+        unsafe {
+            self.performSelector_withObject_afterDelay(sel!(syncTextState), None, 0.0);
+        }
+    }
+
+    /// Markie patch (lane G): sets the selection for a gesture UIKit does
+    /// not drive itself (the selection autoscroll), and tells UIKit.
+    pub(super) fn select_natively(&self, range: Range<usize>) {
+        self.edit(|handler| {
+            if allowed_range(handler, &range) {
+                handler.set_selected_text_range(range);
+            }
+        });
+        self.ivars().selection_changed.set(true);
+        self.refresh_keyboard();
+    }
+
+    /// Markie patch (lane G): the selection's range and the carets at its
+    /// two ends, in the Metal view's coordinates.
+    pub(super) fn selection_ends(&self) -> Option<(Range<usize>, gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>)> {
+        self.with_handler(|handler| {
+            let range = handler.selected_text_range(false)?.range;
+            let start = handler.bounds_for_range(range.start..range.start)?;
+            let end = handler.bounds_for_range(range.end..range.end)?;
+            Some((range, start, end))
+        })
+        .flatten()
+    }
+
+    /// Markie patch (lane G): the text offset under a point, if any.
+    pub(super) fn offset_at(&self, point: gpui::Point<gpui::Pixels>) -> Option<usize> {
+        self.with_handler(|handler| {
+            let offset = handler.character_index_for_point(point)?;
+            allowed_range(handler, &(offset..offset)).then_some(offset)
+        })
+        .flatten()
+    }
+
+    /// Markie patch (lane G): the focused input's element, in the Metal
+    /// view's coordinates.
+    pub(super) fn element_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.with_handler(|handler| {
+            handler.query_accepts_focused_text_input().then(|| handler.element_bounds()).flatten()
+        })
+        .flatten()
     }
 
     fn document_text(&self) -> Option<(Range<usize>, Retained<NSString>)> {
@@ -718,6 +876,7 @@ impl TextInputView {
         // replacement adapter can still represent the same focused document.
         if self.ivars().input_field.replace(field) != field {
             self.invalidate_session();
+            self.ivars().known_state.replace(None);
             if field.is_some() {
                 self.ivars().content_changed.set(true);
                 self.ivars().selection_changed.set(true);
@@ -756,6 +915,7 @@ impl TextInputView {
             }
             TextInputStateChange::FocusLost => {
                 self.invalidate_session();
+                self.ivars().known_state.replace(None);
                 self.ivars().input_field.set(None);
                 self.set_keyboard_visible(false);
             }
@@ -786,6 +946,11 @@ pub(super) fn edit_command(action: Sel) -> Option<EditCommand> {
         None
     }
 }
+
+/// Markie patch (lane G): how many UTF-16 units around an offset are read to
+/// find the composed character there. The longest emoji sequences are
+/// under 32 units.
+const COMPOSED_WINDOW: usize = 32;
 
 fn native_rect(bounds: gpui::Bounds<gpui::Pixels>) -> CGRect {
     CGRect::new(

@@ -32,6 +32,8 @@ final class MarkieSpikeTests: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = true
+        // Lane G: MARKIE_IOS_TRACE=1 on ios-uitest.sh turns on gpui_ios's trace.
+        if env["MARKIE_IOS_TRACE"]?.isEmpty == false { app.launchEnvironment["MARKIE_IOS_TRACE"] = "1" }
         if let doc = env["SPIKE_DOC"] { app.launchArguments = [doc] }
         app.launch()
         step(4)

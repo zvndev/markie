@@ -22,5 +22,6 @@ xcodegen generate >/dev/null
 TEST_RUNNER_SPIKE_OUT="$OUT" TEST_RUNNER_SPIKE_DOC="${SPIKE_DOC:-$DATA/Documents/Markie/iPad-spike.md}" \
   TEST_RUNNER_SPIKE_ROW_X="${SPIKE_ROW_X:-}" TEST_RUNNER_SPIKE_ROW_Y="${SPIKE_ROW_Y:-}" \
   TEST_RUNNER_SERVICES_DOC="$DATA/Documents/Markie/iPad-services.md" TEST_RUNNER_SIM_UDID="$UDID" \
+  TEST_RUNNER_MARKIE_IOS_TRACE="${MARKIE_IOS_TRACE:-}" \
   xcodebuild test -project MarkieSpikeUITests.xcodeproj -scheme SpikeUITests \
   -destination "id=$UDID" -derivedDataPath "${CARGO_TARGET_DIR:-../../target}/uitest-dd" ${ONLY[@]+"${ONLY[@]}"}

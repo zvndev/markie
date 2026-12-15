@@ -1106,7 +1106,7 @@ impl Render for SignInForm {
         let mut col = v_flex().w_full().gap(px(12.)).child(
             v_flex()
                 .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(l.fg).child(title))
-                .child(div().mt(px(4.)).text_size(px(12.)).line_height(relative(1.625)).text_color(l.muted).child(body)),
+                .child(div().mt(px(4.)).text_size(px(12.)).line_height(relative(1.625)).text_color(l.muted).child(super::ui::device_words(body))),
         );
 
         match self.view {

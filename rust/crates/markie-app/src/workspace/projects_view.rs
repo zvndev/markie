@@ -429,6 +429,8 @@ impl Workspace {
             }));
             let carried = pr.selection.drag_set(&item, order);
             let drag = DragItems::new(carried, &|i| pr.name_of(i));
+            #[cfg(target_os = "ios")]
+            let drag = drag.with_folder_files(&pr.tree);
             el = el.on_drag(drag, move |d: &DragItems, _, _, cx| cx.new(|_| DragPreview { label: d.label.clone(), count: d.items.len(), palette: p }));
             #[cfg(target_os = "ios")]
             {

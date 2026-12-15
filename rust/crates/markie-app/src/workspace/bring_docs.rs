@@ -667,6 +667,13 @@ impl Workspace {
         let (fg, muted, blue) = (t.foreground, t.muted, t.blue);
         let path = r.cand.path.clone();
         let shown = markie_core::path_display::compact_home_path(&r.cand.path.to_string_lossy(), home);
+        // iPad: "~" is the app's container, which no one sees. Files shows
+        // its Documents as "On My iPad › Markie RS".
+        #[cfg(target_os = "ios")]
+        let shown = match shown.strip_prefix("~/Documents") {
+            Some(rest) => format!("On My iPad › {}{rest}", markie_core::paths::APP_NAME),
+            None => shown,
+        };
         let icon = match r.cand.kind {
             CandidateKind::Obsidian | CandidateKind::Notion => PATH_VAULT,
             CandidateKind::ICloudDrive => PATH_CLOUD,

@@ -8,6 +8,11 @@
 //! picker and export be tested without them. Paste is not here: iOS hands
 //! the pasteboard only to a paste the user starts, so the tests tap the
 //! keyboard's Paste button instead. Unset, it does nothing.
+//!
+//! `one-window@N` closes every window but the oldest, and with them their
+//! scenes. A test that opens a second window leaves it up otherwise, and
+//! iPadOS brings it back at every later launch, so the next tests' element
+//! queries time out with two scenes up.
 
 use std::time::Duration;
 
@@ -40,6 +45,14 @@ fn parse(spec: &str) -> Vec<(String, f32)> {
 pub fn start(window: AnyWindowHandle, workspace: Entity<crate::workspace::Workspace>, cx: &mut App) {
     let Ok(spec) = std::env::var("MARKIE_UITEST_ACTIONS") else { return };
     for (name, at) in parse(&spec) {
+        if name == "one-window" {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs_f32(at.max(0.))).await;
+                let _ = cx.update(close_all_but_the_oldest);
+            })
+            .detach();
+            continue;
+        }
         let Some(action) = action(&name) else {
             eprintln!("MARKIE_UITEST_ACTIONS: unknown action {name}");
             continue;
@@ -53,6 +66,18 @@ pub fn start(window: AnyWindowHandle, workspace: Entity<crate::workspace::Worksp
             });
         })
         .detach();
+    }
+}
+
+/// Closes every window but the one with the lowest id. Each window runs
+/// this, so it must pick the same survivor from any of them.
+fn close_all_but_the_oldest(cx: &mut App) {
+    let windows = cx.windows();
+    let Some(oldest) = windows.iter().map(|w| w.window_id().as_u64()).min() else { return };
+    for handle in windows {
+        if handle.window_id().as_u64() != oldest {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
     }
 }
 

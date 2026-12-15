@@ -1402,6 +1402,25 @@ impl IosWindowState {
         }
     }
 
+    /// Markie patch (lane I): a press of Return, for the on-screen
+    /// keyboard's return key, which UIKit sends as inserted text with no key
+    /// press. Returns whether GPUI handled it.
+    pub(super) fn dispatch_return(&self) -> bool {
+        let keystroke = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "enter".into(),
+            key_char: Some("\n".into()),
+        };
+        let handled = self.dispatch_key_down(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        self.input_callback
+            .with(|callback| callback(PlatformInput::KeyUp(KeyUpEvent { keystroke })));
+        handled
+    }
+
     /// Sends a key-down to GPUI. Returns whether GPUI handled it.
     pub(super) fn dispatch_key_down(&self, event: KeyDownEvent) -> bool {
         self.input_callback

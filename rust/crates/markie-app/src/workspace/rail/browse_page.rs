@@ -20,6 +20,7 @@ use markie_core::index::Truncation;
 
 use super::super::Workspace;
 use super::super::chrome::{segment_on, segmented};
+use super::super::ui::device_words;
 use super::super::vault::ui::{Kind, Tone, banner, button, hint};
 use super::browse::{PaneRow, View, pane_summary, shown_crumbs, status_line};
 use super::{FilterMenu, compact_dir, compact_home, filter_field, format_badge, format_icon, group_thousands, type_menu_label, updated_ago};
@@ -64,11 +65,11 @@ fn message(icon: IconName, title: impl Into<SharedString>, text: impl Into<Share
 }
 
 /// Why the walk stopped early, in a sentence.
-fn truncation_text(why: Option<Truncation>) -> &'static str {
+fn truncation_text(why: Option<Truncation>) -> SharedString {
     match why {
-        Some(Truncation::Files) => "This Mac has more documents than Markie lists at once, so some are missing here. Add a folder to make sure it is included.",
-        Some(Truncation::Depth) => "Some folders are nested too deep for Markie to reach, so their documents are missing here. Add a folder to make sure it is included.",
-        _ => "Markie stopped looking after 30 seconds, so some folders are missing here. Add a folder to make sure it is included.",
+        Some(Truncation::Files) => device_words("This Mac has more documents than Markie lists at once, so some are missing here. Add a folder to make sure it is included."),
+        Some(Truncation::Depth) => "Some folders are nested too deep for Markie to reach, so their documents are missing here. Add a folder to make sure it is included.".into(),
+        _ => "Markie stopped looking after 30 seconds, so some folders are missing here. Add a folder to make sure it is included.".into(),
     }
 }
 
@@ -99,7 +100,7 @@ impl Workspace {
             .pl(px(20.))
             .pr(px(20. + spare))
             .child(div().flex_none().text_color(p.foreground).child(Icon::new(IconName::Laptop)))
-            .child(div().flex_none().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Documents on this Mac"))
+            .child(div().flex_none().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(device_words("Documents on this Mac")))
             .when(lib.scanning, |el| el.child(Spinner::new().small().color(p.muted)))
             .child(hint(status, &p).flex_1().min_w_0().truncate())
             .child(button("browse-rescan", "Rescan", Some(IconName::RefreshCw), Tone::Quiet, lib.scanning, &p).when(!lib.scanning, |b| {
@@ -121,8 +122,12 @@ impl Workspace {
             return page
                 .child(message(
                     IconName::FolderSearch,
-                    "Looking for documents on this Mac",
-                    "Markie checks your home folder for files it can open. This takes a few seconds the first time.",
+                    device_words("Looking for documents on this Mac"),
+                    if cfg!(target_os = "ios") {
+                        "Markie checks its own folder and the folders you add for files it can open. This takes a few seconds the first time."
+                    } else {
+                        "Markie checks your home folder for files it can open. This takes a few seconds the first time."
+                    },
                     &p,
                 ))
                 .into_any_element();
@@ -131,8 +136,12 @@ impl Workspace {
             return page
                 .child(message(
                     IconName::FolderSearch,
-                    "No documents found on this Mac",
-                    "Markie looked in your home folder for Markdown, Word, text and data files. If yours are somewhere else, add that folder.",
+                    device_words("No documents found on this Mac"),
+                    if cfg!(target_os = "ios") {
+                        "Markie looked in its own folder for Markdown, Word, text and data files. If yours are in the Files app, add that folder."
+                    } else {
+                        "Markie looked in your home folder for Markdown, Word, text and data files. If yours are somewhere else, add that folder."
+                    },
                     &p,
                 ))
                 .into_any_element();

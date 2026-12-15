@@ -9,8 +9,18 @@ import XCTest
 extension MarkieSpikeTests {
     func open(_ file: String) {
         guard let doc = env["SPIKE_DOC"] else { return XCTFail("SPIKE_DOC is not set") }
-        let path = URL(fileURLWithPath: doc).deletingLastPathComponent().appendingPathComponent(file).path
+        let folder = URL(fileURLWithPath: doc).deletingLastPathComponent()
+        let path = folder.appendingPathComponent(file).path
         app.terminate()
+        // Tests edit their fixture (G7 types over "charlie"), and in one
+        // run of the whole suite nothing copies it fresh between tests.
+        // scripts/ios-uitest-all.sh leaves clean copies in tmp; start from one.
+        let clean = folder.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("tmp/selection-fixtures").appendingPathComponent(file)
+        if FileManager.default.fileExists(atPath: clean.path) {
+            try? FileManager.default.removeItem(atPath: path)
+            try? FileManager.default.copyItem(atPath: clean.path, toPath: path)
+        }
         app.launchArguments = [path]
         app.launch()
         step(4)

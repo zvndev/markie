@@ -116,7 +116,10 @@ function fold(value: string): string {
 }
 
 /**
- * Search matches the name only: the list never holds document bodies.
+ * Search matches the name, and who shared the document as the list already
+ * names them, the way the desktop Cloud page does
+ * (src/lib/library-document-query.ts): every word must appear in one of them.
+ * The list never holds document bodies.
  * For "mine", pass the rows from sharedOutRows: they are the scope already.
  */
 export function filterRecent(docs: readonly RecentDoc[], query: string, scope: RecentScope, type: DocTypeFilter = "all"): RecentDoc[] {
@@ -125,8 +128,8 @@ export function filterRecent(docs: readonly RecentDoc[], query: string, scope: R
     if (scope === "shared" && !doc.shared) return false;
     if (type !== "all" && docTypeGroup(doc) !== type) return false;
     if (!words.length) return true;
-    const name = fold(doc.name);
-    return words.every((word) => name.includes(word));
+    const fields = [fold(doc.name), fold(doc.sharedBy ?? "")];
+    return words.every((word) => fields.some((field) => field.includes(word)));
   });
 }
 

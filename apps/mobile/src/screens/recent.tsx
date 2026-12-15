@@ -145,7 +145,7 @@ export function RecentScreen({ api, onOpen, onSettings, onNew, onRequests, onUna
         <SearchIcon size={17} />
         <input
           type="search"
-          placeholder="Search by name"
+          placeholder="Search by name or person"
           aria-label="Search documents by name"
           value={query}
           onChange={(e) => setQuery(e.target.value)}

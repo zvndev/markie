@@ -32,12 +32,20 @@ describe("recent list", () => {
     expect(nextCursor([], 3)).toBeNull();
   });
 
-  it("searches names only, ignoring case and accents, word by word", () => {
+  it("searches names, ignoring case and accents, word by word", () => {
     const docs = [a, b, c, d];
     expect(filterRecent(docs, "cafe", "all").map((x) => x.id)).toEqual(["b"]);
     expect(filterRecent(docs, "BRIEF launch", "all").map((x) => x.id)).toEqual(["a"]);
     expect(filterRecent(docs, "  ", "all")).toHaveLength(4);
     expect(filterRecent(docs, "zzz", "all")).toEqual([]);
+  });
+
+  it("finds a shared document by the person who shared it, as the desktop Cloud page does", () => {
+    const docs = [a, b, c, d];
+    expect(filterRecent(docs, "ana", "all").map((x) => x.id)).toEqual(["b"]);
+    expect(filterRecent(docs, "ANA menu", "all").map((x) => x.id)).toEqual(["b"]);
+    expect(filterRecent(docs, "ana", "shared").map((x) => x.id)).toEqual(["b"]);
+    expect(filterRecent(docs, "ana launch", "all")).toEqual([]);
   });
 
   it("filters to what was shared with you", () => {

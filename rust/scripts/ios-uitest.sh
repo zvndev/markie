@@ -12,6 +12,8 @@ ONLY=()
 [[ -n "${2:-}" ]] && ONLY=(-only-testing:"SpikeUITests/MarkieSpikeTests/$2")
 cd ios/UITests
 [[ -d MarkieSpikeUITests.xcodeproj ]] || xcodegen generate >/dev/null
-TEST_RUNNER_SPIKE_OUT="$OUT" TEST_RUNNER_SPIKE_DOC="$DATA/Documents/Markie/iPad-spike.md" \
+# SPIKE_DOC picks another file to launch with; SPIKE_ROW_X and _Y a Recent card (lane D).
+TEST_RUNNER_SPIKE_OUT="$OUT" TEST_RUNNER_SPIKE_DOC="${SPIKE_DOC:-$DATA/Documents/Markie/iPad-spike.md}" \
+  TEST_RUNNER_SPIKE_ROW_X="${SPIKE_ROW_X:-}" TEST_RUNNER_SPIKE_ROW_Y="${SPIKE_ROW_Y:-}" \
   xcodebuild test -project MarkieSpikeUITests.xcodeproj -scheme SpikeUITests \
   -destination "id=$UDID" -derivedDataPath "${CARGO_TARGET_DIR:-../../target}/uitest-dd" ${ONLY[@]+"${ONLY[@]}"}

@@ -30,6 +30,21 @@
 	<true/>
 	<key>UIFileSharingEnabled</key>
 	<true/>
+	<!-- Lane D (iCloud Drive): the Markie folder in iCloud Drive. The
+	     container id is a placeholder until Kirby creates the iCloud container;
+	     it must match ios/Markie.entitlements. -->
+	<key>NSUbiquitousContainers</key>
+	<dict>
+		<key>iCloud.com.zvn.markie.rs</key>
+		<dict>
+			<key>NSUbiquitousContainerIsDocumentScopeEnabled</key>
+			<true/>
+			<key>NSUbiquitousContainerName</key>
+			<string>Markie</string>
+			<key>NSUbiquitousContainerSupportedFolderLevels</key>
+			<string>Any</string>
+		</dict>
+	</dict>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

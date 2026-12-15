@@ -77,7 +77,8 @@ pub fn open(path: &Path) -> Result<Document, OpenError> {
     if format == FormatKind::Unsupported {
         return Err(OpenError::Unsupported);
     }
-    let meta = std::fs::metadata(path).map_err(OpenError::Io)?;
+    // iOS: an outside file's access, iCloud Drive's coordination (`storage`).
+    let meta = crate::storage::reading(path, || std::fs::metadata(path)).map_err(OpenError::Io)?;
     let (size, modified) = (meta.len(), meta.modified().ok());
     if size >= MAX_DOC_BYTES {
         return Err(OpenError::TooLarge(size));
@@ -85,11 +86,11 @@ pub fn open(path: &Path) -> Result<Document, OpenError> {
     let content = match (format, format.representation(), format.editing()) {
         (FormatKind::Unsupported, ..) => return Err(OpenError::Unsupported),
         (FormatKind::Html, ..) => {
-            let bytes = std::fs::read(path).map_err(OpenError::Io)?;
+            let bytes = crate::storage::reading(path, || std::fs::read(path)).map_err(OpenError::Io)?;
             Content::Html(String::from_utf8_lossy(&bytes).into_owned())
         }
         (_, Representation::Text, _) => {
-            let bytes = std::fs::read(path).map_err(OpenError::Io)?;
+            let bytes = crate::storage::reading(path, || std::fs::read(path)).map_err(OpenError::Io)?;
             let DecodedText { text, encoding, bom, .. } = decode_text_owned(bytes).map_err(OpenError::Text)?;
             Content::Text { text, encoding, bom }
         }

@@ -53,7 +53,9 @@ build() {
   rm -rf "$APP"; mkdir -p "$APP"
   cp "$exe" "$APP/markie-rs"
   cp ios/Info.plist "$APP/Info.plist"
-  codesign --force --sign - "$APP" >/dev/null
+  # MARKIE_IOS_ENTITLEMENTS=1 adds the iCloud entitlements (a placeholder
+  # until the iCloud container exists).
+  codesign --force --sign - ${MARKIE_IOS_ENTITLEMENTS:+--entitlements ios/Markie.entitlements} "$APP" >/dev/null
   echo "$APP"
 }
 

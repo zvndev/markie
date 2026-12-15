@@ -5542,10 +5542,12 @@ name = "markie-core"
 version = "0.10.3"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "chrono",
  "dirs 7.0.0",
  "memchr",
  "miniz_oxide 0.8.9",
+ "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "pulldown-cmark",
  "regex",
@@ -5745,6 +5747,8 @@ version = "0.10.3"
 dependencies = [
  "base64 0.22.1",
  "markie-export",
+ "objc2-core-foundation",
+ "objc2-ui-kit",
  "raw-window-handle",
  "sha2 0.10.9",
  "tempfile",

@@ -57,7 +57,10 @@ impl RichView {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
         for (i, (label, title, run)) in ACTIONS.iter().enumerate() {
             let title: SharedString = (*title).into();
-            let mut b = Button::new(("table-bar", i)).label(*label).xsmall().ghost().tooltip(title);
+            let mut b = Button::new(("table-bar", i)).label(*label).xsmall().ghost();
+            if !crate::touch::TOUCH {
+                b = b.tooltip(title);
+            }
             match run {
                 Some(run) => {
                     let run = *run;

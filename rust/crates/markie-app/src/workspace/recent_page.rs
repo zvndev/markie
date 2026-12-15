@@ -15,6 +15,7 @@
 //! selected a bar over the grid offers Move to Folder… (the Projects tab's
 //! folders), Remove from Folder, Star and Open, each undone by one ⌘Z.
 //! Selected cards drag onto a folder in the Projects tab.
+use markie_editor::touch::TouchFit;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -460,7 +461,7 @@ impl Workspace {
             .child(ui::button("bulk-open", "Open", None, Tone::Secondary, false, &p).on_click(cx.listener(|this, _, window, cx| this.bulk_open(window, cx))))
             .child(
                 ui::button("bulk-clear", "Clear", None, Tone::Quiet, false, &p)
-                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Clear the selection  Esc").build(window, cx))
+                    .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Clear the selection  Esc").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.shell.recent_grid.selection.clear();
                         cx.notify();
@@ -561,7 +562,7 @@ impl Workspace {
             .child(
                 ui::button("recent-starred", "Starred", Some(if starred { IconName::StarFill } else { IconName::Star }), Tone::Quiet, false, &p)
                     .when(starred, |b| b.bg(p.fg(0.08)).text_color(p.foreground))
-                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if starred { "Show every recent document" } else { "Show only starred documents" }).build(window, cx))
+                    .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if starred { "Show every recent document" } else { "Show only starred documents" }).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.shell.recent.set_tab(if starred { LibraryTab::Recent } else { LibraryTab::Starred });
                         cx.notify();

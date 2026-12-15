@@ -8,6 +8,7 @@
 //! hover and on the keyboard cursor, and in the row's menu (right-click, the
 //! ⋯ button, Shift-F10 or Control-Return), instead of a line of links under
 //! every row.
+use markie_editor::touch::{TOUCH, TouchFit};
 use super::Workspace;
 use crate::themes::{Palette, mix};
 use gpui_kit::accesskit::{Action as AccessibleAction, Role};
@@ -508,9 +509,10 @@ fn tool_button(id: SharedString, icon: IconName, label: SharedString, color: Hsl
             let s = s.bg(hover);
             if lit { s } else { s.text_color(fg) }
         })
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .pointer_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .child(Icon::new(icon).xsmall())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .touch_target()
 }
 
 impl Render for SkillsPanel {
@@ -612,7 +614,7 @@ impl Render for SkillsPanel {
                             .cursor_pointer()
                             .when(full, |d| d.bg(p.accent).text_color(p.foreground))
                             .when(!full, |d| d.text_color(p.muted).hover(move |s| s.text_color(fg)))
-                            .tooltip(|window, cx| Tooltip::new("Show full ~ paths").build(window, cx))
+                            .pointer_tooltip(|window, cx| Tooltip::new("Show full ~ paths").build(window, cx))
                             .child("~/")
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_full_path(cx))),
                     ),
@@ -751,7 +753,7 @@ impl SkillsPanel {
                 spread_radius: px(0.),
                 inset: false,
             }])
-            .when(!show_tools, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+            .when(!show_tools && !TOUCH, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
             .child(
                 tool_button(SharedString::from(format!("skill-reveal-{id}")), IconName::FolderOpen, reveal, p.muted, false, p)
                     .on_click(move |_, _, cx| {
@@ -853,7 +855,7 @@ impl SkillsPanel {
             .when(!active && on_cursor, |d| d.bg(cursor_bg))
             .when(!active && !on_cursor && menu_open, |d| d.bg(hover_bg))
             .when(!active && !on_cursor && !menu_open, |d| d.hover(move |s| s.bg(hover_bg)))
-            .tooltip(move |window, cx| {
+            .pointer_tooltip(move |window, cx| {
                 let (name, description, place) = (tip_name.clone(), tip_description.clone(), tip_place.clone());
                 Tooltip::element(move |_, _| {
                     v_flex()
@@ -891,7 +893,7 @@ impl SkillsPanel {
                 this.cursor = Some(down_path.clone());
                 window.focus(&this.focus, cx);
             }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+            .on_secondary_press(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 this.menu = None;
                 this.open_menu(context_path.clone(), ev.position, cx);

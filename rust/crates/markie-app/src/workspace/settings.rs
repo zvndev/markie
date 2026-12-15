@@ -3,6 +3,7 @@
 //! for features Markie RS does not have yet are drawn the same way, greyed,
 //! with a "Not in Markie RS yet" tag, so the layout matches Electron's.
 
+use markie_editor::touch::TouchFit;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit::component::WindowExt as _;
@@ -188,6 +189,7 @@ impl Workspace {
                             )
                             .child(*label)
                             .on_click(cx.listener(move |this, _, _, cx| this.settings_tab(id, cx)))
+                            .touch_target()
                     })),
             )
             .child(body)
@@ -344,6 +346,7 @@ fn claim_button(id: impl Into<ElementId>, label: &str, t: &Tokens) -> Stateful<D
         .cursor_pointer()
         .hover(move |el| el.text_color(fg).bg(hover))
         .child(label.to_string())
+        .touch_target()
 }
 
 // ---------------------------------------------------------------- widgets
@@ -564,6 +567,7 @@ pub(crate) fn overlay_button(id: &'static str, label: &str, t: &Tokens) -> State
         .cursor_pointer()
         .hover(move |el| el.text_color(fg).bg(hover))
         .child(label.to_string())
+        .touch_target()
 }
 
 fn disabled_button(label: &str, t: &Tokens) -> Div {
@@ -634,6 +638,7 @@ fn segmented<const N: usize>(
                 )
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| pick(this, id, window, cx)))
+                .touch_target()
         }))
 }
 

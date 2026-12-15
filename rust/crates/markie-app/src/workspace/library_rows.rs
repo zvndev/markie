@@ -7,6 +7,7 @@
 //! latest takes the cloud copy, Stop syncing asks first (`cloud_strip.rs`),
 //! and Manage sharing opens the share dialog for the cloud document.
 
+use markie_editor::touch::TouchFit;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -274,7 +275,7 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center()
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+            .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
             .child(svg().data(&svg_bytes(&status.body(), 13)).size(px(13.)).text_color(status.color(p)))
             .into_any_element()
     }

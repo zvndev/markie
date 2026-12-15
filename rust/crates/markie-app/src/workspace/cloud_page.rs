@@ -9,6 +9,7 @@
 //! requests wait in a one-line strip that opens. Then synced and shared
 //! files as cards (`doc_grid.rs`), newest first, and the document snapshots
 //! under their own heading.
+use markie_editor::touch::TouchFit;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -426,6 +427,7 @@ pub(super) fn select_button(id: impl Into<ElementId>, kicker: Option<&str>, labe
         .when_some(kicker.map(str::to_string), |el, k| el.child(div().flex_none().text_color(p.muted.opacity(0.82)).child(k)))
         .child(div().flex_1().min_w_0().truncate().when(kicker.is_some(), |el| el.text_color(p.foreground.opacity(0.85))).child(label.to_string()))
         .child(icon("markie/select-chevron.svg", 13., if open { p.foreground } else { p.muted }))
+        .touch_target()
 }
 
 /// What the header's chip says about the server.

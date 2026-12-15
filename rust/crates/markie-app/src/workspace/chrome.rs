@@ -6,6 +6,7 @@
 //! layout and `src/app/globals.css` (`.markie-toolbar`, `.markie-toolbar-action`,
 //! `.markie-segmented-*`, `.markie-menu-*`) for the surfaces.
 
+use markie_editor::touch::TouchFit;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar, WindowExt as _, h_flex, v_flex};
@@ -73,9 +74,11 @@ pub(super) fn icon(path: &'static str, size: f32, color: Hsla) -> Svg {
 /// minimizes the window (the macOS "double-click a title bar" setting) on
 /// every double click that bubbles up to it, so two quick presses of Back, or
 /// of a button that just turned disabled, resized the whole window.
-pub(super) fn no_drag<E: StatefulInteractiveElement>(el: E) -> E {
+pub(super) fn no_drag<E: StatefulInteractiveElement + ParentElement>(el: E) -> E {
     el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(|_, _, cx| cx.stop_propagation())
+        // The title bar's buttons are 22 to 28 points: 44 on the iPad.
+        .touch_target()
 }
 
 /// `.markie-toolbar-action:hover` and `.markie-rail-button:hover` fills.
@@ -389,7 +392,7 @@ impl Workspace {
                                 .text_color(if short == "Conflict" || short.starts_with("Waiting") { p.fg(0.75) } else { p.muted })
                                 .role(Role::Status)
                                 .aria_label(long)
-                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                                 .child(svg().path("markie/google-doc.svg").size(px(11.)).flex_none().text_color(p.muted))
                                 .child(short),
                         ))
@@ -421,7 +424,7 @@ impl Workspace {
                         .items_center()
                         .gap(px(4.))
                         .text_color(p.muted)
-                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("The owner pinned their theme to this doc").build(window, cx))
+                        .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("The owner pinned their theme to this doc").build(window, cx))
                         .child(super::dialog_chrome::stroke_icon("M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM7 11V7a5 5 0 0 1 10 0v4", p.muted, 10., 2.))
                         .child(div().text_size(px(10.)).child("OWNER THEME")),
                 )
@@ -617,7 +620,7 @@ impl Workspace {
                 .border_1()
                 .border_color(transparent_black())
                 .hover(|s| s.bg(fill).border_color(p.fg(0.07)))
-                .tooltip(move |window, cx| {
+                .pointer_tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(if copied { "Copied" } else { "Copy all" }).build(window, cx)
                 })
                 .child(
@@ -823,7 +826,7 @@ impl Workspace {
                                 inset: false,
                             }])
                         })
-                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+                        .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
                         .child(
                             icon(glyph, 13., if on { p.foreground } else { p.muted })
                                 .group_hover(group, |s| s.text_color(p.foreground)),
@@ -846,7 +849,7 @@ impl Workspace {
             )
             .when(open, |el| el.bg(hover_fill(p)))
             .when(!open, |el| {
-                el.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Theme presets").build(window, cx))
+                el.pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Theme presets").build(window, cx))
             });
         div().relative().flex_none().child(button).when(open, |el| el.child(self.render_theme_menu(p, cx)))
     }

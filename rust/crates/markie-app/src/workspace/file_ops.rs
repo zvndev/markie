@@ -3,6 +3,7 @@
 //! the trash confirmation is the Library's DeleteFileDialog, and rename and
 //! move use the same small dialog shape.
 
+use markie_editor::touch::TouchFit;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::WindowExt as _;
@@ -657,6 +658,7 @@ fn cancel_button(t: &Tokens, cx: &mut Context<Workspace>) -> Stateful<Div> {
         .hover(move |el| el.text_color(fg).bg(hover))
         .child("Cancel")
         .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx)))
+        .touch_target()
 }
 
 fn plain_button(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<Div> {
@@ -672,6 +674,7 @@ fn plain_button(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<D
         .cursor_pointer()
         .hover(move |el| el.bg(hover))
         .child(label)
+        .touch_target()
 }
 
 fn danger_button(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<Div> {
@@ -688,6 +691,7 @@ fn danger_button(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<
         .cursor_pointer()
         .hover(move |el| el.bg(hover))
         .child(label)
+        .touch_target()
 }
 
 #[cfg(test)]

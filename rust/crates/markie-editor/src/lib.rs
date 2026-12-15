@@ -34,6 +34,7 @@ mod lightbox;
 mod format_rail;
 pub mod style;
 pub mod md;
+pub mod touch;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

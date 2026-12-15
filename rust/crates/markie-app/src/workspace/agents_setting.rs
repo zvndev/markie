@@ -6,6 +6,7 @@
 //! - "Organizing rules for Projects": opens `Projects.md`.
 //! - "Connect an agent (MCP)": the rail's robot button.
 
+use markie_editor::touch::TouchFit;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -140,6 +141,7 @@ fn switch(on: bool, t: &Tokens) -> Div {
             spread_radius: px(0.),
             inset: false,
         }]))
+        .touch_target()
 }
 
 fn text(t: &Tokens) -> Div {

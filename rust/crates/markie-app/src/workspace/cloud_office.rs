@@ -7,6 +7,7 @@
 //! "Signed in as …", the area picker, the bordered buttons, the cloud
 //! section once there is a cloud copy, and "Download a local copy instead"
 //! under a rule. Signed out, the sign-in form stands in for the middle.
+use markie_editor::touch::TouchFit;
 use super::Workspace;
 use super::cloud::{Scope, name, network};
 use super::cloud_page::AreaTarget;
@@ -1082,6 +1083,7 @@ fn office_button(id: impl Into<ElementId>, label: impl Into<SharedString>, disab
         .when(disabled, |el| el.opacity(0.4))
         .when(!disabled, |el| el.cursor_pointer().hover(|s| s.bg(p.accent)))
         .child(label.into())
+        .touch_target()
 }
 
 fn same_target(a: &Target, b: &Target) -> bool {

@@ -4,6 +4,7 @@
 //! vault page's style (one filled button per state, outlined and quiet ones
 //! beside it, tinted banners, the template's own colours).
 
+use markie_editor::touch::{TOUCH, TouchFit};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -169,6 +170,7 @@ impl Workspace {
             let on = lib.sort == order || (!typed && order == SortOrder::Name && lib.sort == SortOrder::Default);
             div()
                 .id(SharedString::from(format!("bsort-{label}")))
+                .touch_target()
                 .h(px(28.))
                 .px(px(10.4))
                 .flex()
@@ -205,7 +207,7 @@ impl Workspace {
             .child(
                 button("browse-starred", "Starred", Some(if starred { IconName::StarFill } else { IconName::Star }), Tone::Quiet, false, &p)
                     .when(starred, |b| b.bg(p.fg(0.08)).text_color(p.foreground))
-                    .tooltip(move |window, cx| Tooltip::new(if starred { "Show every document" } else { "Show only starred documents and folders" }).build(window, cx))
+                    .pointer_tooltip(move |window, cx| Tooltip::new(if starred { "Show every document" } else { "Show only starred documents and folders" }).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.library.set_tab(if starred { LibraryTab::All } else { LibraryTab::Starred });
                         this.shell.browse.view = None;
@@ -310,7 +312,7 @@ impl Workspace {
                             .child(div().flex_none().mr(px(6.)).text_color(if on { p.blue } else { p.muted }).child(Icon::new(if row.open { IconName::FolderOpen } else { IconName::Folder }).xsmall()))
                             .child(div().flex_1().min_w_0().truncate().child(row.label.clone()))
                             .child(div().flex_none().pl(px(6.)).text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(p.muted).child(group_thousands(row.count)))
-                            .tooltip(move |window, cx| Tooltip::new(place.clone()).build(window, cx))
+                            .pointer_tooltip(move |window, cx| Tooltip::new(place.clone()).build(window, cx))
                             .on_click(cx.listener(move |this, _, _, cx| this.browse_select(Some(select.clone()), cx)));
                         div().w_full().px(px(6.)).child(row_el).into_any_element()
                     })
@@ -469,6 +471,7 @@ impl Workspace {
             let fg = p.foreground;
             div()
                 .id(id)
+                .touch_target()
                 .flex_none()
                 .size(px(26.))
                 .flex()
@@ -476,8 +479,12 @@ impl Workspace {
                 .justify_center()
                 .rounded(px(5.))
                 .when(on, |d| d.text_color(p.yellow))
-                .when(!on, |d| d.text_color(p.muted).opacity(0.).group_hover(group, |s| s.opacity(1.)).hover(move |s| s.text_color(fg).bg(p.fg(0.07))))
-                .tooltip(move |window, cx| Tooltip::new(if on { "Remove star" } else { "Star" }).build(window, cx))
+                .when(!on, |d| {
+                    d.text_color(p.muted)
+                        .when(!TOUCH, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
+                        .hover(move |s| s.text_color(fg).bg(p.fg(0.07)))
+                })
+                .pointer_tooltip(move |window, cx| Tooltip::new(if on { "Remove star" } else { "Star" }).build(window, cx))
                 .child(Icon::new(if on { IconName::StarFill } else { IconName::Star }).xsmall())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -512,7 +519,7 @@ impl Workspace {
                     .child(when(*latest_mtime_ms))
                     .child(star(SharedString::from(format!("bstar-d-{ix}")), path.clone(), "folder", starred, group.clone(), cx))
                     .child(div().flex_none().size(px(26.)).flex().items_center().justify_center().text_color(p.muted).child(Icon::new(IconName::ChevronRight).xsmall()))
-                    .tooltip(move |window, cx| Tooltip::new(place.clone()).build(window, cx));
+                    .pointer_tooltip(move |window, cx| Tooltip::new(place.clone()).build(window, cx));
                 div().w_full().px(px(8.)).child(el).into_any_element()
             }
             PaneRow::File { hit } | PaneRow::Match { hit } => {
@@ -564,6 +571,7 @@ impl Workspace {
                     .child(
                         div()
                             .id(("browse-more", ix))
+                            .touch_target()
                             .flex_none()
                             .size(px(26.))
                             .flex()
@@ -572,9 +580,9 @@ impl Workspace {
                             .rounded(px(5.))
                             .text_color(p.muted)
                             .when(menu_open, |d| d.bg(p.fg(0.07)).text_color(fg))
-                            .when(!menu_open, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                            .when(!menu_open && !TOUCH, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
                             .hover(move |s| s.text_color(fg).bg(p.fg(0.07)))
-                            .tooltip(|window, cx| Tooltip::new("Actions").build(window, cx))
+                            .pointer_tooltip(|window, cx| Tooltip::new("Actions").build(window, cx))
                             .child(Icon::new(IconName::Ellipsis).xsmall())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -583,8 +591,8 @@ impl Workspace {
                                 this.open_row_menu(menu_path.clone(), point(at.x - px(150.), at.y + px(14.)), cx);
                             })),
                     )
-                    .tooltip(move |window, cx| Tooltip::new(place.clone()).build(window, cx))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    .pointer_tooltip(move |window, cx| Tooltip::new(place.clone()).build(window, cx))
+                    .on_secondary_press(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         this.shell.row_menu = None;
                         this.open_row_menu(context_path.clone(), ev.position, cx);
                     }));

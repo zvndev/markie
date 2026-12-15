@@ -5,6 +5,7 @@
 //! with the round × at the top right. Escape, the × or a click on the scrim
 //! closes it, and the web view goes with it.
 
+use crate::touch::TouchFit;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
 use std::{cell::RefCell, fs::File, path::PathBuf, rc::Rc};
@@ -175,7 +176,7 @@ impl RichView {
             .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.22), offset: point(px(0.), px(6.)), blur_radius: px(18.), spread_radius: px(0.), inset: false }])
             .hover(move |s| s.bg(surface2))
             .cursor_pointer()
-            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Close video").build(window, cx))
+            .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Close video").build(window, cx))
             .child("×")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {

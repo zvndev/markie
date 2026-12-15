@@ -5,6 +5,7 @@
 //! What Markie RS has is wired; what it does not have yet shows the same
 //! empty state the Electron app shows a signed-out or first-run user.
 
+use markie_editor::touch::{TOUCH, TouchFit};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -448,7 +449,7 @@ impl Workspace {
             .right(px(-3.))
             .w(px(7.))
             .cursor_col_resize()
-            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Drag to resize · double-click to reset").build(window, cx))
+            .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Drag to resize · double-click to reset").build(window, cx))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.shell.resizer_hover = *hovered;
                 cx.notify();
@@ -463,6 +464,19 @@ impl Workspace {
                 }
                 this.shell.panel_drag = Some((f32::from(ev.position.x), this.shell.panel_width));
                 cx.notify();
+            }))
+            // A finger cannot hold a 7-point strip, and a touch never moves
+            // the mouse: on touch the strip takes a finger drag 24 points wide.
+            .on_touch_drag(24., cx.listener(|this, ev: &TouchDragEvent, window, cx| match ev.phase {
+                TouchPhase::Started => {
+                    this.shell.panel_drag = Some((f32::from(ev.start_position.x), this.shell.panel_width));
+                    cx.notify();
+                }
+                TouchPhase::Moved => this.panel_drag_move(f32::from(ev.position.x), window, cx),
+                TouchPhase::Ended => this.panel_drag_end(cx),
+                TouchPhase::Cancelled => {
+                    this.panel_drag_cancel(cx);
+                }
             }))
             .child(div().absolute().top_0().bottom_0().left(px(3.)).w(px(1.)).bg(line))
     }
@@ -748,14 +762,15 @@ impl Workspace {
                             .child(icon("markie/user.svg", 16., p.muted)),
                     })
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_rail_hover("rail-account", *hovered, cx)))
-                    .when(self.shell.rail_hover == Some("rail-account"), |el| {
+                    .when(!TOUCH && self.shell.rail_hover == Some("rail-account"), |el| {
                         let tip: SharedString = match super::account::signed_in_user(cx) {
                             Some(u) => format!("{} (Account)", u.name.filter(|n| !n.is_empty()).unwrap_or(u.email)).into(),
                             None => "Sign in".into(),
                         };
                         el.child(rail_tip(tip, &p))
                     })
-                    .on_click(cx.listener(|this, _, window, cx| this.open_account(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.open_account(window, cx)))
+                    .touch_target(),
             )
     }
 
@@ -823,8 +838,10 @@ impl Workspace {
                     .when(!disabled, |s| s.group_hover(id, |s| s.text_color(p.foreground))),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.set_rail_hover(id, *hovered, cx)))
-            .when(self.shell.rail_hover == Some(id), |el| el.child(rail_tip(label, &p)))
+            // A hover label: on touch a tap would leave it on screen.
+            .when(!TOUCH && self.shell.rail_hover == Some(id), |el| el.child(rail_tip(label, &p)))
             .when(!disabled, |el| el.on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx))))
+            .touch_target()
     }
 
     /// The Library panel on its Projects tab: for scenes, and after
@@ -945,6 +962,7 @@ impl Workspace {
                 let on = s.lib_tab == tab;
                 div()
                     .id(SharedString::from(format!("libtab-{label}")))
+                    .touch_target()
                     .flex_1()
                     .h(px(28.))
                     .flex()
@@ -1176,6 +1194,7 @@ impl Workspace {
                     .child(
                         div()
                             .id(SharedString::from(format!("row-more-{}", doc.path.display())))
+                            .touch_target()
                             .size(px(20.))
                             .flex_none()
                             .rounded(px(4.))
@@ -1184,9 +1203,10 @@ impl Workspace {
                             .justify_center()
                             .text_color(muted)
                             .when(menu_open, |d| d.bg(hover).text_color(fg))
-                            .when(!menu_open, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                            // Hover reveals it on the Mac; touch has no hover.
+                            .when(!menu_open && !TOUCH, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
                             .hover(move |s| s.text_color(fg).bg(hover))
-                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Actions").build(window, cx))
+                            .pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Actions").build(window, cx))
                             .child("⋯")
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -1198,7 +1218,7 @@ impl Workspace {
             )
             // library.tsx: a row whose file is gone says so.
             .when(missing, |el| el.child(div().pl(px(21.)).text_size(px(10.)).text_color(p.red).child("Missing on disk")))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            .on_secondary_press(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 this.shell.row_menu = None;
                 this.open_row_menu(context_path.clone(), ev.position, cx);
             }))
@@ -1246,6 +1266,7 @@ impl Workspace {
             .child(div().truncate().child(label.to_string()))
             .child(icon("markie/select-chevron.svg", 13., if open { p.foreground } else { p.muted }))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_filter_menu(menu, cx)))
+            .touch_target()
     }
 
     fn render_filter_menu(&self, menu: FilterMenu, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1722,6 +1743,7 @@ fn small_icon_button(id: &'static str, glyph: &'static str, p: &Palette) -> Stat
         .rounded(px(4.))
         .hover(|s| s.bg(fill))
         .child(icon(glyph, 15., p.muted).group_hover(id, |s| s.text_color(fg)))
+        .touch_target()
 }
 
 /// `.markie-overlay-field` around a borderless input, with the search glyph.

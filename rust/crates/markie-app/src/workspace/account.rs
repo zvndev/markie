@@ -10,6 +10,7 @@
 //! the system browser and come back on `markie-rs://auth`, which only this app
 //! registers. Network work runs on a small tokio runtime; GPUI awaits it.
 
+use markie_editor::touch::TouchFit;
 use std::future::Future;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -682,6 +683,7 @@ fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>, disa
         .child(label.into())
         .when(disabled, |el| el.opacity(0.5))
         .when(!disabled, |el| el.cursor_pointer().hover(|s| s.opacity(0.9)))
+        .touch_target()
 }
 
 /// The full-width outlined button (`SECONDARY`).
@@ -701,6 +703,7 @@ fn secondary_button(id: impl Into<ElementId>, label: impl Into<SharedString>, di
         .child(label.into())
         .when(disabled, |el| el.opacity(0.5))
         .when(!disabled, |el| el.cursor_pointer().hover(move |s| s.bg(l.accent.opacity(0.4))))
+        .touch_target()
 }
 
 /// The small text link (`LINK`).
@@ -713,6 +716,7 @@ fn link_button(id: impl Into<ElementId>, label: impl Into<SharedString>, disable
         .child(label.into())
         .when(disabled, |el| el.opacity(0.5))
         .when(!disabled, |el| el.cursor_pointer().hover(move |s| s.text_color(l.fg)))
+        .touch_target()
 }
 
 /// A small bordered button (`BUTTON` in settings.tsx and linked-identities.tsx).
@@ -730,6 +734,7 @@ fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>, px_x: 
         .cursor_pointer()
         .child(label.into())
         .hover(move |s| s.text_color(l.fg))
+        .touch_target()
 }
 
 /// A text field styled like `.markie-overlay-field`.
@@ -1762,7 +1767,7 @@ impl AccountSection {
                                 }))
                             }))
                             .child(button(format!("ppl-block-{}", person.id), "Block").when(!busy, |el| {
-                                el.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Remove them and hide anything they share later. They are not told.").build(window, cx))
+                                el.pointer_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Remove them and hide anything they share later. They are not told.").build(window, cx))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.confirm_people(
                                             "block",
@@ -1912,7 +1917,8 @@ impl Render for AccountSheet {
                             .cursor_pointer()
                             .hover(move |s| s.text_color(l.fg).bg(if l.dark { l.accent.opacity(0.58) } else { l.fg.opacity(0.06) }))
                             .child(Icon::new(gpui_kit::component::IconName::Close).with_size(px(14.)))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                            .on_click(|_, window, cx| window.close_dialog(cx))
+                            .touch_target(),
                     ),
             )
             .child(
@@ -1941,6 +1947,7 @@ impl Render for AccountSheet {
                             })
                         })
                         .child(*tab)
+                        .touch_target()
                 })),
             )
             .child(self.section.clone())

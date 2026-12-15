@@ -3,6 +3,7 @@
 //! chips and tinted banners, all on the current template's tokens. First
 //! drawn for the vault (`vault/ui.rs`), now also the Recent and Cloud pages.
 
+use markie_editor::touch::TouchFit;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
@@ -66,6 +67,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Op
         .when(!disabled, |el| el.cursor_pointer())
         .when_some(icon, |el, icon| el.child(Icon::new(icon).small()))
         .child(label)
+        .touch_target()
 }
 
 /// A square icon button for a table row.
@@ -85,6 +87,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, active: bool, disab
         .when(disabled, |el| el.opacity(0.45))
         .when(!disabled, |el| el.cursor_pointer().hover(move |s| s.bg(hover).text_color(fg)))
         .child(Icon::new(icon).small())
+        .touch_target()
 }
 
 pub fn field(input: &Entity<InputState>, disabled: bool, p: &Palette) -> Input {
@@ -194,6 +197,7 @@ pub fn select(id: impl Into<ElementId>, label: impl Into<SharedString>, open: bo
         .hover(move |s| s.text_color(fg))
         .child(div().min_w_0().truncate().child(label.into()))
         .child(svg().path("markie/select-chevron.svg").size(px(13.)).flex_none().text_color(if open { p.foreground } else { p.muted }))
+        .touch_target()
 }
 
 /// One row of a menu under a [`select`], ticked when it is the choice.
@@ -239,6 +243,7 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, count: 
         .hover(move |s| s.text_color(fg))
         .child(label.into())
         .children(count.map(|n| div().text_size(px(10.5)).text_color(p.muted).child(n.to_string())))
+        .touch_target()
 }
 
 /// The middle of an empty page: an icon, one line that says what is (not)

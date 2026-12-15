@@ -15,6 +15,7 @@
 //! `markie_core::markdown_style`, then the theme store's one commit path, so
 //! it is saved, painted and sent to the account the way a template change is.
 
+use markie_editor::touch::TouchFit;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -953,6 +954,7 @@ fn chip(id: SharedString, label: &str, on: bool, t: &Tokens) -> Stateful<Div> {
         .cursor_pointer()
         .hover(move |el| el.text_color(fg))
         .child(label.to_string())
+        .touch_target()
 }
 
 /// `.markie-style-button`: a small bordered button; the primary one is filled.
@@ -972,6 +974,7 @@ fn style_button(id: impl Into<ElementId>, label: &str, primary: bool, disabled: 
         .when(disabled, |el| el.opacity(0.4))
         .when(!disabled, |el| el.cursor_pointer())
         .child(label.to_string())
+        .touch_target()
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! Save writes the engine's export, which is the original file's bytes when
 //! nothing changed. Read-only documents are never written.
 
+use markie_editor::touch::TouchFit;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -626,7 +627,7 @@ fn status_strip(office: &OfficeDoc, untitled: bool, format: FormatKind, cx: &mut
                 .min_w_0()
                 .truncate()
                 .child(label)
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(detail).build(window, cx)),
+                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(detail).build(window, cx)),
         )
         .child(div().flex_none().child(summary))
         .into_any_element()

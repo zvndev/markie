@@ -17,6 +17,7 @@
 //! video card's thumbnail is an embed, not a picture: `collectImages` leaves
 //! both out in Electron as well.
 
+use crate::touch::TouchFit;
 use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -90,7 +91,7 @@ fn control(id: &'static str, look: &Look, size: f32, text: f32, label: &'static 
         .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.22), offset: point(px(0.), px(6.)), blur_radius: px(18.), spread_radius: px(0.), inset: false }])
         .when(disabled, |d| d.opacity(0.35))
         .when(!disabled, |d| d.hover(move |s| s.bg(s2)).cursor_pointer())
-        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+        .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 

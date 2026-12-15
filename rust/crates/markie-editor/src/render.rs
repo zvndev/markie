@@ -1766,10 +1766,10 @@ impl RichView {
             find_current_color: look.find_current,
             ..Deco::default()
         };
-        // On iOS, UIKit draws a selection inside the focused leaf, with its
-        // handles, from the input handler's geometry. Drawing it here as
-        // well would show two.
-        let uikit_draws = cfg!(target_os = "ios") && look.focused && (from.block, from.leaf) == (to.block, to.leaf);
+        // On iOS, UIKit draws the selection, with its handles, from the
+        // input handler's geometry, across leaves too (ios_input.rs).
+        // Drawing it here as well would show two.
+        let uikit_draws = cfg!(target_os = "ios") && look.focused;
         if self.editor.has_selection() && !uikit_draws && (from.block, from.leaf) <= key && key <= (to.block, to.leaf) {
             let a = if (from.block, from.leaf) == key { from.offset } else { 0 };
             let b = if (to.block, to.leaf) == key { to.offset } else { len + 1 };

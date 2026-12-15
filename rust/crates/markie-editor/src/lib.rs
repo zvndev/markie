@@ -35,6 +35,9 @@ mod format_rail;
 pub mod style;
 pub mod md;
 pub mod touch;
+// iPad: the whole document as iOS's text input sees it (ios_input.rs).
+#[cfg(any(target_os = "ios", test))]
+mod ios_input;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -413,6 +416,9 @@ pub struct RichView {
     /// Set by the host each frame its Split layout draws the row above both
     /// panes; the rich pane then draws none of its own.
     toolbar_outside: bool,
+    /// iPad: where each leaf sits in the text iOS's input system sees.
+    #[cfg(target_os = "ios")]
+    ios_doc: RefCell<ios_input::DocMap>,
 }
 
 /// The formatting row above the Source pane. Electron keeps its toolbar
@@ -510,6 +516,8 @@ impl RichView {
             source_toolbar: None,
             split_toolbar: None,
             toolbar_outside: false,
+            #[cfg(target_os = "ios")]
+            ios_doc: RefCell::default(),
         }
     }
 
@@ -1540,7 +1548,11 @@ impl RichView {
     }
 
     /// Select the units an IME range names in the head leaf.
+    #[cfg_attr(target_os = "ios", allow(unreachable_code))]
     fn select_utf16(&mut self, range: Option<Range<usize>>) {
+        // iOS names ranges in the whole document (ios_input.rs).
+        #[cfg(target_os = "ios")]
+        return self.ios_select_utf16(range);
         let (p, s) = self.ime_text();
         let r = match range {
             Some(r) => Self::utf16_to_unit(&s, r.start)..Self::utf16_to_unit(&s, r.end),
@@ -1553,8 +1565,13 @@ impl RichView {
     }
 }
 
+// On iOS each method answers for the whole document first (ios_input.rs);
+// the Mac's input method keeps the focused leaf.
+#[cfg_attr(target_os = "ios", allow(unreachable_code, unused_variables))]
 impl EntityInputHandler for RichView {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        #[cfg(target_os = "ios")]
+        return self.ios_text_for_range(range, adjusted);
         let (_, s) = self.ime_text();
         let a = Self::utf16_to_unit(&s, range.start);
         let b = Self::utf16_to_unit(&s, range.end);
@@ -1563,6 +1580,8 @@ impl EntityInputHandler for RichView {
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        #[cfg(target_os = "ios")]
+        return self.ios_selected_text_range();
         let (p, s) = self.ime_text();
         let (a, b) = self.editor.range();
         let same = |x: Pos| (x.block, x.leaf) == (p.block, p.leaf);
@@ -1574,6 +1593,8 @@ impl EntityInputHandler for RichView {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        #[cfg(target_os = "ios")]
+        return self.ios_marked_text_range();
         let (m, len) = self.marked?;
         let (p, s) = self.ime_text();
         if (m.block, m.leaf) != (p.block, p.leaf) {
@@ -1669,6 +1690,8 @@ impl EntityInputHandler for RichView {
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        #[cfg(target_os = "ios")]
+        return self.ios_bounds_for_range(range);
         let (p, s) = self.ime_text();
         let u = Self::utf16_to_unit(&s, range.start);
         let pl = self.placement(p)?;
@@ -1686,12 +1709,16 @@ impl EntityInputHandler for RichView {
 
     /// The line fragments of a range of the focused leaf, for iOS selection.
     fn selection_bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
+        #[cfg(target_os = "ios")]
+        return self.ios_selection_rects(range);
         self.leaf_selection_rects(range)
     }
 
     /// iOS sets the selection inside the focused leaf: a long press, a
     /// double tap, a handle drag. The Mac sets it with the mouse instead.
     fn set_selected_text_range(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        return self.ios_set_selected_text_range(range, cx);
         if self.marked.is_some() {
             return;
         }
@@ -1703,6 +1730,8 @@ impl EntityInputHandler for RichView {
     }
 
     fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        #[cfg(target_os = "ios")]
+        return self.ios_character_index_for_point(point);
         let p = self.hit(point)?;
         let head = self.editor.head;
         if (p.block, p.leaf) != (head.block, head.leaf) {
@@ -1728,6 +1757,8 @@ impl EntityInputHandler for RichView {
     /// focused leaf, the same text `text_for_range` serves. iOS raises the
     /// on-screen keyboard only for a handler that reports it.
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        #[cfg(target_os = "ios")]
+        return Some(self.ios_text_length());
         let (_, s) = self.ime_text();
         Some(s.encode_utf16().count())
     }

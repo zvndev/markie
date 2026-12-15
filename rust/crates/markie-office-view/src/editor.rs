@@ -232,6 +232,12 @@ impl WordEditor {
         &self.doc
     }
 
+    /// Which version of the document this is: each edit makes a new one,
+    /// and undo and redo bring an earlier one back.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn rich(&self) -> &RichDocument {
         &self.doc
     }

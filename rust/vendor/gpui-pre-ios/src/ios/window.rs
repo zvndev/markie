@@ -18,6 +18,9 @@ use std::collections::HashMap;
 // Markie patch: iOS text selection.
 use super::text_input::{self, TextInputView};
 use super::text_selection::{self, EditCommand, TextGesture};
+// Markie patch (lane G): selection autoscroll.
+use crate::selection_support;
+use gpui::{ScrollDelta, ScrollEvent, ScrollSource};
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
@@ -64,6 +67,19 @@ use std::{
 };
 
 const KEYBOARD_DISMISS_DISTANCE: Pixels = px(24.);
+
+/// Markie patch (lane G): seconds between selection autoscroll steps.
+const TEXT_AUTOSCROLL_INTERVAL: f64 = 1. / 30.;
+
+/// Markie patch (lane G): a handle or loupe drag in progress: where the
+/// finger is, where it began, and the selection end that stays put (none for
+/// a caret).
+#[derive(Clone, Copy, Debug)]
+struct TextDrag {
+    position: Point<Pixels>,
+    began: Point<Pixels>,
+    anchor: Option<usize>,
+}
 
 #[derive(Clone, Copy)]
 struct KeyboardDismissTouch {
@@ -257,6 +273,25 @@ define_class!(
                 .with_window(|window| window.handle_text_loupe(recognizer));
         }
 
+        // Markie patch (lane G): a handle or loupe drag, for autoscroll.
+        #[unsafe(method(handleTextDrag:))]
+        fn handle_text_drag(&self, recognizer: &UIGestureRecognizer) {
+            self.ivars()
+                .with_window(|window| window.handle_text_drag(recognizer));
+        }
+
+        #[unsafe(method(textAutoscrollTick))]
+        fn text_autoscroll_tick(&self) {
+            self.ivars()
+                .with_window(IosWindowState::text_autoscroll_tick);
+        }
+
+        #[unsafe(method(presentTextEditMenuIfSelected))]
+        fn present_text_edit_menu_if_selected(&self) {
+            self.ivars()
+                .with_window(IosWindowState::present_text_edit_menu_if_selected);
+        }
+
         #[unsafe(method(presentTextEditMenu))]
         fn present_text_edit_menu(&self) {
             self.ivars()
@@ -371,6 +406,8 @@ pub(crate) struct IosWindowState {
     back_recognizer: Retained<UIScreenEdgePanGestureRecognizer>,
     _text_interaction: Retained<objc2_ui_kit::UITextInteraction>,
     edit_menu: Retained<objc2_ui_kit::UIEditMenuInteraction>,
+    /// Markie patch (lane G): orders that menu; the interaction holds it weakly.
+    _edit_menu_delegate: Retained<text_selection::EditMenuDelegate>,
     /// Where the long-press loupe started, and whether it has moved since.
     loupe: Cell<Option<(Point<Pixels>, bool)>>,
     /// The focused text under the last touch, as it was when the touch began:
@@ -378,6 +415,17 @@ pub(crate) struct IosWindowState {
     touch_start_text: RefCell<Option<text_selection::TextHit>>,
     /// A touch that began on the selection or a handle: UIKit's, not GPUI's.
     uikit_touch: Cell<Option<TouchId>>,
+    /// Markie patch (lane G): the touch GPUI has (when and where it began),
+    /// where and when GPUI's last tap ended, and whether the current touch
+    /// continues it into a double or triple tap.
+    gpui_touch: Cell<Option<(TouchId, std::time::Instant, Point<Pixels>)>>,
+    last_gpui_tap: Cell<Option<(std::time::Instant, Point<Pixels>)>>,
+    multi_tap: Cell<bool>,
+    /// Markie patch (lane G): the handle or loupe drag in progress, the
+    /// recognizers already watched for one, and whether autoscroll runs.
+    text_drag: Cell<Option<TextDrag>>,
+    watched_text_gestures: RefCell<Vec<usize>>,
+    text_autoscrolling: Cell<bool>,
     /// Current bounds in pixels
     bounds: Cell<Bounds<Pixels>>,
     /// Scale factor
@@ -432,6 +480,8 @@ pub(crate) struct IosWindowState {
     drag_drop: RefCell<Option<super::drag_drop::DragDrop>>,
     /// Markie patch: a drag source for UI tests (test_drag_source.rs).
     test_drag_source: RefCell<Option<super::test_drag_source::TestSource>>,
+    /// Markie patch (lane G): a drop target for UI tests (test_drop_target.rs).
+    test_drop_target: RefCell<Option<super::test_drop_target::TestTarget>>,
 }
 
 impl IosWindow {
@@ -566,7 +616,7 @@ impl IosWindow {
         text_selection::observe_loupe(&view, sel!(handleTextLoupe:));
         // On the text input view, so the menu's commands come from its
         // responder chain. Its frame starts at the Metal view's origin.
-        let edit_menu = text_selection::install_edit_menu(&text_input_view, main_thread);
+        let (edit_menu, edit_menu_delegate) = text_selection::install_edit_menu(&text_input_view, main_thread);
 
         // Markie patch: a window's minimum size bounds its scene's.
         let min_size = _params
@@ -589,9 +639,16 @@ impl IosWindow {
             back_recognizer,
             _text_interaction: text_interaction,
             edit_menu,
+            _edit_menu_delegate: edit_menu_delegate,
             loupe: Cell::new(None),
             touch_start_text: RefCell::new(None),
             uikit_touch: Cell::new(None),
+            gpui_touch: Cell::new(None),
+            last_gpui_tap: Cell::new(None),
+            multi_tap: Cell::new(false),
+            text_drag: Cell::new(None),
+            watched_text_gestures: RefCell::default(),
+            text_autoscrolling: Cell::new(false),
             bounds: Cell::new(screen_bounds),
             scale_factor: Cell::new(scale_factor),
             input_handler: CallbackSlot::default(),
@@ -623,6 +680,7 @@ impl IosWindow {
             renderer: Mutex::new(renderer),
             drag_drop: RefCell::new(None),
             test_drag_source: RefCell::new(None),
+            test_drop_target: RefCell::new(None),
         };
 
         Ok(Self {
@@ -647,6 +705,9 @@ impl IosWindow {
         self.state
             .test_drag_source
             .replace(super::test_drag_source::install_from_env(&self.view));
+        self.state
+            .test_drop_target
+            .replace(super::test_drop_target::install_from_env(&self.view));
     }
 }
 
@@ -766,11 +827,23 @@ impl IosWindowState {
         };
         self.handle_keyboard_dismiss_touch(&event);
         if event.phase == TouchPhase::Started {
+            // Markie patch (lane G): a quick second or third tap in the same
+            // place is GPUI's, which counts it into a double or triple tap,
+            // even on the caret or the word the first tap selected.
+            let multi_tap = self.last_gpui_tap.get().is_some_and(|(time, at)| {
+                let delta = position - at;
+                selection_support::continues_taps(
+                    time.elapsed().as_secs_f64(),
+                    f32::from(delta.x),
+                    f32::from(delta.y),
+                )
+            });
+            self.multi_tap.set(multi_tap);
             // Markie patch: see `touch_start_text` and `uikit_touch`.
             let hit = self
                 .with_input_handler(|handler| text_selection::hit_test(handler, position))
                 .flatten();
-            if hit.as_ref().is_some_and(|hit| {
+            if !multi_tap && hit.as_ref().is_some_and(|hit| {
                 hit.on_selection || (hit.selection.is_empty() && text_selection::tap_is_for_uikit(hit, position))
             }) {
                 self.uikit_touch.set(Some(id));
@@ -785,8 +858,77 @@ impl IosWindowState {
             }
             return;
         }
+        self.track_gpui_tap(id, &event);
         self.input_callback
             .with(|callback| callback(PlatformInput::Touch(event)));
+    }
+
+    /// Markie patch (lane G): remembers where GPUI's last tap ended, for
+    /// `continues_taps`, and shows the edit menu once a double or triple tap
+    /// has selected text, as iOS does.
+    fn track_gpui_tap(&self, id: TouchId, event: &TouchEvent) {
+        match event.phase {
+            TouchPhase::Started => {
+                self.gpui_touch.set(Some((id, std::time::Instant::now(), event.position)));
+            }
+            TouchPhase::Ended => {
+                let tap = self.gpui_touch.take().is_some_and(|(touch, began, at)| {
+                    let delta = event.position - at;
+                    touch == id
+                        && began.elapsed().as_secs_f64() < 0.5
+                        && f32::from(delta.x).hypot(f32::from(delta.y)) <= selection_support::MULTI_TAP_SLOP
+                });
+                self.last_gpui_tap
+                    .set(tap.then(|| (std::time::Instant::now(), event.position)));
+                if tap && self.multi_tap.get() {
+                    unsafe {
+                        let view: &objc2_foundation::NSObject = &self.view;
+                        objc2_foundation::NSObjectNSDelayedPerforming::performSelector_withObject_afterDelay(
+                            view,
+                            sel!(presentTextEditMenuIfSelected),
+                            None,
+                            0.15,
+                        );
+                    }
+                }
+            }
+            TouchPhase::Cancelled => {
+                self.gpui_touch.set(None);
+                self.last_gpui_tap.set(None);
+            }
+            _ => {}
+        }
+    }
+
+    fn press_is_in_selection_body(&self, position: Point<Pixels>) -> bool {
+        let Some((range, start, end)) = self.text_input_view.selection_ends() else {
+            return false;
+        };
+        let rect = |bounds: Bounds<Pixels>| {
+            (
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            )
+        };
+        !range.is_empty()
+            && selection_support::in_selection_body(
+                f32::from(position.x),
+                f32::from(position.y),
+                rect(start),
+                rect(end),
+            )
+    }
+
+    fn present_text_edit_menu_if_selected(&self) {
+        if self
+            .text_input_view
+            .selection_ends()
+            .is_some_and(|(range, _, _)| !range.is_empty())
+        {
+            self.present_text_edit_menu();
+        }
     }
 
     /// Delivers one step of a trackpad or mouse-wheel scroll gesture.
@@ -812,6 +954,11 @@ impl IosWindowState {
         if text_selection::is_text_gesture(recognizer) {
             return self.text_gesture_should_begin(recognizer);
         }
+        super::trace::trace!(
+            "gesture {:?} {} begins",
+            recognizer.name().map(|name| name.to_string()),
+            recognizer.class().name().to_string_lossy()
+        );
         true
     }
 
@@ -828,7 +975,22 @@ impl IosWindowState {
             log::debug!("text gesture {gesture:?} refused: no focused input under the finger");
             return false;
         };
+        // Markie patch (lane G): a press in the body of the selection, clear
+        // of its handles, lifts the text for a drag out (drag_drop.rs). UIKit's
+        // loupe and range adjustment would otherwise take it and move an end.
+        if hit.on_selection
+            && matches!(gesture, TextGesture::Select | TextGesture::Other)
+            && self.press_is_in_selection_body(position)
+        {
+            super::trace::trace!(
+                "text gesture {:?} at {position:?} left to the drag: in the selection body",
+                recognizer.name().map(|name| name.to_string())
+            );
+            return false;
+        }
         let allowed = match gesture {
+            // Markie patch (lane G): the next tap of a double or triple tap.
+            TextGesture::Tap if self.multi_tap.get() => false,
             TextGesture::Tap => {
                 let start = self.touch_start_text.borrow().clone();
                 let start = start.as_ref().unwrap_or(&hit);
@@ -858,8 +1020,141 @@ impl IosWindowState {
             // responder.
             self.text_input_view.set_keyboard_visible(true);
             self.text_input_view.reconcile_now();
+            // Markie patch (lane G): follow a handle or loupe drag, to
+            // scroll the text when it reaches an edge.
+            if text_selection::drags_text(recognizer) {
+                self.watch_text_drag(recognizer);
+            }
         }
+        super::trace::trace!(
+            "text gesture {:?} {:?} at {position:?}: {allowed}",
+            recognizer.name().map(|name| name.to_string()),
+            gesture
+        );
         allowed
+    }
+
+    /// Markie patch (lane G): adds `handleTextDrag:` to a recognizer once.
+    fn watch_text_drag(&self, recognizer: &UIGestureRecognizer) {
+        let key = recognizer as *const UIGestureRecognizer as usize;
+        let mut watched = self.watched_text_gestures.borrow_mut();
+        if watched.contains(&key) {
+            return;
+        }
+        watched.push(key);
+        // SAFETY: the Metal view implements the action and outlives its
+        // recognizers.
+        unsafe { recognizer.addTarget_action(&*self.view, sel!(handleTextDrag:)) };
+        // A recognizer already past `Began` would miss it otherwise.
+        self.handle_text_drag(recognizer);
+    }
+
+    /// Markie patch (lane G, ENG-9434): tracks a handle or loupe drag. UIKit
+    /// scrolls a selection drag only inside a `UIScrollView`; GPUI scrolls
+    /// itself, so near the top or bottom of the text this scrolls it and
+    /// moves the dragged end with it (`text_autoscroll_tick`).
+    fn handle_text_drag(&self, recognizer: &UIGestureRecognizer) {
+        use objc2_ui_kit::UIGestureRecognizerState as State;
+        let location = recognizer.locationInView(Some(&self.view));
+        let position = Point::new(px(location.x as f32), px(location.y as f32));
+        match recognizer.state() {
+            State::Began => {
+                let anchor = self.text_input_view.selection_ends().and_then(|(range, start, end)| {
+                    if range.is_empty() {
+                        return None;
+                    }
+                    let centre = |bounds: Bounds<Pixels>| {
+                        let c = bounds.center();
+                        (f32::from(c.x), f32::from(c.y))
+                    };
+                    let moves_end = selection_support::drags_end(
+                        f32::from(position.x),
+                        f32::from(position.y),
+                        centre(start),
+                        centre(end),
+                    );
+                    Some(if moves_end { range.start } else { range.end })
+                });
+                super::trace::trace!("text drag began at {position:?}, anchor {anchor:?}");
+                self.text_drag.set(Some(TextDrag { position, began: position, anchor }));
+                self.start_text_autoscroll();
+            }
+            State::Changed => {
+                if let Some(drag) = self.text_drag.get() {
+                    self.text_drag.set(Some(TextDrag { position, ..drag }));
+                    self.start_text_autoscroll();
+                }
+            }
+            State::Possible => {}
+            _ => {
+                if self.text_drag.take().is_some() {
+                    super::trace::trace!("text drag ended at {position:?}");
+                }
+            }
+        }
+    }
+
+    fn start_text_autoscroll(&self) {
+        if self.text_autoscrolling.replace(true) {
+            return;
+        }
+        unsafe {
+            let view: &objc2_foundation::NSObject = &self.view;
+            objc2_foundation::NSObjectNSDelayedPerforming::performSelector_withObject_afterDelay(
+                view,
+                sel!(textAutoscrollTick),
+                None,
+                TEXT_AUTOSCROLL_INTERVAL,
+            );
+        }
+    }
+
+    /// One autoscroll step: first the dragged end follows the text the last
+    /// step scrolled under the finger, then the text scrolls again.
+    fn text_autoscroll_tick(&self) {
+        self.text_autoscrolling.set(false);
+        let Some(drag) = self.text_drag.get() else { return };
+        let Some(element) = self.text_input_view.element_bounds() else { return };
+        let window = self.bounds.get();
+        // The visible text: the window above the keyboard. An editor's
+        // element can be its scrolled content (Markie's rich editor), so it
+        // only lowers the top edge when it starts inside the window.
+        let top = if element.top() >= window.top() { element.top() } else { window.top() };
+        let bottom = window.bottom() - px(self.keyboard_height.get());
+        let step = selection_support::autoscroll_step(
+            f32::from(drag.position.y),
+            f32::from(drag.began.y),
+            f32::from(top),
+            f32::from(bottom),
+        );
+        if step == 0. {
+            return;
+        }
+        // The finger may be past the edge: take the text at the edge.
+        let inside = Point::new(
+            drag.position
+                .x
+                .clamp(element.left() + px(1.), (element.right() - px(1.)).max(element.left())),
+            drag.position.y.clamp(top + px(1.), (bottom - px(1.)).max(top)),
+        );
+        if let Some(offset) = self.text_input_view.offset_at(inside) {
+            let range = match drag.anchor {
+                Some(anchor) => anchor.min(offset)..anchor.max(offset),
+                None => offset..offset,
+            };
+            self.text_input_view.select_natively(range);
+        }
+        super::trace::trace!("text autoscroll {step} at {inside:?}, text from {top:?} to {bottom:?}");
+        self.input_callback.with(|callback| {
+            callback(PlatformInput::Scroll(ScrollEvent {
+                position: inside,
+                delta: ScrollDelta::Pixels(Point::new(px(0.), px(step))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            }))
+        });
+        self.start_text_autoscroll();
     }
 
     /// Markie patch: in editable text, UIKit's long press is a loupe that
@@ -891,7 +1186,7 @@ impl IosWindowState {
         }
     }
 
-    fn present_text_edit_menu_later(&self) {
+    pub(super) fn present_text_edit_menu_later(&self) {
         // After the deferred reconciliation has told UIKit the new selection.
         unsafe {
             let view: &objc2_foundation::NSObject = &self.view;
@@ -1503,6 +1798,9 @@ impl PlatformWindow for IosWindow {
             .set_input_field(input_handler.focus_id());
         self.input_handler.set(input_handler);
         self.text_input_view.refresh_keyboard();
+        // Markie patch (lane G): after this frame, tell UIKit about any
+        // selection GPUI moved on its own.
+        self.text_input_view.schedule_sync();
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {

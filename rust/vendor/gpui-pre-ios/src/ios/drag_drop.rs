@@ -70,6 +70,8 @@ pub(super) struct DragDropState {
     lifted_at: Cell<Option<Point<Pixels>>>,
     /// Markie patch (lane F): the lifted drag has moved away from there.
     moved: Cell<bool>,
+    /// Markie patch (lane G): the lift is of selected text.
+    text_lifted: Cell<bool>,
 }
 
 define_class!(
@@ -177,6 +179,16 @@ define_class!(
             self.watch_lift(animator)
         }
 
+        // Markie patch (lane G): trace where a drag out stops.
+        #[unsafe(method(dragInteraction:sessionWillBegin:))]
+        fn session_will_begin(
+            &self,
+            _interaction: &UIDragInteraction,
+            _session: &ProtocolObject<dyn UIDragSession>,
+        ) {
+            super::trace::trace!("drag out: session will begin");
+        }
+
         #[unsafe(method(dragInteraction:sessionDidMove:))]
         fn session_did_move(
             &self,
@@ -184,6 +196,27 @@ define_class!(
             session: &ProtocolObject<dyn UIDragSession>,
         ) {
             self.session_did_move_impl(session)
+        }
+
+        // Markie patch (lane G): trace where a drag out stops.
+        #[unsafe(method(dragInteraction:session:willEndWithOperation:))]
+        fn session_will_end(
+            &self,
+            _interaction: &UIDragInteraction,
+            _session: &ProtocolObject<dyn UIDragSession>,
+            operation: UIDropOperation,
+        ) {
+            super::trace::trace!("drag out: session will end with {operation:?}");
+        }
+
+        #[unsafe(method(dragInteraction:item:willAnimateCancelWithAnimator:))]
+        fn item_will_cancel(
+            &self,
+            _interaction: &UIDragInteraction,
+            _item: &UIDragItem,
+            _animator: &objc2::runtime::AnyObject,
+        ) {
+            super::trace::trace!("drag out: lift cancelled");
         }
 
         #[unsafe(method(dragInteraction:session:didEndWithOperation:))]
@@ -341,6 +374,8 @@ impl DragDropDelegate {
                 ProtocolObject::from_ref(&*text),
             );
             let item = UIDragItem::initWithItemProvider(UIDragItem::alloc(mtm), &provider);
+            super::trace::trace!("drag out: lift at {position:?} drags the selected text");
+            self.ivars().text_lifted.set(true);
             return NSArray::from_retained_slice(&[item]);
         }
         // Over editable text without a selection, a long press belongs to
@@ -353,6 +388,7 @@ impl DragDropDelegate {
             return NSArray::new();
         }
         let Some(payload) = self.probe(&window, position) else {
+            super::trace::trace!("drag out: lift at {position:?} found nothing to drag");
             return NSArray::new();
         };
         let ExternalDragPayload::Files(files) = payload;
@@ -382,6 +418,7 @@ impl DragDropDelegate {
             window.dispatch_input(PlatformInput::FileDrop(FileDropEvent::Ended));
             return NSArray::new();
         }
+        super::trace::trace!("drag out: lift at {position:?} drags {paths:?}");
         self.ivars().outgoing.replace(Some(paths));
         self.ivars().lifted_at.set(Some(position));
         self.ivars().moved.set(false);
@@ -448,6 +485,7 @@ impl DragDropDelegate {
     ) {
         // Markie patch (lane F): the drag ran its course; see `lift_cancelled`.
         self.ivars().lifted_at.take();
+        self.ivars().text_lifted.set(false);
         if self.ivars().outgoing.take().is_some()
             && let Some(window) = self.window()
         {
@@ -488,6 +526,14 @@ impl DragDropDelegate {
 
     fn lift_cancelled(&self) {
         let state = self.ivars();
+        // Markie patch (lane G): selected text let go where it was lifted
+        // shows the edit menu again, as in a stock text view.
+        if state.text_lifted.replace(false) {
+            if let Some(window) = self.window() {
+                window.present_text_edit_menu_later();
+            }
+            return;
+        }
         let Some(at) = state.lifted_at.take() else {
             return;
         };

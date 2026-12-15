@@ -22,12 +22,16 @@ use gpui::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
-    UIEditMenuConfiguration, UIEditMenuInteraction, UIGestureRecognizer, UILongPressGestureRecognizer, UITapGestureRecognizer, UITextInteraction,
-    UITextInteractionMode, UIView,
+    UICommand, UIEditMenuConfiguration, UIEditMenuInteraction, UIEditMenuInteractionDelegate,
+    UIGestureRecognizer, UILongPressGestureRecognizer, UIMenu, UIMenuElement, UIMenuIdentifier,
+    UIMenuOptions, UITapGestureRecognizer, UITextInteraction, UITextInteractionMode, UIView,
 };
 use std::ops::Range;
+
+use crate::selection_support::{self, MenuGroup};
 
 use super::text_input::TextInputView;
 
@@ -131,6 +135,10 @@ pub(super) fn observe_loupe(view: &UIView, action: objc2::runtime::Sel) {
     let Some(recognizers) = view.gestureRecognizers() else { return };
     for recognizer in recognizers.iter() {
         let name = recognizer.name().map(|name| name.to_string()).unwrap_or_default();
+        super::trace::trace!(
+            "recognizer {name:?} {}",
+            recognizer.class().name().to_string_lossy()
+        );
         if name == "UITextInteractionNameInteractiveRefinement" {
             // SAFETY: the view implements the action and owns the recognizer.
             unsafe { recognizer.addTarget_action(view, action) };
@@ -138,12 +146,154 @@ pub(super) fn observe_loupe(view: &UIView, action: objc2::runtime::Sel) {
     }
 }
 
+/// Markie patch (lane G, ENG-9434): whether a text gesture can drag the
+/// selection or the caret: the handles and the loupe, not the taps.
+pub(super) fn drags_text(recognizer: &UIGestureRecognizer) -> bool {
+    let name = recognizer.name().map(|name| name.to_string()).unwrap_or_default();
+    is_text_gesture(recognizer)
+        && recognizer.downcast_ref::<UITapGestureRecognizer>().is_none()
+        && !name.contains("Tap")
+}
+
 /// An edit menu for a selection made outside UIKit's own gestures. Its
-/// commands come from the first responder (`TextInputView`).
-pub(super) fn install_edit_menu(view: &UIView, main_thread: MainThreadMarker) -> Retained<UIEditMenuInteraction> {
-    let menu = UIEditMenuInteraction::initWithDelegate(UIEditMenuInteraction::alloc(main_thread), None);
+/// commands come from the first responder (`TextInputView`). The delegate
+/// puts them in the order iOS text views use; the interaction holds it
+/// weakly, so the caller keeps it.
+pub(super) fn install_edit_menu(
+    view: &UIView,
+    main_thread: MainThreadMarker,
+) -> (Retained<UIEditMenuInteraction>, Retained<EditMenuDelegate>) {
+    let delegate = EditMenuDelegate::new(main_thread);
+    let menu = UIEditMenuInteraction::initWithDelegate(
+        UIEditMenuInteraction::alloc(main_thread),
+        Some(ProtocolObject::from_ref(&*delegate)),
+    );
     view.addInteraction(ProtocolObject::from_ref(&*menu));
+    (menu, delegate)
+}
+
+define_class!(
+    // Markie patch (lane G, ENG-9434): orders the edit menu this window presents.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GPUIEditMenuDelegate"]
+    pub(super) struct EditMenuDelegate;
+
+    unsafe impl NSObjectProtocol for EditMenuDelegate {}
+
+    unsafe impl UIEditMenuInteractionDelegate for EditMenuDelegate {
+        #[unsafe(method_id(editMenuInteraction:menuForConfiguration:suggestedActions:))]
+        fn menu_for_configuration(
+            &self,
+            _interaction: &UIEditMenuInteraction,
+            _configuration: &UIEditMenuConfiguration,
+            suggested: &NSArray<UIMenuElement>,
+        ) -> Option<Retained<UIMenu>> {
+            Some(ordered_edit_menu(suggested, self.mtm()))
+        }
+    }
+);
+
+impl EditMenuDelegate {
+    fn new(main_thread: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(main_thread).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Markie patch (lane G, ENG-9434): UIKit's suggested edit menu in the order
+/// iOS text views use. UIKit suggests Cut, Copy, Paste and Select All as one
+/// group and puts Look Up, Translate and Share on the menu's second page;
+/// iOS apps show Cut, Copy, Paste, Replace, Look Up, Translate, Search Web
+/// and Share first. See `selection_support::MenuGroup`.
+pub(super) fn ordered_edit_menu(suggested: &NSArray<UIMenuElement>, main_thread: MainThreadMarker) -> Retained<UIMenu> {
+    super::trace::trace!("edit menu suggested: {}", describe_menu(suggested));
+    let mut entries = Vec::new();
+    for element in suggested.iter() {
+        collect_menu(&element, MenuGroup::Other, &mut entries);
+    }
+    let groups: Vec<Retained<UIMenuElement>> = selection_support::group_entries(entries)
+        .into_iter()
+        .map(|(_, items)| {
+            let items = NSArray::from_retained_slice(&items);
+            let group = UIMenu::menuWithTitle_image_identifier_options_children(
+                &NSString::new(),
+                None,
+                None,
+                UIMenuOptions::DisplayInline,
+                &items,
+                main_thread,
+            );
+            group.into_super()
+        })
+        .collect();
+    let menu = UIMenu::menuWithChildren(&NSArray::from_retained_slice(&groups), main_thread);
+    super::trace::trace!("edit menu ordered: {}", describe_menu(&menu.children()));
     menu
+}
+
+/// The group a top-level system menu belongs in, by its identifier.
+fn identifier_group(identifier: &UIMenuIdentifier) -> Option<MenuGroup> {
+    use objc2_ui_kit::{UIMenuLookup, UIMenuReplace, UIMenuShare, UIMenuStandardEdit};
+    // SAFETY: UIKit's menu identifier constants are immutable strings.
+    let known = unsafe {
+        [
+            (UIMenuStandardEdit, MenuGroup::Edit),
+            (UIMenuReplace, MenuGroup::Replace),
+            (UIMenuLookup, MenuGroup::LookUp),
+            (UIMenuShare, MenuGroup::Share),
+        ]
+    };
+    known
+        .into_iter()
+        .find(|(id, _)| id.isEqualToString(identifier))
+        .map(|(_, group)| group)
+}
+
+/// Flattens inline groups into their entries. A submenu shown as its own
+/// entry (AutoFill, Format) stays whole and goes after Share, as in iOS
+/// text views.
+fn collect_menu(element: &UIMenuElement, inherited: MenuGroup, out: &mut Vec<(MenuGroup, Retained<UIMenuElement>)>) {
+    if let Some(menu) = element.downcast_ref::<UIMenu>() {
+        let known = identifier_group(&menu.identifier());
+        if menu.options().contains(UIMenuOptions::DisplayInline) {
+            let group = known.unwrap_or(inherited);
+            for child in menu.children().iter() {
+                collect_menu(&child, group, out);
+            }
+        } else {
+            out.push((known.unwrap_or(MenuGroup::Other), element.retain()));
+        }
+        return;
+    }
+    let group = element
+        .downcast_ref::<UICommand>()
+        // SAFETY: reading a command's selector has no side effects.
+        .and_then(|command| unsafe { command.action() }.name().to_str().ok().and_then(selection_support::command_group))
+        .unwrap_or(inherited);
+    out.push((group, element.retain()));
+}
+
+/// A one-line picture of a menu, for the trace.
+fn describe_menu(elements: &NSArray<UIMenuElement>) -> String {
+    let mut out = Vec::new();
+    for element in elements.iter() {
+        if let Some(menu) = element.downcast_ref::<UIMenu>() {
+            out.push(format!(
+                "[{} inline={} {}]",
+                menu.identifier(),
+                menu.options().contains(UIMenuOptions::DisplayInline),
+                describe_menu(&menu.children())
+            ));
+        } else if let Some(command) = element.downcast_ref::<UICommand>() {
+            // SAFETY: reading a command's selector has no side effects.
+            let action = unsafe { command.action() };
+            out.push(format!("{}({})", command.title(), action.name().to_string_lossy()));
+        } else {
+            out.push(format!("{}", element.title()));
+        }
+    }
+    out.join(" ")
 }
 
 pub(super) fn present_edit_menu(menu: &UIEditMenuInteraction, selection: objc2_core_foundation::CGRect) {

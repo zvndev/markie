@@ -9,6 +9,8 @@ mod drag_drop;
 mod picker;
 mod security_scope;
 mod test_drag_source;
+// Markie patch (lane G): a drop target for drag-out UI tests.
+mod test_drop_target;
 // Markie patch: the menu bar.
 mod menus;
 mod platform;
@@ -17,6 +19,8 @@ mod system;
 mod text_input;
 // Markie patch: iOS text selection.
 mod text_selection;
+// Markie patch: an opt-in trace for simulator debugging.
+pub(crate) mod trace;
 mod window;
 
 use std::cell::{Cell, RefCell};

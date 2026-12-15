@@ -6,6 +6,9 @@
 
 // Markie patch: helpers for the Files picker, drops and clipboard.
 mod files_support;
+// Markie patch: iOS selection rules (edit menu order, autoscroll), platform-free so its tests run on the host.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod selection_support;
 
 #[cfg(target_os = "ios")]
 pub mod ios;

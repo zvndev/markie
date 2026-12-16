@@ -281,6 +281,7 @@ Each lane's own script still runs that lane's tests alone, seeded the same way:
 | `ios-uitest-library-cloud.sh` | Lane I, `IpadILibraryCloudTests` |
 | `ios-uitest-audit.sh` | Lane J, `AuditJTests` |
 | `ios-uitest-safe-save.sh` | Lane J, `SafeSaveJTests` |
+| `MARKIE_UITEST_CLASS=IpadKKeyboardTests ios-uitest.sh <out-dir>` | Lane K, `IpadKKeyboardTests`; K17 needs `ios-uitest-selection.sh`'s files seeded first |
 | `ios-perf-large.sh <out-dir> <fixture>...` | Lane H's perf test |
 | `ios-word-fidelity.sh <list> <out-dir>` | Lane O, `WordFidelityOTests` |
 | `ios-word-pixels.sh <out-dir> <fixture.docx>` | Lane M, `testMWordPixels` |
@@ -305,10 +306,32 @@ In the committed L2's 100 launches, every launch window opened in the scene on s
 
 ### Runs
 
-Lane L's runs of `ios-uitest-all.sh`, before merging the latest `rust/ipad`:
+Lane L's runs of `ios-uitest-all.sh`. The pass bar was two full runs in a row on a simulator just created, and one on a simulator with hundreds of launches behind it. "Stall waits" counts XCTest's 60-second waits described under "Idle stalls" below.
 
-| Simulator | Result | Time |
-|---|---|---|
-| "Markie iPad L2", just created | 83 passed, 0 failed, 4 skipped | 80 min |
+| Code | Simulator | Result | Time | Stall waits |
+|---|---|---|---|---|
+| Before merging the latest `rust/ipad` | "Markie iPad L2", just created | 83 passed, 0 failed, 4 skipped | 80 min | 39 |
+| `31c1662a`, with `rust/ipad` at `85755b00` | "Markie iPad L7", just created | 85 passed, 0 failed, 6 skipped | 44 min | 0 |
+| The same | "Markie iPad L7", straight after | 85 passed, 0 failed, 6 skipped | 94 min | 51, all in A1 |
+| The same | "Markie iPad L", 431 XCUITest launches before | 85 passed, 0 failed, 6 skipped | 90 min | 47, all in HSourceKeys |
 
-The runs after the merge, which make the pass bar, follow once they finish.
+Every run's L2 drew all its launches, with none black and none out of sight. The export check found a PDF in On My iPad each time.
+
+Lane K's keyboard work (#218) and lane Q's Word floats (#219) merged into `rust/ipad` after these runs. They change keyboard, focus and Word view code, not scene sessions or launch. On that merge, `8628f10a`:
+
+- The iOS build compiles, the Mac build compiles, and the Mac tests pass (743).
+- `gpui-pre-ios`'s host tests pass (39).
+- H5, HSourceKeys and L1 pass on "Markie iPad L4", with no stall waits.
+
+Lane K's `IpadKKeyboardTests` run in `ios-uitest-all.sh` from that merge on. Its K10 and K12 skip when XCUITest does not deliver their shortcut to the app.
+
+### Idle stalls
+
+Now and then XCTest waits 60 seconds at every step of a test for app animations that never finish, and logs "App animations complete notification not received". The test still passes, but one stalled test can take 52 minutes. The stall ends when the next test relaunches Markie.
+
+- In the stuck app, XCTest's count of running animations stays at 1 or 2, yet no UIView animation is alive. A UIKit animation reported its start and was freed without reporting its stop.
+- The only animations left are the keyboard's own glass element in `UIRemoteKeyboardWindow`, which never report to XCTest.
+- In the pass-bar runs, both stalls began with a key pressed within 3 seconds of a tap into the text, while the keyboard came up: ⌘2 in HSourceKeys, and typing in A1. Earlier runs had it after ⌥⌘G in H5, and lane K saw it after ⌥⌘T.
+- It never happened with lldb attached, with a test alone, or in a scratch loop of HSourceKeys' opening run five times under heavy load.
+
+It is still open. The animation is UIKit's, and no change in Markie has been shown to cause or avoid it.

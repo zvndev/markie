@@ -280,6 +280,7 @@ pub fn create_rich_snapshot(format: Format, inputs: &[ParagraphInput], options: 
             comments: vec![],
             styles: vec![],
             images: vec![],
+            floats: vec![],
             hyperlinks: vec![],
             page_breaks: vec![],
             metadata: options.metadata,

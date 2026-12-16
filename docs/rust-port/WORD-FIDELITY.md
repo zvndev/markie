@@ -16,7 +16,7 @@ Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit
 
 | Piece | Where | What it does |
 |---|---|---|
-| Corpus | `rust/scripts/word-fidelity/corpus.py` | Builds 28 made-up Word files, one or more per styling feature, into `rust/crates/markie-office/tests/fixtures/word-fidelity`. Deterministic: two runs give the same bytes. |
+| Corpus | `rust/scripts/word-fidelity/corpus.py` | Builds 33 made-up Word files, one or more per styling feature, into `rust/crates/markie-office/tests/fixtures/word-fidelity`. Deterministic: two runs give the same bytes. |
 | Harness | `rust/scripts/word-fidelity/harness.py run` | Draws every corpus file, and Word's own templates on this Mac, in LibreOffice and in Markie. Writes side-by-side pictures and `REPORT.md`. |
 | Before and after | `harness.py compare BEFORE AFTER` | LibreOffice, Markie before and Markie after in one picture per file. |
 | Markie's half | `rust/scripts/ios-word-fidelity.sh` and `WordFidelityOTests` (iPad branch) | Seeds the files on the simulator named by `MARKIE_SIM_DEVICE` and shoots each one at 75% zoom on light paper, with no keyboard over the page, in one launch per file. |
@@ -108,6 +108,33 @@ Run effects (F7). Character spacing, underline styles and outline are rank 11 an
 ![04-run-looks](word-fidelity/04-run-looks.png)
 
 Editing is unchanged. Everything above is display only: the engine fills `RunDisplay`, `ParagraphDisplay`, `TableDisplay` and `CellDisplay`, and no edit path reads them. An untouched or reverted file still saves its original bytes, which the corpus test checks for all 28 files.
+
+## Fixed in phase 2
+
+### Lane Q: floating objects (ENG-9523)
+
+| # | Gap | Word | Markie before | Hits | Fix |
+|---|---|---|---|---|---|
+| Q1 | Text boxes (rank 3) | A box at its anchor, with its fill, outline and its own paragraphs | The box's text ran on inline at the start of the paragraph that held it, with no breaks between its paragraphs | Occasional, and every cover page | `docx/drawing.rs` reads each box once, with its insets, top, middle or bottom text and its paragraphs and tables as blocks of their own. `view_float.rs` draws it. Word 2007's VML boxes too |
+| Q2 | Shapes and groups (rank 3) | Drawn at their anchor | Not drawn | Occasional, and every cover page | `docx/drawing.rs`: the common preset shapes drawn exactly (rectangles, rounded and snipped rectangles, ovals, lines, triangles, arrows, pentagons, chevrons, stars and more), any other as its box; custom geometry with its guide formulas, curves and arcs; rotation and flips; groups mapped from their own space; solid and gradient fills, lines and dashes; theme colors with Word's tints, shades and luminance |
+| Q3 | Cover pages (rank 3) | A page of boxes and shapes placed against the page, then the document on the next page | Their text in a run of short paragraphs | Every cover page | Objects placed against the page or its margins sit there on the sheet. With no pages yet, the text after a cover's page break starts below its lowest object |
+| Q4 | Floating pictures (rank 6) | At their anchor, in front of the text or behind it | Inline in their paragraph; a picture behind the text was left out | Occasional | Drawn at the anchor, behind or in front of the text in the file's order. The file still opens read-only |
+| Q5 | Chart and SmartArt fallbacks (rank 14) | Drawn | Not drawn | Occasional | A drawing the reader does not know (a newer chart type, an object) draws the fallback the file carries for it, where it has one |
+
+The objects take no part in the text's layout, with one exception until text wrap exists: an object the text wraps around (square, tight, through, top and bottom), and a shape inline in the text, keep room above their paragraph, so the text runs below them as top and bottom wrap has it. That room is counted on top of the blocks' measured heights (lane M's `sheet.rs`), so a block's cached height is its own. An object whose anchor block is a spacer still draws when its box is near the view. Headless tests in `view_float.rs` check that objects sit where drawing every block puts them, including after a far jump of the caret, a switch between Page and Continuous view and a zoom step taken while blocks are still being measured.
+
+Text taller than its box starts at the box's top and is hidden at its foot, as in Word, whatever the box's vertical alignment.
+
+New corpus files: `25-text-box-paragraphs` (a tinted box and a Word 2007 box), `26-shapes` (preset shapes, a dashed rule, a group with custom geometry, an inline star), `27-cover-page` (a made-up cover in a content control), `28-pictures-front-behind` and `29-chart-fallback` (a chart in a type the reader does not know, with its fallback picture, and an older VML picture).
+
+Left after lane Q, and why:
+
+- **Square, tight and through wrap.** Text runs below the object instead of beside it. Wrapping needs per-line exclusions in `flow.rs` (lane R): `FlowText` would take the boxes of the paragraph's objects as left or right exclusions over a range of lines, and the view would drop the room it keeps above the paragraph.
+- **Pages.** The explicit page breaks stand in for pages, and the cover rule keeps a cover readable. Lane P will need: each object placed against the page that holds its anchor (`FloatTop::Page` is in points from that page's top, against the last section's page today), the section's own page box, and the room logic in `view_float.rs` (`pad_blocks`, `page_bottoms`) dropped. Objects and watermarks in headers and footers need drawing.rs run over the header and footer parts.
+- **SmartArt and plain charts.** Word writes no fallback picture for either. SmartArt carries its shapes in its drawing part (`dsp:drawing`), which needs DrawingML text runs to draw; a plain chart needs a chart renderer.
+- **Smaller gaps.** Objects in a table cell sit against the table's top. Pictures and text boxes are drawn unrotated (shapes rotate). Shadows, glow, 3D, picture crops, pattern and picture fills, vertical text, and VML groups and freeforms are not drawn. In Continuous view, objects keep their page positions against the text column.
+
+Rank 9, the picture frame, moved to lane R.
 
 ## Open gaps, ranked
 

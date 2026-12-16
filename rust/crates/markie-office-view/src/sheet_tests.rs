@@ -1,0 +1,232 @@
+//! The sheet that draws only what is near the view (sheet.rs) against the
+//! same view drawing every block, headless with real text shaping: every
+//! paragraph sits on the same pixels, the sheet is as tall, and clicks and
+//! arrow keys land on the same text (ENG-9512). A child of `view`, so it
+//! reaches the view's own state.
+
+use gpui_kit::*;
+use markie_office::model::{Format, RunFormat, TextPosition};
+use markie_office::rich_document::create_rich_document;
+
+use crate::editor::WordEditor;
+
+use super::frame_tests::{draw, fixture, open_view, test_app};
+use crate::view::{ViewMode, WordView};
+
+type Window = TestAppWindow<WordView>;
+
+fn settle(app: &mut TestApp, window: &mut Window) {
+    for _ in 0..200 {
+        draw(app, window);
+        if window.read(|v, _| v.sheet.slots.iter().all(|s| s.height.is_some())) {
+            break;
+        }
+    }
+    // One more, so the last batch's heights are drawn from.
+    draw(app, window);
+    draw(app, window);
+}
+
+fn scroll(app: &mut TestApp, window: &mut Window, y: f32) {
+    window.update(|v, _, _| v.scroll.set_offset(point(px(0.), px(-y))));
+    draw(app, window);
+    draw(app, window);
+}
+
+/// Every paragraph drawn, with where it was painted.
+fn painted(window: &Window) -> Vec<(String, Bounds<Pixels>)> {
+    let mut out: Vec<_> = window.read(|v, _| v.painted.borrow().iter().map(|(id, p)| (id.clone(), p.layout.bounds())).collect());
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn extent(window: &Window) -> (Pixels, Point<Pixels>) {
+    window.read(|v, _| (v.scroll.max_offset().y, v.scroll.offset()))
+}
+
+#[::core::prelude::v1::test]
+fn the_sheet_draws_every_block_where_drawing_all_of_them_does() {
+    let bytes = fixture(12);
+    let size = size(px(1180.), px(820.));
+    for (zoom, mode) in [(1.0, ViewMode::Page), (1.5, ViewMode::Page), (0.75, ViewMode::Continuous)] {
+        let mut app = test_app();
+        let mut all = open_view(&mut app, &bytes, size);
+        let mut lazy = open_view(&mut app, &bytes, size);
+        for (window, every) in [(&mut all, true), (&mut lazy, false)] {
+            window.update(|v, _, _| {
+                v.draw_all = every;
+                v.set_zoom(zoom);
+                v.mode = mode;
+            });
+        }
+        settle(&mut app, &mut all);
+        settle(&mut app, &mut lazy);
+        let (max, _) = extent(&all);
+        assert!(max > px(3000.), "the fixture is many screens tall");
+        assert_eq!(extent(&lazy).0, max, "the sheet is as tall at zoom {zoom} in {mode:?}");
+        for y in [0.0, 1234.5, f32::from(max) / 2.0, f32::from(max) - 300.0, f32::from(max) + 500.0] {
+            scroll(&mut app, &mut all, y);
+            scroll(&mut app, &mut lazy, y);
+            assert_eq!(extent(&lazy), extent(&all), "scrolled to {y}");
+            let (every, some) = (painted(&all), painted(&lazy));
+            assert!(some.len() * 2 < every.len(), "only what is near the view is drawn: {} of {}", some.len(), every.len());
+            let view = all.read(|v, _| v.scroll.bounds());
+            let on_screen: Vec<_> = every.iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect();
+            assert!(!on_screen.is_empty());
+            for (id, bounds) in on_screen {
+                let lazy_bounds = some.iter().find(|(i, _)| i == id).map(|(_, b)| *b);
+                assert_eq!(lazy_bounds, Some(*bounds), "paragraph {id} at zoom {zoom} in {mode:?}, scrolled to {y}");
+            }
+            // A click anywhere in the view finds the same text.
+            for (fx, fy) in [(0.2, 0.1), (0.5, 0.5), (0.8, 0.93), (0.5, 0.999)] {
+                let at = point(view.left() + view.size.width * fx, view.top() + view.size.height * fy);
+                let hit = |w: &Window| w.read(|v, _| v.hit(at));
+                assert_eq!(hit(&lazy), hit(&all), "a click at {at:?}, scrolled to {y}");
+            }
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn caret_moves_and_reveals_match_drawing_every_block() {
+    let bytes = fixture(12);
+    let size = size(px(1180.), px(820.));
+    let mut app = test_app();
+    let mut all = open_view(&mut app, &bytes, size);
+    let mut lazy = open_view(&mut app, &bytes, size);
+    all.update(|v, _, _| v.draw_all = true);
+    settle(&mut app, &mut all);
+    settle(&mut app, &mut lazy);
+    let caret = |w: &Window| w.read(|v, _| (v.editor.focus.clone(), v.caret_window_point(), v.scroll.offset()));
+    // Arrow down through several screens: the view follows the caret.
+    for _ in 0..60 {
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| {
+                v.move_vertical(true, false);
+                v.edited(window, cx);
+            });
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        assert_eq!(caret(&lazy), caret(&all));
+    }
+    // To the end and back by the document edge, as Cmd-Down and Cmd-Up.
+    for down in [true, false, true] {
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| {
+                v.editor.move_to_document_edge(down, false);
+                v.edited(window, cx);
+            });
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        assert_eq!(caret(&lazy), caret(&all), "to the {} edge", if down { "end" } else { "start" });
+    }
+    // Arrow up from the end, past blocks the view has not drawn lately.
+    for _ in 0..30 {
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| {
+                v.move_vertical(false, true);
+                v.edited(window, cx);
+            });
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        assert_eq!(caret(&lazy), caret(&all));
+    }
+}
+
+#[::core::prelude::v1::test]
+fn a_caret_far_from_the_view_keeps_its_paragraph_drawn() {
+    let bytes = fixture(12);
+    let mut app = test_app();
+    let mut lazy = open_view(&mut app, &bytes, size(px(1180.), px(820.)));
+    settle(&mut app, &mut lazy);
+    // The caret in the last paragraph, the view at the top.
+    lazy.update(|v, _, _| {
+        let last = v.editor.rich().paragraphs.last().unwrap().id.clone();
+        v.editor.set_caret(TextPosition { paragraph_id: last, offset: 0 }, false);
+    });
+    scroll(&mut app, &mut lazy, 0.0);
+    let (focus, drawn) = lazy.read(|v, _| (v.editor.focus.paragraph_id.clone(), v.painted.borrow().contains_key(&v.editor.focus.paragraph_id)));
+    assert!(drawn, "{focus} is drawn so its caret and input geometry are known");
+}
+
+/// An editable document the engine makes: `count` paragraphs of differing length.
+fn editable(app: &mut TestApp, count: usize) -> Window {
+    let text: Vec<String> = (0..count).map(|i| format!("Paragraph {i}: {}", "Markie lays out every word of this line. ".repeat(1 + i % 7))).collect();
+    let doc = create_rich_document(Format::Docx, &text.join("\n")).unwrap();
+    assert!(doc.can_edit);
+    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1180.), px(820.))))), ..Default::default() };
+    app.open_window_with_options(options, move |window, cx| WordView::new(WordEditor::new(doc.clone()), window, cx))
+}
+
+#[::core::prelude::v1::test]
+fn an_edit_off_screen_moves_the_view_as_drawing_every_block_does() {
+    let mut app = test_app();
+    let mut all = editable(&mut app, 200);
+    let mut lazy = editable(&mut app, 200);
+    all.update(|v, _, _| v.draw_all = true);
+    settle(&mut app, &mut all);
+    settle(&mut app, &mut lazy);
+    let before = extent(&all).0;
+    scroll(&mut app, &mut all, f32::from(before) - 200.0);
+    scroll(&mut app, &mut lazy, f32::from(before) - 200.0);
+    // Make the first two pages' text bigger while the view is at the end,
+    // without revealing the selection: blocks far above change height.
+    for window in [&mut all, &mut lazy] {
+        window.update(|v, _, cx| {
+            let ids: Vec<String> = v.editor.rich().paragraphs.iter().map(|p| p.id.clone()).collect();
+            v.editor.select(TextPosition { paragraph_id: ids[0].clone(), offset: 0 }, TextPosition { paragraph_id: ids[15].clone(), offset: 3 });
+            assert!(v.editor.format_selection(RunFormat { font_size_points: Some(Some(24.0)), ..Default::default() }), "{:?}", v.editor.error);
+            cx.notify();
+        });
+    }
+    let compare = |all: &Window, lazy: &Window, when: &str| {
+        assert_eq!(extent(lazy), extent(all), "{when}");
+        let view = all.read(|v, _| v.scroll.bounds());
+        let some = painted(lazy);
+        for (id, bounds) in painted(all).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()) {
+            assert_eq!(some.iter().find(|(i, _)| *i == id).map(|(_, b)| *b), Some(bounds), "{id} {when}");
+        }
+    };
+    // The very next frame already matches: changed blocks are drawn in the flow.
+    draw(&mut app, &all);
+    draw(&mut app, &lazy);
+    assert!(extent(&all).0 > before + px(100.), "the edit made the sheet taller: {:?} from {before:?}", extent(&all).0);
+    compare(&all, &lazy, "the frame after the edit");
+    settle(&mut app, &mut all);
+    settle(&mut app, &mut lazy);
+    compare(&all, &lazy, "settled");
+    let max = f32::from(extent(&all).0);
+    scroll(&mut app, &mut all, max * 0.1);
+    scroll(&mut app, &mut lazy, max * 0.1);
+    compare(&all, &lazy, "back near the top");
+}
+
+#[::core::prelude::v1::test]
+fn the_view_holds_still_while_the_rest_of_the_document_is_measured() {
+    let bytes = fixture(40);
+    let mut app = test_app();
+    let mut lazy = open_view(&mut app, &bytes, size(px(1180.), px(820.)));
+    draw(&mut app, &lazy);
+    // Jump deep into blocks not measured yet, as dragging the scrollbar does.
+    lazy.update(|v, _, _| v.scroll.set_offset(point(px(0.), px(-20000.))));
+    draw(&mut app, &lazy);
+    let on_screen = |w: &Window| {
+        let view = w.read(|v, _| v.scroll.bounds());
+        painted(w).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect::<Vec<_>>()
+    };
+    let first = on_screen(&lazy);
+    assert!(first.len() > 3);
+    let mut frames = 0;
+    while lazy.read(|v, _| v.sheet.slots.iter().any(|s| s.height.is_none())) {
+        draw(&mut app, &lazy);
+        assert_eq!(on_screen(&lazy), first, "frame {frames} of measuring");
+        frames += 1;
+        assert!(frames < 100);
+    }
+    assert!(frames > 2, "measuring took several frames ({frames})");
+    draw(&mut app, &lazy);
+    assert_eq!(on_screen(&lazy), first);
+}

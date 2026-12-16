@@ -2,6 +2,8 @@
 //! looks in points, block page-break hints, and pagination over measured
 //! block heights.
 
+use std::collections::HashMap;
+
 use markie_office::model::{Block, ListKind, Paragraph, RichDocument, Run};
 
 /// CSS pixels per point, as the Electron page uses (`points * 96 / 72`).
@@ -249,6 +251,21 @@ pub fn break_hint(doc: &RichDocument, block: &Block) -> BreakHint {
     hint
 }
 
+/// Every paragraph's `break_hint` in one pass over the page breaks, by
+/// paragraph id. `text_len` is a paragraph's text length.
+pub fn break_hints(doc: &RichDocument, text_len: impl Fn(&str) -> usize) -> HashMap<String, BreakHint> {
+    let mut out: HashMap<String, BreakHint> = HashMap::new();
+    for page_break in &doc.page_breaks {
+        let hint = out.entry(page_break.paragraph_id.clone()).or_default();
+        if page_break.offset == 0 && text_len(&page_break.paragraph_id) > 0 {
+            hint.before = true;
+        } else {
+            hint.after = true;
+        }
+    }
+    out
+}
+
 /// Assign blocks to pages from their measured heights (in pixels, spacing
 /// included). A block taller than a page gets a page of its own and runs
 /// over; pages never split a block.
@@ -290,6 +307,42 @@ mod tests {
             hyperlink_id: None,
             target: None,
             page_breaks: vec![],
+        }
+    }
+
+    #[test]
+    fn break_hints_agree_with_each_blocks_hint() {
+        use markie_office::model::PageBreak;
+        let mut doc = RichDocument {
+            format: markie_office::model::Format::Docx,
+            text: String::new(),
+            original_text: None,
+            revisions: vec![],
+            paragraphs: vec![],
+            tables: vec![],
+            blocks: vec![],
+            page_layout: markie_office::model::DEFAULT_PAGE_LAYOUT,
+            comments: vec![],
+            styles: vec![],
+            images: vec![],
+            hyperlinks: vec![],
+            page_breaks: vec![],
+            metadata: Default::default(),
+            diagnostics: vec![],
+            can_edit: true,
+            revision: 0,
+            modified: false,
+        };
+        for (id, text) in [("a", "text"), ("b", ""), ("c", "more"), ("d", "none")] {
+            doc.paragraphs.push(Paragraph { id: id.into(), text: text.into(), ..Default::default() });
+            doc.blocks.push(Block::Paragraph(id.into()));
+        }
+        let brk = |paragraph: &str, offset| PageBreak { id: "x".into(), paragraph_id: paragraph.into(), run_id: "r".into(), offset };
+        doc.page_breaks = vec![brk("a", 0), brk("b", 0), brk("c", 2), brk("c", 0)];
+        let all = break_hints(&doc, |id| doc.paragraph(id).map_or(0, |p| p.text.len()));
+        for block in &doc.blocks {
+            let Block::Paragraph(id) = block else { continue };
+            assert_eq!(all.get(id).copied().unwrap_or_default(), break_hint(&doc, block), "{id}");
         }
     }
 

@@ -63,8 +63,9 @@ pub struct Plan {
     pub pieces: Vec<Piece>,
     /// Blocks are left unmeasured: draw another batch next frame.
     pub more: bool,
-    /// The first block that reaches into the view, and its top.
-    pub anchor: Option<(usize, f32)>,
+    /// The first block of the caret's room, when it was given the far
+    /// reach: where the text laid out around the caret starts.
+    pub cover: Option<usize>,
 }
 
 /// Where every block starts, and the sheet's height last.
@@ -82,13 +83,16 @@ pub fn tops(slots: &[Slot]) -> Vec<f32> {
 /// The frame's pieces, for a frame that needs no relayout above the view.
 #[cfg(test)]
 pub fn plan(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], budget: usize) -> Plan {
-    plan_from(slots, view, spare, near, budget, false)
+    plan_from(slots, view, spare, near, spare, budget, false)
 }
 
 /// The frame's pieces. `view` is the part of the sheet's content on screen,
 /// `spare` the room drawn beyond it either way, and `near` the blocks whose
-/// surroundings within `spare` are drawn wherever they are (the caret's
-/// block and the anchor's).
+/// surroundings are drawn wherever they are (the caret's block and the
+/// anchor's): within `spare`, or within `far` for one outside the view's
+/// room. A frame that is about to reveal a far caret passes a screen as
+/// `far`, so wherever the reveal scrolls, the text it shows was laid out in
+/// this frame, as the reveal saw it.
 ///
 /// With `above` set, every block above the view is drawn in the flow too:
 /// the frame after the zoom, the view mode or the sheet's width changed,
@@ -96,17 +100,25 @@ pub fn plan(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], budget
 /// heights under the scroll offset, as when every block was drawn, so the
 /// view lands on the same text. It costs that one frame what every frame
 /// cost before.
-pub fn plan_from(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], budget: usize, above: bool) -> Plan {
+pub fn plan_from(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], far: f32, budget: usize, above: bool) -> Plan {
     let tops = tops(slots);
-    let mut windows = vec![(view.start - spare, view.end + spare)];
-    for &block in near.iter().filter(|&&b| b < slots.len()) {
-        windows.push((tops[block] - spare, tops[block + 1] + spare));
+    let room = (view.start - spare, view.end + spare);
+    let mut windows = vec![room];
+    let mut cover = None;
+    for (n, &block) in near.iter().enumerate().filter(|&(_, &b)| b < slots.len()) {
+        let (top, bottom) = (tops[block], tops[block + 1]);
+        let reach = if bottom >= room.0 && top <= room.1 { spare } else { far.max(spare) };
+        if n == 0 && reach > spare {
+            // The first block that reaches into the room, as `seen` counts it
+            // below. A room from the first block on leaves nothing above it out.
+            cover = Some(tops[1..].partition_point(|&b| b < top - reach)).filter(|&first| first > 0);
+        }
+        windows.push((top - reach, bottom + reach));
     }
     let mut pieces = Vec::new();
     let mut space = 0.0f32;
     let mut budget = budget;
     let mut more = false;
-    let mut anchor = None;
     for (i, slot) in slots.iter().enumerate() {
         let (top, bottom) = (tops[i], tops[i + 1]);
         let is_near = near.contains(&i);
@@ -129,9 +141,6 @@ pub fn plan_from(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], b
         } else {
             None
         };
-        if anchor.is_none() && bottom > view.start && top < view.end.max(view.start + 1.0) {
-            anchor = Some((i, top));
-        }
         match piece {
             Some(Piece::Draw(i)) => {
                 if space > 0.0 {
@@ -150,7 +159,26 @@ pub fn plan_from(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], b
     if space > 0.0 {
         pieces.push(Piece::Space(space));
     }
-    Plan { pieces, more, anchor }
+    Plan { pieces, more, cover }
+}
+
+/// The block that reaches `y`, in the sheet as last frame laid it out: the
+/// blocks it measured out of the flow (`floated`: block and the size it
+/// counted as) at the size they counted as then, every other block at its
+/// size now. The view's top is found this way at the start of a frame, after
+/// whatever moved the scroll since the last one (a wheel, the scrollbar).
+pub fn anchor_at(slots: &[Slot], floated: &[(usize, f32)], y: f32) -> usize {
+    let mut floated = floated.iter().peekable();
+    let mut top = 0.0;
+    for (i, slot) in slots.iter().enumerate() {
+        while floated.next_if(|(f, _)| *f < i).is_some() {}
+        let size = floated.next_if(|(f, _)| *f == i).map_or(slot.size(), |(_, counted)| *counted);
+        if top + size > y {
+            return i;
+        }
+        top += size;
+    }
+    slots.len().saturating_sub(1)
 }
 
 /// How far blocks measured out of the flow last frame (`floated`: block and
@@ -242,7 +270,7 @@ mod tests {
         let s = slots(&[Some(100.0); 10]);
         let plan = plan(&s, 250.0..450.0, 0.0, &[], 0);
         assert_eq!(plan.pieces, vec![Piece::Space(200.0), Piece::Draw(2), Piece::Draw(3), Piece::Draw(4), Piece::Space(500.0)]);
-        assert_eq!(plan.anchor, Some((2, 200.0)));
+        assert_eq!(anchor_at(&s, &[], 250.0), 2);
         assert!(!plan.more);
         // The sheet keeps its height.
         let total: f32 = plan.pieces.iter().map(|p| match p {
@@ -290,7 +318,7 @@ mod tests {
         // Blocks 0 and 1 count as 10 each, so the view at 25 starts in block 2.
         let plan = plan(&s, 25.0..60.0, 70.0, &[], 0);
         assert_eq!(plan.pieces, vec![Piece::Float(0, 0.0), Piece::Float(1, 10.0), Piece::Space(20.0), Piece::Draw(2), Piece::Draw(3), Piece::Draw(4)]);
-        assert_eq!(plan.anchor, Some((2, 20.0)));
+        assert_eq!(anchor_at(&s, &floated(&plan.pieces, &s), 25.0), 2);
         // A changed block keeps its old height as its guess and is drawn in the flow.
         s[0].estimated = false;
         s[1].estimated = false;
@@ -307,19 +335,55 @@ mod tests {
     fn after_a_zoom_every_block_above_the_view_is_drawn_in_the_flow() {
         let s = slots(&[None; 30]);
         // Each counts as 10, so the view at 200 starts in block 20.
-        let plan = plan_from(&s, 200.0..230.0, 0.0, &[], 0, true);
+        let plan = plan_from(&s, 200.0..230.0, 0.0, &[], 0.0, 0, true);
         let drawn: Vec<usize> = plan.pieces.iter().filter_map(|p| if let Piece::Draw(i) = p { Some(*i) } else { None }).collect();
         assert_eq!(drawn, (0..=23).collect::<Vec<_>>());
         assert!(!plan.pieces.iter().any(|p| matches!(p, Piece::Float(..))));
-        assert_eq!(plan.anchor, Some((20, 200.0)));
+        assert_eq!(anchor_at(&s, &[], 200.0), 20);
     }
 
     #[test]
     fn an_empty_view_still_finds_its_anchor() {
         let s = slots(&[Some(100.0); 4]);
-        // The first frame knows no viewport height yet.
-        assert_eq!(plan(&s, 150.0..150.0, 0.0, &[], 0).anchor, Some((1, 100.0)));
-        assert_eq!(plan(&[], 0.0..100.0, 0.0, &[], 0), Plan { pieces: vec![], more: false, anchor: None });
+        assert_eq!(anchor_at(&s, &[], 150.0), 1);
+        // Above the sheet and past its end.
+        assert_eq!(anchor_at(&s, &[], -40.0), 0);
+        assert_eq!(anchor_at(&s, &[], 900.0), 3);
+        assert_eq!(anchor_at(&[], &[], 0.0), 0);
+        assert_eq!(plan(&[], 0.0..100.0, 0.0, &[], 0), Plan { pieces: vec![], more: false, cover: None });
+    }
+
+    #[test]
+    fn the_anchor_is_found_in_the_sheet_as_last_frame_laid_it_out() {
+        // Blocks 0 and 2 were measured out of the flow, counted as 10, and are 100 now.
+        let s = slots(&[Some(100.0), Some(100.0), Some(100.0), Some(100.0)]);
+        let floated = vec![(0, 10.0), (2, 10.0)];
+        // Last frame: 0..10, 10..110, 110..120, 120..220.
+        assert_eq!(anchor_at(&s, &floated, 5.0), 0);
+        assert_eq!(anchor_at(&s, &floated, 50.0), 1);
+        assert_eq!(anchor_at(&s, &floated, 115.0), 2);
+        assert_eq!(anchor_at(&s, &floated, 150.0), 3);
+        assert_eq!(settled_shift(&floated, &s, 3), 180.0);
+    }
+
+    #[test]
+    fn a_far_caret_about_to_be_revealed_has_a_screen_drawn_around_it() {
+        let s = slots(&[Some(100.0); 40]);
+        let drawn = |far: f32| -> Vec<usize> {
+            plan_from(&s, 0.0..150.0, 0.0, &[30], far, 0, false).pieces.iter().filter_map(|p| if let Piece::Draw(i) = p { Some(*i) } else { None }).collect()
+        };
+        // Blocks that touch a window's edge count as in it.
+        assert_eq!(drawn(0.0), vec![0, 1, 29, 30, 31]);
+        // A screen of 300 either way of block 30 (3000..3100).
+        assert_eq!(drawn(300.0), (26..=34).fold(vec![0, 1], |mut v, i| { v.push(i); v }));
+        // Its room starts at the first of them.
+        assert_eq!(plan_from(&s, 0.0..150.0, 0.0, &[30], 300.0, 0, false).cover, Some(26));
+        // A room that reaches the first block leaves nothing out above it.
+        assert_eq!(plan_from(&s, 3000.0..3150.0, 0.0, &[1], 300.0, 0, false).cover, None);
+        // A caret already within the view's room keeps the usual room.
+        let near = plan_from(&s, 0.0..150.0, 100.0, &[2], 300.0, 0, false);
+        assert!(!near.pieces.contains(&Piece::Draw(5)));
+        assert_eq!(near.cover, None);
     }
 
     #[test]

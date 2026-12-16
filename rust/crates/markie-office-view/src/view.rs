@@ -48,6 +48,9 @@ mod frame_tests;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "sheet_tests.rs"]
 mod sheet_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "page_tests.rs"]
+mod page_tests;
 
 /// Page layout or one continuous sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

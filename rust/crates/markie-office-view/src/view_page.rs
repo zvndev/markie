@@ -587,22 +587,8 @@ impl WordView {
             regions.push(h_flex().w_full().map(|d| if separator { d.items_stretch() } else { d.items_start() }).children(column_elements).into_any_element());
         }
         let story = |footer: bool| -> Option<AnyElement> {
-            let section = section?;
-            let set = if footer { &section.footers } else { &section.headers };
-            let index = if page.first && section.title_page {
-                set.first
-            } else if doc.pages.even_and_odd && page.number.is_multiple_of(2) {
-                set.even
-            } else {
-                set.default
-            }?;
-            let story = doc.pages.stories.get(index)?;
-            let values = |field: PageField| match field {
-                PageField::Page => format_page_number(page.number, section.number_format.as_deref()),
-                PageField::NumPages => plan.pages.len().to_string(),
-                PageField::SectionPages => plan.section_pages.get(page.section).copied().unwrap_or(0).to_string(),
-            };
-            Some(self.story_element(story, &values, colors))
+            let story = doc.pages.stories.get(page_story(doc, page, footer)?)?;
+            Some(self.story_element(story, &|field| field_text(doc, plan, page, field), colors))
         };
         let header = story(false);
         let footer = story(true);
@@ -666,22 +652,7 @@ impl WordView {
 
     /// A header's or footer's blocks, display only, with its page fields' values.
     fn story_element(&self, story: &Story, values: &dyn Fn(PageField) -> String, colors: &PageColors) -> AnyElement {
-        let mut shown: HashMap<String, Paragraph> = HashMap::with_capacity(story.paragraphs.len());
-        for paragraph in &story.paragraphs {
-            let mut paragraph = paragraph.clone();
-            let mut changed = false;
-            for run in &mut paragraph.runs {
-                if let Some((_, field)) = story.fields.iter().find(|(id, _)| *id == run.id) {
-                    run.text = values(*field);
-                    changed = true;
-                }
-            }
-            if changed {
-                paragraph.text = paragraph.runs.iter().map(|r| r.text.as_str()).collect();
-            }
-            shown.insert(paragraph.id.clone(), paragraph);
-        }
-        let shown = Rc::new(shown);
+        let shown = Rc::new(shown_story(story, values));
         *self.story.borrow_mut() = Some(shown.clone());
         // Display only: never on the page for clicks, carets or the input method.
         let was = self.measuring.replace(true);
@@ -745,6 +716,55 @@ impl WordView {
             .child(mark.text.clone())
             .into_any_element()
     }
+}
+
+/// The header or footer a page shows: its section's first-page one on the
+/// section's first page when it has a title page, an even page's when the
+/// document has odd and even ones, else the default. `None` is none at all.
+pub(super) fn page_story(doc: &RichDocument, page: &pages::Page, footer: bool) -> Option<usize> {
+    let section = doc.pages.sections.get(page.section)?;
+    let set = if footer { &section.footers } else { &section.headers };
+    if page.first && section.title_page {
+        set.first
+    } else if doc.pages.even_and_odd && page.number.is_multiple_of(2) {
+        set.even
+    } else {
+        set.default
+    }
+}
+
+/// A page field's text on `page`: its number, the document's page count or
+/// its section's, each in its section's number format as LibreOffice shows
+/// them (an appendix numbered i, ii reads "page i of ii").
+pub(super) fn field_text(doc: &RichDocument, plan: &Plan, page: &pages::Page, field: PageField) -> String {
+    let format = doc.pages.sections.get(page.section).and_then(|s| s.number_format.as_deref());
+    let value = match field {
+        PageField::Page => page.number,
+        PageField::NumPages => plan.pages.len() as u32,
+        PageField::SectionPages => plan.section_pages.get(page.section).copied().unwrap_or(0) as u32,
+    };
+    format_page_number(value, format)
+}
+
+/// A header's or footer's paragraphs as a page shows them: each page field's
+/// run holds its value there.
+pub(super) fn shown_story(story: &Story, values: &dyn Fn(PageField) -> String) -> HashMap<String, Paragraph> {
+    let mut shown = HashMap::with_capacity(story.paragraphs.len());
+    for paragraph in &story.paragraphs {
+        let mut paragraph = paragraph.clone();
+        let mut changed = false;
+        for run in &mut paragraph.runs {
+            if let Some((_, field)) = story.fields.iter().find(|(id, _)| *id == run.id) {
+                run.text = values(*field);
+                changed = true;
+            }
+        }
+        if changed {
+            paragraph.text = paragraph.runs.iter().map(|r| r.text.as_str()).collect();
+        }
+        shown.insert(paragraph.id.clone(), paragraph);
+    }
+    shown
 }
 
 /// Reports a table row's bottom to the block's probe as it is laid out.

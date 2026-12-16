@@ -200,3 +200,15 @@ fn draws_a_text_box_once_and_keeps_it_read_only() {
     assert!(!d.can_edit);
     assert_eq!(export(&d), bytes);
 }
+
+#[test]
+fn a_table_styles_header_row_and_first_column_do_not_cancel_bold() {
+    // Grid Table 4 sets bold in its header row, first column and total row; a corner cell is in two.
+    let (d, _) = corpus("11-table-styles.docx");
+    let bold = |text: &str| run(&d, text).resolved_style.as_ref().and_then(|s| s.bold);
+    assert_eq!(bold("Lane"), Some(true));
+    assert_eq!(bold("Stalls"), Some(true));
+    assert_eq!(bold("North"), Some(true));
+    assert_eq!(bold("Total"), Some(true));
+    assert_eq!(bold("14"), None);
+}

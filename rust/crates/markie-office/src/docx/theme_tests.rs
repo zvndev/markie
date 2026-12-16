@@ -54,13 +54,28 @@ fn uses_hsl_transforms_exact_hex_and_tint_precedence() {
 }
 #[test]
 fn keeps_language_and_script_sensitive_themes_unresolved_but_allows_literals() {
-    let lang = state_with("", r#"<w:themeFontLang w:val="en-US"/>"#, "");
-    assert_eq!(resolved(&lang, r#"<w:rFonts w:asciiTheme="majorAscii"/>"#).font_family, None);
+    for language in ["ja-JP", "ar-SA", "vi-VN"] {
+        let lang = state_with("", &format!(r#"<w:themeFontLang w:val="{language}"/>"#), "");
+        assert_eq!(resolved(&lang, r#"<w:rFonts w:asciiTheme="majorAscii"/>"#).font_family, None, "{language}");
+    }
+    let lang = state_with("", r#"<w:themeFontLang w:val="ja-JP"/>"#, "");
     for content in ["<w:cs/>", "<w:rtl/>", r#"<w:rFonts w:hint="eastAsia" w:asciiTheme="majorAscii"/>"#] {
         assert_eq!(resolved(&state(), &format!(r#"<w:rFonts w:asciiTheme="majorAscii"/>{content}"#)).font_family, None, "{content}");
     }
     assert_eq!(resolved_text(&state(), r#"<w:rFonts w:asciiTheme="majorAscii"/>"#, "日本語").font_family, None);
     assert_eq!(resolved(&lang, r#"<w:rFonts w:ascii="Courier New"/>"#).font_family.as_deref(), Some("Courier New"));
+}
+#[test]
+fn resolves_latin_theme_fonts_for_latin_script_languages() {
+    // Word writes `en-US` (often with East Asian and bidi languages) into nearly every file.
+    for settings in [r#"<w:themeFontLang w:val="en-US"/>"#, r#"<w:themeFontLang w:val="en-US" w:eastAsia="zh-CN" w:bidi="ar-SA"/>"#, r#"<w:themeFontLang w:val="fr-FR"/>"#, r#"<w:themeFontLang w:eastAsia="ja-JP"/>"#] {
+        let lang = state_with("", settings, "");
+        assert_eq!(resolved(&lang, r#"<w:rFonts w:asciiTheme="majorAscii"/>"#).font_family.as_deref(), Some("Georgia"), "{settings}");
+        assert_eq!(resolved(&lang, r#"<w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"/>"#).font_family.as_deref(), Some("Arial"), "{settings}");
+        assert_eq!(resolved_text(&lang, r#"<w:rFonts w:asciiTheme="minorAscii"/>"#, "日本語").font_family, None, "{settings}");
+    }
+    let twice = state_with("", r#"<w:themeFontLang w:val="en-US"/><w:themeFontLang w:val="en-US"/>"#, "");
+    assert_eq!(resolved(&twice, r#"<w:rFonts w:asciiTheme="majorAscii"/>"#).font_family, None);
 }
 #[test]
 fn resolves_per_layer_pairs_without_reviving_masked_values() {

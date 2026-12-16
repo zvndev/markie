@@ -82,7 +82,7 @@ As of 2026-11-21. For what is open now, see [AUDIT-OFFICE-PLATFORM.md](AUDIT-OFF
 
 ## The Word page view
 
-`markie-office-view` draws Office documents natively in GPUI and edits them only through the engine. `markie-app` opens DOCX, RTF, ODT and DOC with it. The app changes are one new module, `workspace/office.rs`, plus routing lines in `workspace.rs` and menu lines in `main.rs`.
+`markie-office-view` draws Office documents natively in GPUI and edits them only through the engine. How close Word files come to Word, and what is left, is in [WORD-FIDELITY.md](WORD-FIDELITY.md). `markie-app` opens DOCX, RTF, ODT and DOC with it. The app changes are one new module, `workspace/office.rs`, plus routing lines in `workspace.rs` and menu lines in `main.rs`.
 
 ### What works
 
@@ -90,9 +90,9 @@ Display:
 
 - Pages at the document's paper size, orientation and margins, at 96 pixels per inch like Electron. Blocks are measured after layout and placed on pages; the second frame settles the page breaks.
 - Continuous view, one sheet up to 960 px wide. Outline view, a heading list beside the page that jumps to a heading.
-- Runs with bold, italic, underline, color, font family and size. Word's resolved styles win; headings fall back to fixed sizes when a file has no styles.
-- Paragraph alignment, spacing before and after, line spacing, bullet and numbered lists with levels.
-- Tables, with editable cells. Columns share the table width the way Chromium's automatic table layout does: each column's widest unwrapped text plus padding, at least 60 px, scaled to fit (`layout::column_fractions`).
+- Runs with bold, italic, underline, color, font family and size. Word's resolved styles and theme fonts win; headings fall back to fixed sizes when a file has no styles. Word files also draw strike, highlight and run shading, super and subscript, raised text, caps, small caps and hidden text, all display only.
+- Paragraph alignment, spacing before and after, line spacing, bullet and numbered lists with levels. Word files follow Word's line rule (each font's own single line), its indents, borders, shading and tab stops, and draw list markers in the list's own format.
+- Tables, with editable cells. Word files use their grid widths, cell margins, merges, and borders and shading from table styles (`view_word.rs`). RTF and ODT columns share the table width the way Chromium's automatic table layout does: each column's widest unwrapped text plus padding, at least 60 px, scaled to fit (`layout::column_fractions`).
 - PNG and JPEG pictures from the package bytes, drawn as Electron's picture button: a 1 px border and 10 px margins that collapse with the paragraph above and the block below.
 - Links in the link color, opened with Cmd-click, or a plain click when the file is read-only.
 - Explicit page breaks show Electron's dashed "Page break" rule. As in Chromium, the rule keeps an empty line on its open side: above it when the break opens the paragraph, below it when the break ends it.
@@ -119,7 +119,7 @@ Saving:
 
 ### Tests
 
-`cargo test -p markie-office-view` runs 57 tests. They cover:
+`cargo test -p markie-office-view` runs 79 tests. They cover:
 
 - UTF-8 and UTF-16 caret mapping, surrogate pairs, grapheme steps, word moves and marked-text splicing.
 - Typing, Backspace and Delete over graphemes, splits, joins, cross-paragraph replacement, multi-line paste, and RTF and ODT editing with a save and reopen.
@@ -127,7 +127,7 @@ Saving:
 - Undo, redo and the dirty state, the original-bytes guarantee for untouched and reverted files, and read-only hosts.
 - Menu availability for DOCX and RTF, pagination, run and paragraph looks, and color adaptation.
 
-`cargo test -p markie-office -p markie-office-view -p markie-app` runs 455 tests, all passing.
+`cargo test -p markie-office -p markie-office-view -p markie-app` runs 898 tests, all passing (3 ignored).
 
 ### Checks in the running app
 
@@ -150,7 +150,7 @@ Run against copies in a scratch folder with `MARKIE_RS_DATA_DIR` set. No origina
 - **Live IME is not verified.** The composition path is unit tested for its offsets, but no Japanese or Chinese input source was switched on for a live check, to avoid changing Kirby's input settings.
 - **Picture insert was not driven through the file dialog.** The insert path is unit tested with real PNG bytes.
 - **No autosave, drafts or version history for Office files.** Unsaved Office edits are saved when another document is opened, as text documents are.
-- **Strikethrough stays disabled.** The engine has no strike property. Soft line breaks and tabs are refused, as in Electron.
+- **Strikethrough stays disabled as a command.** Word files draw their strike, and their tabs at the file's stops, but the engine cannot set either yet. Typing a soft line break or a tab is refused, as in Electron.
 - **Find and replace is not ported.** Electron's Word find tool is a stub too.
 - **The margin and wide pages scroll sideways** when the window is narrow. The Library panel takes 300 px.
 - **Paper follows the theme, as in Electron** (Kirby's decision). White paper is under View > Word Layout > Light Paper.

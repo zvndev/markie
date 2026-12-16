@@ -245,6 +245,30 @@ Headless tests (`sheet_tests.rs`) check that the view holds still while estimate
 
 Editing is unchanged. Pages are display only: no edit path reads them, and every corpus file still saves its original bytes. Print and PDF export (`markie_export::office_pdf`) still lay the document out themselves, unchanged.
 
+#### Before and after, lane P
+
+Drawn on the iPad simulator at 75%. Before is `rust/ipad` with lanes M, Q and R merged; after is this lane. The picture harness stitches a long sheet's screens into one, but not a run of pages, so the pictures for 40 to 43 show LibreOffice's pages in rows, then Markie's screens one by one as the harness scrolls down the document, then the first screen of the one long sheet Markie drew before.
+
+Footnotes at the foot of their page, and endnotes after the body (P7):
+
+![34-footnotes-endnotes](word-fidelity/phase2-p/34-footnotes-endnotes.png)
+
+Keep rules and a table's repeated header row (P1):
+
+![40-pages-keep-rules](word-fidelity/phase2-p/40-pages-keep-rules.png)
+
+First, odd and even headers and footers, with page numbers and an appendix numbered from i (P2):
+
+![41-headers-odd-even](word-fidelity/phase2-p/41-headers-odd-even.png)
+
+A landscape section between portrait ones, then three columns with a line between them (P3):
+
+![42-landscape-columns](word-fidelity/phase2-p/42-landscape-columns.png)
+
+A watermark, a double page border and a page color (P4, P5). Markie draws the watermark level, where Word and LibreOffice slant it:
+
+![43-watermark-border-color](word-fidelity/phase2-p/43-watermark-border-color.png)
+
 Left after lane P, and why:
 
 - **A footnote longer than the room left on its page** is not continued on the next page, as Word continues it: the line moves to the next page with its whole note, and a note taller than a page runs up over the body.

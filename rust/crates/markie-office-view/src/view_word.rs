@@ -22,8 +22,9 @@ enum Side {
 }
 
 fn edge_px(border: &Border, zoom: f32) -> Pixels {
-    // Word never draws a hairline thinner than a device pixel.
-    px((border.width_points as f32 * PX_PER_POINT * zoom).max(0.5))
+    // Word never draws a hairline thinner than a pixel, and GPUI drops edges
+    // thinner than one: Table Grid's half-point rules are 0.5 px at 75%.
+    px((border.width_points as f32 * PX_PER_POINT * zoom).max(1.0))
 }
 
 fn space_px(border: Option<&Border>, zoom: f32) -> Pixels {
@@ -201,5 +202,20 @@ impl WordView {
                 }))
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::edge_px;
+    use gpui_kit::px;
+    use markie_office::model::{Border, BorderStyle};
+
+    #[test]
+    fn a_hairline_border_is_at_least_a_pixel_wide() {
+        let half_point = Border { style: BorderStyle::Single, width_points: 0.5, space_points: 0.0, color: None };
+        assert_eq!(edge_px(&half_point, 0.75), px(1.));
+        let three_points = Border { width_points: 3.0, ..half_point };
+        assert_eq!(edge_px(&three_points, 1.0), px(4.));
     }
 }

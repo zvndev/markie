@@ -923,7 +923,7 @@ impl VaultPage {
             card(&p)
                 .p(px(14.))
                 .gap(px(10.))
-                .child(h_flex().gap(px(8.)).items_start().child(div().mt(px(1.)).text_color(p.muted).child(Icon::new(IconName::Lock).small())).child(div().flex_1().text_size(px(13.)).line_height(px(19.)).child(prompt.clone())))
+                .child(h_flex().gap(px(8.)).items_start().child(div().mt(px(1.)).text_color(p.muted).child(Icon::new(IconName::Lock).small())).child(div().flex_1().text_size(px(13.)).line_height(px(19.)).child(super::super::ui::device_words(prompt.clone()))))
                 .child(
                     h_flex()
                         .gap(px(8.))

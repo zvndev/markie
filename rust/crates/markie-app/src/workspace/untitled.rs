@@ -133,6 +133,10 @@ impl Workspace {
         if self.dirty {
             let _ = self.drafts.save(None, &text);
         }
+        // A new blank document takes the keyboard. One with text in it (the
+        // welcome, a copy) opens as `open_path` opens a file: on iPad without
+        // the keyboard unless a hardware one is connected.
+        let keys = text.is_empty() || self.opens_with_keyboard();
         if self.csv_table_active() {
             self.focus_csv(window, cx);
         } else if self.mode == Mode::Source {
@@ -140,6 +144,11 @@ impl Workspace {
         } else if self.rich_active() {
             self.load_rich(&text, cx);
             self.focus_rich(window, cx);
+        }
+        if keys {
+            self.open_with_keyboard(window);
+        } else {
+            self.open_without_keyboard(window);
         }
         window.set_window_title(&name);
         self.collab_on_open(cx);

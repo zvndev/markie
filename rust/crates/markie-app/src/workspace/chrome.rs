@@ -166,6 +166,20 @@ impl TitleBarInsets {
     }
 }
 
+/// iPad: the points at the foot of the window that a docked on-screen
+/// keyboard, or a hardware keyboard's shortcut bar, covers. The workspace and
+/// its dialogs lay out above it (lane K, ENG-9510). A floating or split
+/// keyboard covers nothing here (gpui_ios). Nothing on the Mac.
+#[cfg(not(target_os = "ios"))]
+pub(super) fn keyboard_inset(_window: &Window) -> f32 {
+    0.
+}
+
+#[cfg(target_os = "ios")]
+pub(super) fn keyboard_inset(window: &Window) -> f32 {
+    f32::from(window.insets().ime.bottom).max(0.)
+}
+
 /// The room between the left inset and the 16pt right margin.
 fn title_bar_content_width(viewport: f32, insets: TitleBarInsets) -> f32 {
     (viewport - insets.left - 16.).max(0.)

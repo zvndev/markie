@@ -269,7 +269,7 @@ impl Workspace {
             .when(at_top, |el| el.bg(selected_bg).font_weight(FontWeight::MEDIUM))
             .when(!at_top, |el| el.hover(|st| st.bg(hover_bg)))
             .child(div().flex_none().text_color(if at_top { p.blue } else { p.muted }).child(Icon::new(if view.top_label == "Home" { IconName::House } else { IconName::Laptop }).xsmall()))
-            .child(div().flex_1().min_w_0().truncate().child(view.top_label.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(device_words(view.top_label.clone())))
             .child(div().flex_none().text_size(px(11.)).text_color(p.muted).child(group_thousands(view.top_count)))
             .on_click(cx.listener(|this, _, _, cx| this.browse_select(None, cx)));
         let rows = view.clone();
@@ -378,7 +378,7 @@ impl Workspace {
                         let fg = p.foreground;
                         el.text_color(p.muted).cursor_pointer().hover(move |st| st.bg(p.fg(0.06)).text_color(fg)).on_click(cx.listener(move |this, _, _, cx| this.browse_select(path.clone(), cx)))
                     })
-                    .child(crumb.label),
+                    .child(device_words(crumb.label)),
             );
         }
         let bar = h_flex()
@@ -392,7 +392,7 @@ impl Workspace {
             .child(trail)
             .child(div().flex_none().text_size(px(12.)).text_color(p.muted).child(pane_summary(&view)));
 
-        let folder_name = view.crumbs.last().map(|c| c.label.clone()).unwrap_or_default();
+        let folder_name = device_words(view.crumbs.last().map(|c| c.label.clone()).unwrap_or_default());
         let body: AnyElement = if view.pane.is_empty() {
             let somewhere = view.selected.is_some();
             let (title, hint_text) = if typed {

@@ -12,6 +12,9 @@ mod selection_support;
 // Markie patch (lane H): the pinch's scale steps, platform-free so its tests run on the host.
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod pinch_support;
+// Markie patch (lane K): the keyboard's room in a window, platform-free so its tests run on the host.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod keyboard_support;
 
 #[cfg(target_os = "ios")]
 pub mod ios;

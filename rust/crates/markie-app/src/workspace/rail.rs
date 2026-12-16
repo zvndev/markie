@@ -1454,7 +1454,7 @@ impl Workspace {
                     } else {
                         "Nothing in the cloud yet"
                     }))
-                    .child(div().max_w(px(420.)).text_center().text_size(px(12.)).text_color(p.muted).child(body))
+                    .child(div().max_w(px(420.)).text_center().text_size(px(12.)).text_color(p.muted).child(super::ui::device_words(body)))
                     .into_any_element()
             })
             .into_any_element()

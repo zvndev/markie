@@ -150,6 +150,25 @@ pub struct ParagraphLook {
     /// Shares a bordered or shaded box with the paragraph above or below.
     pub joins_previous: bool,
     pub joins_next: bool,
+    /// Lines follow Word's rule: each font's own single line times the multiple.
+    pub word_lines: bool,
+}
+
+/// Word's single line as a multiple of the font size: the font's Windows
+/// ascent and descent plus its external leading, measured from Microsoft's
+/// fonts (docs/rust-port/WORD-FIDELITY.md). Keyed by the name in the file,
+/// so a stand-in keeps the line of the font it replaces.
+pub fn word_single_line(family: &str) -> Option<f32> {
+    let name = family.trim().to_ascii_lowercase();
+    Some(match name.as_str() {
+        n if n == "aptos" || n.starts_with("aptos ") => 1.2847,
+        "calibri" | "calibri light" => 1.2207,
+        "cambria" => 1.1724,
+        "arial" | "times new roman" => 1.1499,
+        "courier new" => 1.1328,
+        "georgia" => 1.1362,
+        _ => return None,
+    })
 }
 
 /// Word's default tab stops, half an inch apart: a list marker with no
@@ -200,11 +219,13 @@ pub fn paragraph_look(paragraph: &Paragraph) -> ParagraphLook {
         first_line_px = if hanging >= 9.0 * PX_PER_POINT { 0.0 } else { first_line_px + DEFAULT_TAB_POINTS * PX_PER_POINT };
     }
     let marker_look = display.marker.as_ref();
+    // Word's own defaults where a Word file sets nothing: single lines, no space after.
+    let (default_after, default_multiple) = if display.word_defaults { (0.0, 1.0) } else { (DEFAULT_AFTER_POINTS, DEFAULT_LINE_MULTIPLE) };
     ParagraphLook {
         alignment,
         before_points: if display.drop_before { 0.0 } else { paragraph.spacing_before_points.unwrap_or(0.0) },
-        after_points: if display.drop_after { 0.0 } else { paragraph.spacing_after_points.unwrap_or(DEFAULT_AFTER_POINTS) },
-        line_multiple: paragraph.line_spacing_multiple.filter(|m| *m > 0.0).unwrap_or(DEFAULT_LINE_MULTIPLE),
+        after_points: if display.drop_after { 0.0 } else { paragraph.spacing_after_points.unwrap_or(default_after) },
+        line_multiple: paragraph.line_spacing_multiple.filter(|m| *m > 0.0).unwrap_or(default_multiple),
         indent_px,
         indent_right_px,
         first_line_px,
@@ -219,6 +240,7 @@ pub fn paragraph_look(paragraph: &Paragraph) -> ParagraphLook {
         line: display.line,
         joins_previous: display.joins_previous,
         joins_next: display.joins_next,
+        word_lines: display.word_defaults,
     }
 }
 
@@ -485,6 +507,21 @@ mod tests {
         // A numbering format of none draws no marker.
         p.display.marker = Some(ListMarker { text: String::new(), font_family: None, bold: None, color: None, size_points: None });
         assert!(paragraph_look(&p).marker.is_none());
+    }
+
+    #[test]
+    fn word_files_take_words_defaults_and_line_heights() {
+        let mut p = paragraph(None);
+        p.display.word_defaults = true;
+        let look = paragraph_look(&p);
+        assert_eq!((look.after_points, look.line_multiple, look.word_lines), (0.0, 1.0, true));
+        // RTF, ODT and bare packages keep the page view's own defaults.
+        let look = paragraph_look(&paragraph(None));
+        assert_eq!((look.after_points, look.line_multiple, look.word_lines), (DEFAULT_AFTER_POINTS, DEFAULT_LINE_MULTIPLE, false));
+        // Calibri 11 pt at Word's 1.08 is a 14.5 pt line, not CSS's 11.9 pt.
+        assert!((11.0 * word_single_line("Calibri").unwrap() * 1.08 - 14.5).abs() < 0.05);
+        assert_eq!(word_single_line(" Aptos Display "), word_single_line("Aptos"));
+        assert_eq!(word_single_line("Brand Sans"), None);
     }
 
     #[test]

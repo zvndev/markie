@@ -19,7 +19,7 @@ use gpui_kit::component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use markie_office::model::{Block, Format, ImageType, Paragraph, TextPosition};
+use markie_office::model::{Block, Format, ImageType, LineRule, Paragraph, TextPosition};
 use markie_office::rich_document::rich_image_bytes;
 
 use crate::actions::{self, CONTEXT, WordCopy, WordCut, WordFind, WordPaste, WordRedo, WordSelectAll, WordUndo};
@@ -28,7 +28,7 @@ use crate::commands::{available_commands, menu_commands, run_command};
 use crate::editor::{Common, Outcome, Tool, WordEditor};
 use crate::icons;
 use markie_office::model::RunFormat;
-use crate::flow::{FlowAlign, FlowLayout, FlowRun, FlowText};
+use crate::flow::{FlowAlign, FlowLayout, FlowLine, FlowRun, FlowText};
 use crate::layout::{self, Alignment, BreakHint, DEFAULT_FONT, PX_PER_POINT};
 use crate::text;
 
@@ -717,20 +717,21 @@ impl WordView {
                 let points = look.as_ref().map_or(layout::DEFAULT_SIZE_POINTS, |l| l.size_points);
                 let rise = px(look.as_ref().map_or(0.0, |l| l.rise_points) as f32 * PX_PER_POINT * self.zoom);
                 let size = px(points as f32 * PX_PER_POINT * self.zoom);
+                let line_factor = look.as_ref().and_then(|l| l.font_family.as_deref()).and_then(layout::word_single_line);
                 if look.as_ref().is_some_and(|l| l.hidden) {
                     // Word does not draw hidden text; it keeps its bytes for the caret.
                     let run = TextRun { color: transparent_black(), background_color: None, underline: None, strikethrough: None, ..self.text_run(to - from, look.as_ref(), marked, false, colors) };
-                    out.push(FlowRun { run, size: px(0.1), rise });
+                    out.push(FlowRun { run, size: px(0.1), rise, line_factor: None });
                     continue;
                 }
                 if look.as_ref().is_some_and(|l| l.small_caps) {
                     // Lowercase letters draw as smaller capitals.
                     for (a, b, lower) in text::case_spans(&display[from..to]) {
                         let size = if lower { size * layout::SMALL_CAPS_SCALE as f32 } else { size };
-                        out.push(FlowRun { run: self.text_run(b - a, look.as_ref(), marked, selected, colors), size, rise });
+                        out.push(FlowRun { run: self.text_run(b - a, look.as_ref(), marked, selected, colors), size, rise, line_factor });
                     }
                 } else {
-                    out.push(FlowRun { run: self.text_run(to - from, look.as_ref(), marked, selected, colors), size, rise });
+                    out.push(FlowRun { run: self.text_run(to - from, look.as_ref(), marked, selected, colors), size, rise, line_factor });
                 }
                 if look.as_ref().is_some_and(|l| l.caps || l.small_caps) {
                     let upper = text::upper_same_length(&display[from..to]);
@@ -821,9 +822,35 @@ impl WordView {
         let multiple = look.line_multiple as f32;
         let line_height = size * multiple;
         let strut = TextRun { len: 1, font: font(DEFAULT_FONT), color: colors.text, background_color: None, underline: None, strikethrough: None };
-        let flow = FlowText::new(display, runs, flow_align(look.alignment), multiple, strut, size).first_line(px(look.first_line_px * zoom));
+        let mut flow = FlowText::new(display, runs, flow_align(look.alignment), multiple, strut, size).first_line(px(look.first_line_px * zoom));
+        let mut size = size;
+        let mut line_height = line_height;
+        if look.word_lines {
+            // Word has no strut of its own: an empty line is as tall as the paragraph mark's font.
+            let mark = paragraph.runs.first().map(|r| layout::run_look(r, paragraph));
+            size = px(layout::paragraph_size_points(paragraph) as f32 * PX_PER_POINT * zoom);
+            let name = mark.as_ref().and_then(|m| m.font_family.clone());
+            let family: SharedString = name
+                .as_deref()
+                .and_then(|n| markie_core::fonts::office_native_family(n, self.embedded_fonts.get(&n.trim().to_lowercase()).map(String::as_str)))
+                .unwrap_or_else(|| DEFAULT_FONT.to_string())
+                .into();
+            let factor = name.as_deref().and_then(layout::word_single_line);
+            let rule = match look.line {
+                Some(LineRule::Exact(points)) => FlowLine::Exact(px(points as f32 * PX_PER_POINT * zoom)),
+                Some(LineRule::AtLeast(points)) => FlowLine::AtLeast(px(points as f32 * PX_PER_POINT * zoom)),
+                None => FlowLine::Word(multiple),
+            };
+            line_height = match rule {
+                FlowLine::Exact(h) => h,
+                _ => size * factor.unwrap_or(1.2) * multiple,
+            };
+            flow = flow.strut(TextRun { len: 1, font: font(family), color: colors.text, background_color: None, underline: None, strikethrough: None }, size).line(rule, factor);
+        }
         self.building.borrow_mut().insert(paragraph.id.clone(), Painted { layout: flow.layout().clone() });
-        let before = (px(look.before_points as f32 * PX_PER_POINT * zoom) - collapse).max(px(0.));
+        // Word adds a paragraph's space before to the space after the one above; CSS collapses them.
+        let before = px(look.before_points as f32 * PX_PER_POINT * zoom);
+        let before = if look.word_lines { before } else { (before - collapse).max(px(0.)) };
         let after = px(look.after_points as f32 * PX_PER_POINT * zoom);
         let indent = px(look.indent_px * zoom);
         let right = px(look.indent_right_px * zoom);
@@ -831,7 +858,7 @@ impl WordView {
         let text = div()
             .w_full()
             .relative()
-            .min_h(size * 1.4)
+            .when(!look.word_lines, |d| d.min_h(size * 1.4))
             .when_some(marker, |d, marker| d.child(div().absolute().top_0().left(px(look.marker_x_px * zoom)).child(marker)))
             .child(flow);
         let content = |d: Div| {

@@ -27,6 +27,33 @@ pub struct FlowRun {
     pub size: Pixels,
     /// How far the baseline is raised (superscript, `w:position`); negative lowers it.
     pub rise: Pixels,
+    /// The font's single line as a multiple of its size, as Word measures it;
+    /// `None` uses the shaped ascent and descent.
+    pub line_factor: Option<f32>,
+}
+
+/// How tall a line is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FlowLine {
+    /// CSS: the size times a multiple (the Electron page view, RTF and ODT).
+    Css(f32),
+    /// Word's auto rule: the font's own single line times a multiple.
+    Word(f32),
+    /// Word's exact rule: every line this tall.
+    Exact(Pixels),
+    /// Word's at-least rule: the single line, but no shorter than this.
+    AtLeast(Pixels),
+}
+
+impl FlowLine {
+    fn height(self, size: Pixels, natural: Pixels) -> Pixels {
+        match self {
+            FlowLine::Css(multiple) => size * multiple,
+            FlowLine::Word(multiple) => natural * multiple,
+            FlowLine::Exact(height) => height,
+            FlowLine::AtLeast(height) => natural.max(height),
+        }
+    }
 }
 
 struct Piece {
@@ -81,7 +108,8 @@ struct Spec {
     text: SharedString,
     runs: Vec<FlowRun>,
     align: FlowAlign,
-    multiple: f32,
+    line: FlowLine,
+    strut_factor: Option<f32>,
     /// The paragraph's own font and size: the strut every line is at least as tall as.
     strut: TextRun,
     strut_size: Pixels,
@@ -99,9 +127,10 @@ fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
         // Consecutive runs of one size and baseline shape together.
         let size = spec.runs[i].size;
         let rise = spec.runs[i].rise;
+        let factor = spec.runs[i].line_factor;
         let mut runs = Vec::new();
         let mut end = at;
-        while i < spec.runs.len() && spec.runs[i].size == size && spec.runs[i].rise == rise {
+        while i < spec.runs.len() && spec.runs[i].size == size && spec.runs[i].rise == rise && spec.runs[i].line_factor == factor {
             let len = spec.runs[i].run.len.min(text.len() - end);
             if len > 0 {
                 runs.push(TextRun { len, ..spec.runs[i].run.clone() });
@@ -116,7 +145,8 @@ fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
         // Newlines are forced breaks; they shape as a space of the same byte length.
         let shaped_text: SharedString = if piece.contains('\n') { piece.replace('\n', " ").into() } else { SharedString::from(piece.to_string()) };
         let mut rest = system.shape_line(shaped_text, size, &runs, None);
-        let line_height = size * spec.multiple;
+        let natural = factor.map_or(rest.ascent + rest.descent, |f| size * f);
+        let line_height = spec.line.height(size, natural);
         let mut from = 0;
         let mut j = 0;
         while j < piece.len() {
@@ -163,7 +193,8 @@ fn split_token(token: Token, room: Pixels, text: &str) -> (Token, Token) {
 fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
     let text = spec.text.as_ref();
     let strut = window.text_system().shape_line(" ".into(), spec.strut_size, &[TextRun { len: 1, ..spec.strut.clone() }], None);
-    let strut_height = spec.strut_size * spec.multiple;
+    let strut_natural = spec.strut_factor.map_or(strut.ascent + strut.descent, |f| spec.strut_size * f);
+    let strut_height = spec.line.height(spec.strut_size, strut_natural);
     let strut_half = (strut_height - (strut.ascent + strut.descent)) / 2.0;
     let (strut_above, strut_below) = (strut_half + strut.ascent, strut_half + strut.descent);
 
@@ -357,8 +388,26 @@ pub struct FlowText {
 
 impl FlowText {
     pub fn new(text: impl Into<SharedString>, runs: Vec<FlowRun>, align: FlowAlign, multiple: f32, strut: TextRun, strut_size: Pixels) -> Self {
-        let spec = Spec { text: text.into(), runs, align, multiple, strut, strut_size, first_line: px(0.) };
+        let spec = Spec { text: text.into(), runs, align, line: FlowLine::Css(multiple), strut_factor: None, strut, strut_size, first_line: px(0.) };
         Self { spec: Rc::new(spec), layout: FlowLayout::default() }
+    }
+
+    /// The font and size every line is at least as tall as.
+    pub fn strut(mut self, strut: TextRun, size: Pixels) -> Self {
+        if let Some(spec) = Rc::get_mut(&mut self.spec) {
+            spec.strut = strut;
+            spec.strut_size = size;
+        }
+        self
+    }
+
+    /// Lay lines out by a Word line rule; the strut's single line is `strut_factor` times its size.
+    pub fn line(mut self, line: FlowLine, strut_factor: Option<f32>) -> Self {
+        if let Some(spec) = Rc::get_mut(&mut self.spec) {
+            spec.line = line;
+            spec.strut_factor = strut_factor;
+        }
+        self
     }
 
     /// Start the first line further in (positive) or further out (negative, a hanging indent).

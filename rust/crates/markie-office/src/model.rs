@@ -173,6 +173,9 @@ pub struct ParagraphDisplay {
     /// Neighbors with the same borders and shading share one box.
     pub joins_previous: bool,
     pub joins_next: bool,
+    /// Word's own defaults apply where nothing is set: single lines and no
+    /// space after, rather than the page view's 1.4 lines and 8 pt.
+    pub word_defaults: bool,
 }
 
 /// How Word draws a table cell (DOCX only). Display only.

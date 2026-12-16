@@ -211,7 +211,7 @@ pub(crate) fn run_display(resolver: &StyleResolver, table: &[&XmlElement], parag
 /// Paragraph looks from property layers, lowest first: document defaults,
 /// table style, paragraph style chain, list level, direct formatting.
 pub(crate) fn paragraph_display(layers: &[&XmlElement], theme: &ThemeResolver) -> ParagraphDisplay {
-    let mut out = ParagraphDisplay::default();
+    let mut out = ParagraphDisplay { word_defaults: true, ..Default::default() };
     let (mut left, mut right, mut first): (Option<f64>, Option<f64>, Option<f64>) = (None, None, None);
     let mut borders = Borders::default();
     for layer in layers {

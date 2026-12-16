@@ -202,3 +202,29 @@ fn frame_cost() {
         }
     }
 }
+
+/// The frames after zoom steps at the end of a long document, where every
+/// block above the view is laid out again (sheet.rs `plan_from`).
+#[::core::prelude::v1::test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn zoom_cost() {
+    let bytes = fixture(500);
+    let mut app = test_app();
+    let mut window = open_view(&mut app, &bytes, size(px(1180.), px(820.)));
+    for _ in 0..200 {
+        draw(&mut app, &window);
+    }
+    window.update(|v, window, cx| {
+        v.editor.move_to_document_edge(true, false);
+        v.edited(window, cx);
+    });
+    draw(&mut app, &window);
+    draw(&mut app, &window);
+    for zoom in [1.25, 1.0, 1.25, 0.9, 1.0] {
+        window.update(|view, _, _| view.set_zoom(zoom));
+        let first = ms(draw(&mut app, &window));
+        let next = ms(draw(&mut app, &window));
+        let third = ms(draw(&mut app, &window));
+        println!("zoom {zoom}: first frame {first:.1} ms, then {next:.1} ms, {third:.1} ms");
+    }
+}

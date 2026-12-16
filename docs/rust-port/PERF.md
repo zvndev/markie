@@ -2,6 +2,72 @@
 
 Date: 2026-11-22. Goal set by Kirby on 2026-11-21: Markie RS must be much faster than Electron Markie (0.9.7). "Much faster" means at least 2x on launch and open, and no worse anywhere.
 
+## Word documents (ENG-9512)
+
+Date: 2026-12-15, branch `rs/word-view-speed`. The Word view used to clone the document and build every block of it on every frame, so a frame cost grew with the document. It now builds only the blocks near the screen.
+
+### Summary
+
+- **A scroll frame costs 1.2 to 1.5 ms at 50 pages and at 500**, in a Mac window and in an iPad-sized one. Before, it cost 42 ms at 50 pages and 460 ms at 500 in the Mac window.
+- **A key costs 2 to 3 ms**, down from 82 ms at 50 pages and 957 ms at 500.
+- **Opening is faster**: 44 ms instead of 112 ms at 50 pages, and 331 ms instead of 1,261 ms at 500. Most of what is left is reading the .docx.
+- **What stays as slow as before**: the first frame after a zoom step or a switch between Page and Continuous view. To land on the same text as before, it lays out every block above the view again. At the end of the 500-page document that one frame costs 371 to 462 ms, about what every frame cost before. The frame after it costs 34 to 56 ms, then 2 to 8 ms.
+- **What is new**: after opening, the view measures the rest of the document 48 blocks a frame, at 5 to 6 ms a frame. That takes 11 frames at 50 pages and 88 at 500, about 1.5 s. The view holds still meanwhile, but the scrollbar's thumb settles as estimates become heights.
+
+### Results
+
+Medians of 3 runs of the old view and 4 of the new, run in turns. All times are ms. The Mac window is 1440 by 900; the iPad-sized one is 1180 by 820, the parity audit's simulator window. A scroll frame is one of 180 frames in three fast swipes. A key is testHPerf's: ⇧↓ ten times, ⌘A, ←, ⌘↓, each with the frame it paints.
+
+| Window | Document | Open: before | After | Scroll frame: before | After | Key: before | After |
+|---|---|---|---|---|---|---|---|
+| Mac | 50 pages | 112 | 44 | 42.2 | 1.45 | 82.0 | 2.50 |
+| Mac | 500 pages | 1,261 | 331 | 457 | 1.36 | 957 | 3.09 |
+| iPad-sized | 50 pages | 281 | 76 | 92.7 | 1.20 | 149 | 2.23 |
+| iPad-sized | 500 pages | 4,132 | 323 | 468 | 1.31 | 899 | 2.61 |
+
+The iPad-sized "before" medians run high: one of their three runs started under a load average of 141 and ended under 801. In the Mac rows, the runs' scroll frames agree within 3% and their keys within 27%.
+
+The zoom step, from its own test (`zoom_cost`): five steps at the end of the 500-page document, iPad-sized window, in the quietest run of each.
+
+| | First frame after the step | The next frame | The one after |
+|---|---|---|---|
+| Before | 412 to 533 | 366 to 468 | 375 to 442 |
+| After | 371 to 462 | 34 to 56 | 1.5 to 8.0 |
+
+Under heavier load, single first frames after a zoom reached 1.2 to 3.4 s in the new view. The new view's runs are short, so one load spike moves them more.
+
+### What changed
+
+| Change | Where | Effect |
+|---|---|---|
+| The view lends the document to each block instead of cloning it every frame | `view.rs` `render_sheet` | One copy of the document a frame fewer |
+| Only blocks on screen, half a screen either way, the caret's and the selection anchor's are built. The rest are spacers as tall as the blocks were when last drawn | `sheet.rs` `plan`, `view.rs` | A frame builds about one screen, at any length |
+| Each drawn block reports its laid-out height. A height holds until the block's content, the zoom, the view mode or the sheet's width changes. A block's content is fingerprinted from its text, runs, style, spacing, list, pictures and page breaks | `sheet.rs` `hash_paragraph`, `view.rs` `rebuild_sheet` | Spacers are exact, so every block sits where it did |
+| Blocks not measured yet count as an estimate from their text. 48 a frame are laid out hidden, out of the flow; the next frame moves the scroll by what they changed above the view | `sheet.rs` `settled_shift` | The view holds still while the document is measured |
+| A paragraph's lookup by id uses a map rebuilt once per document version. It was a search through every paragraph, for every block, so a frame grew with the square of the document | `editor.rs` `paragraph_index` | |
+| Page-break hints are found in one pass a document version, not per block | `layout.rs` `break_hints` | |
+| A paragraph drawn again with the same text, runs and width keeps last frame's lines | `flow.rs` `FlowText::keep` | Scrolling shapes only what comes into view |
+| Pictures are decoded once a document version | `view.rs` `refresh_images` | |
+
+What keeps the view the same:
+
+- `sheet_tests.rs` draws the same document twice, once building every block as before. At zooms 1, 1.25 and 0.75, in Page and Continuous view, scrolled to five places, every paragraph on screen is painted at the same pixels, the sheet is as tall, and clicks at four points find the same text.
+- Arrow keys through several screens, ⌘↓ and ⌘↑, and arrows up from the end move the caret and the view as before.
+- An edit far above the view moves the view as before, on the very next frame.
+- A zoom step or a view switch mid-document lands on the same text, at the same offset, on the very next frame. Without the relayout above the view, it landed 4.4 px off.
+- A jump into blocks not measured yet holds still while they are measured.
+- Print and PDF export never read the view; they lay out the document themselves (`markie_export::office_pdf`).
+
+### How it was measured
+
+Headless, with no window on screen: GPUI's test platform with the Mac's real CoreText text system, in a release build (`frame_tests.rs`). The old view was built from 1e650780 with only the test module added. The fixture is `scripts/bench/gen-fixtures.py`'s .docx, made in code at any length: per page a heading, six paragraphs of four sentences, a 4 by 3 table on every fifth page and a hard page break. The Mac's load average was 72 to 860 on 18 cores during the runs, from other agents' builds and simulators.
+
+```sh
+cd rust
+cargo test -p markie-office-view --release --lib frame_cost -- --ignored --nocapture
+cargo test -p markie-office-view --release --lib zoom_cost -- --ignored --nocapture
+```
+
 ## Large documents (editors 7.9)
 
 Date: 2026-11-28, branch `t3/markie-rs-large-file-speed` (from `t3/markie-rs-perf-79`), against Electron Markie 0.9.7 (main e8440384 on Electron 42.11.18). Three runs of each, medians. The first timed run, on branch `t3/markie-rs-perf-79` before these fixes, is the "Before" column.

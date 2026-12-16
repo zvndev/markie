@@ -1506,9 +1506,13 @@ impl IosWindowState {
         // while the on-screen keyboard is held down for the focused text (a
         // keyboard connected after the document opened). The Metal view has
         // the press and cannot insert it: the text takes it, and the hold
-        // ends, so the text input view takes the keys from now on.
+        // ends, so the text input view takes the keys from now on. The same
+        // for a key whose press let the keyboard up (a tap released for it,
+        // `release_lifted_tap`): the text input view takes the keys only
+        // from the next turn of the run loop.
         if route == PressRoute::System
-            && self.text_input_view.keyboard_held_for_field()
+            && (self.text_input_view.keyboard_held_for_field()
+                || self.text_input_view.keyboard_coming_for_field())
             && let Some(text) = keyboard_support::typed_text(
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.function,

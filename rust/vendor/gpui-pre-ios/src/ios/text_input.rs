@@ -976,6 +976,19 @@ impl TextInputView {
         matches!(self.ivars().keyboard_hold.get(), KeyboardHold::Field(_))
     }
 
+    /// Markie patch (lane K): whether the keyboard was just asked up for the
+    /// field that has the text input, and this view takes the keys only once
+    /// the queued `reconcileTextInput` runs. A key pressed until then reaches
+    /// the Metal view.
+    pub(super) fn keyboard_coming_for_field(&self) -> bool {
+        let ivars = self.ivars();
+        ivars.input_field.get().is_some()
+            && !ivars.keyboard_hold.get().holds()
+            && ivars.keyboard_desired.get()
+            && ivars.update_pending.get()
+            && !self.isFirstResponder()
+    }
+
     /// Markie patch (lane K): ends a hold; the caller shows the keyboard.
     pub(super) fn end_keyboard_hold(&self) {
         self.ivars().keyboard_hold.set(KeyboardHold::Off);

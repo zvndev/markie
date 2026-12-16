@@ -396,6 +396,87 @@ final class IpadKKeyboardTests: XCTestCase {
         XCTAssertNotNil(find("zqxKeyboard", in: read("K9 typed")), "every typed character is in the text, in order")
     }
 
+    /// Everything in the focused editor, as ⌘A and ⌘C copy it.
+    func copyAll() -> String {
+        UIPasteboard.general.string = ""
+        var all = ""
+        for _ in 0..<3 where all.isEmpty {
+            command("a")
+            step(1)
+            command("c")
+            step(1.5)
+            all = UIPasteboard.general.string ?? ""
+        }
+        return all
+    }
+
+    /// 12. ⌥⌘G in Source, on a document opened without the keyboard (lane
+    /// L's question for H5): the Go to Line field takes the keyboard's focus,
+    /// "9" and Return go to line 9 and type nothing into the document, and
+    /// typing goes on in the text there.
+    func testK12GoToLineOnHeldDocument() throws {
+        guard let doc = fixture() else { return XCTFail("SIM_DATA is not set") }
+        let original = (try? String(contentsOfFile: doc, encoding: .utf8)) ?? ""
+        launch([doc])
+        skipWelcome()
+        XCTAssertEqual(overlap(), 0, "the document opened without the keyboard")
+        command("2")
+        step(2)
+        XCTAssertNotNil(find("**bold words**", in: read("K12 source")), "⌘2 shows the Markdown source")
+        XCTAssertEqual(overlap(), 0, "the mode switch keeps the keyboard down")
+        // Line 9 is "Line 003 of the keyboard test.": the heading, a blank,
+        // the paragraph, a blank, then a line and a blank each.
+        var opened = false
+        for n in 0..<4 where !opened {
+            XCUIElement.perform(withKeyModifiers: [.command, .option]) { app.typeKey("g", modifierFlags: []) }
+            step(2)
+            opened = find("Go to line", in: read("K12 go to line \(n)")) != nil
+                || traceLines().contains { $0.hasPrefix("key down") && $0.contains("key: \"g\"") && $0.hasSuffix("handled true") }
+        }
+        guard opened else { throw XCTSkip("XCUITest did not deliver ⌥⌘G to the app") }
+        shot("12-0-go-to-line-open")
+        let fieldKeys = traceLines().filter { $0.contains("keyboard") || $0.contains("input field") }
+        log("K12 after ⌥⌘G: overlap \(overlap()), keyboards \(app.keyboards.count), trace \(fieldKeys.suffix(6))")
+        app.typeText("9")
+        step()
+        app.typeText("\n")
+        step(2)
+        app.typeText("Z")
+        step(2)
+        shot("12-1-went-to-line-9")
+        let all = copyAll()
+        log("K12 source: \(all.prefix(200).debugDescription)")
+        let expected = original.replacingOccurrences(of: "\n\nLine 003 of", with: "\n\nZLine 003 of")
+        XCTAssertNotEqual(original, expected, "the fixture has line 9")
+        XCTAssertEqual(all.trimmingCharacters(in: .newlines), expected.trimmingCharacters(in: .newlines),
+                       "\"9\" and Return went into the field and typed nothing; Z went in at line 9")
+        command("1")
+        step()
+    }
+
+    /// 13. A tap into a document opened without the keyboard, and typing at
+    /// once, before UIKit hands the lifted finger to the app (lane N's
+    /// `release_lifted_tap` hands it over for the key): the key that lets the
+    /// keyboard up goes into the text at the tap, whole, with the rest.
+    func testK13TapAndTypeAtOnce() throws {
+        guard let doc = fixture() else { return XCTFail("SIM_DATA is not set") }
+        launch([doc])
+        skipWelcome()
+        guard let line = find("Line 002", in: read("K13 open")) else { return XCTFail("the second line is not on screen") }
+        XCTAssertEqual(overlap(), 0, "the document opened without the keyboard")
+        at(line.frame.minX + 2, line.frame.midY).tap()
+        app.typeText("Qx")
+        step(2)
+        shot("13-0-tap-and-type")
+        log("K13 trace: \(traceLines().filter { $0.hasPrefix("typed") || $0.contains("released for a key") || $0.hasPrefix("key down") }.suffix(8))")
+        let all = copyAll()
+        log("K13 text: \(all.prefix(160).debugDescription)")
+        let lines = all.split(separator: "\n").filter { $0.contains("Q") }
+        log("K13 lines with the keys: \(lines)")
+        XCTAssertEqual(all.components(separatedBy: "Qx").count - 1, 1, "both keys went in together, in order, once")
+        XCTAssertTrue(lines.contains { $0.contains("Qx") && $0.contains("ine 002") }, "they went in at the tap, on line 002: \(lines)")
+    }
+
     /// 8. A long press on a document opened without the keyboard selects a
     /// word and shows the edit menu (lanes C and G).
     func testK8LongPressOnUnfocusedDocument() throws {

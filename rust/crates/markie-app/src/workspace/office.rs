@@ -104,7 +104,9 @@ impl Workspace {
 
     fn resume_untitled_office(&mut self, key: PathBuf, format: FormatKind, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = engine_format(format) else { return };
-        let read = read_document(format, engine, bytes).and_then(|document| Ok((document, read_fonts(format, bytes)?)));
+        // Fonts the reader cannot take out leave the document to open without
+        // them, as `open` does.
+        let read = read_document(format, engine, bytes).map(|document| (document, read_fonts_or_none(format, bytes)));
         let (document, fonts) = match read {
             Ok(read) => read,
             Err(failure) => {
@@ -246,6 +248,13 @@ fn read_fonts(format: FormatKind, bytes: &[u8]) -> Result<EmbeddedFonts, OpenFai
         let fonts = markie_office::docx::fonts::docx_embedded_fonts(bytes);
         Ok(markie_office::docx::fonts::aliased_embedded_fonts(&fonts))
     })
+}
+
+/// The embedded fonts, or none when the reader fails on them: a font table
+/// it cannot read must not keep a readable document from opening. A panic
+/// still goes to the crash log.
+fn read_fonts_or_none(format: FormatKind, bytes: &[u8]) -> EmbeddedFonts {
+    read_fonts(format, bytes).inspect_err(log_reader_crash).unwrap_or_default()
 }
 
 /// Why an Office file did not open. Its page says so in place of the
@@ -444,7 +453,7 @@ pub(super) fn open(path: &Path, format: FormatKind, window: &mut Window, cx: &mu
     let bytes = std::fs::read(path).map_err(|e| OpenFailure::unreadable(&e))?;
     if let Some(engine) = engine_format(format) {
         let document = read_document(format, engine, &bytes).inspect_err(log_reader_crash)?;
-        let fonts = read_fonts(format, &bytes).inspect_err(log_reader_crash)?;
+        let fonts = read_fonts_or_none(format, &bytes);
         let embedded = load_embedded_fonts(fonts, cx);
         let (view, subscription) = view_for(WordEditor::new(document), window, cx);
         view.update(cx, |v, _| v.embedded_fonts = embedded);
@@ -636,7 +645,15 @@ impl Workspace {
     /// The words of an office revision, for the read-only preview.
     pub(super) fn office_version_text(&self, path: &Path, format: FormatKind, stamp: &str) -> Option<String> {
         let bytes = self.recovery.read(path, stamp.parse().ok()?)?;
-        Some(markie_core::doc_text::text_from_bytes(&bytes, format).unwrap_or_default())
+        // The same guard as opening: the first revision is the opened file's
+        // own bytes, and this simpler reader must not take Markie down on them.
+        match markie_core::render_boundary::project(|| markie_core::doc_text::text_from_bytes(&bytes, format)) {
+            Ok(text) => Some(text.unwrap_or_default()),
+            Err(report) => {
+                log_reader_crash(&OpenFailure::panicked(format, report));
+                None
+            }
+        }
     }
 
     /// Restore a recovery revision, as Electron does: it becomes the newest
@@ -1080,6 +1097,13 @@ mod status_tests {
         assert_eq!(word_summary("a\tb c", FormatKind::Odt), "3 words · ODT");
         let long = "x".repeat(1024 * 1024 + 1);
         assert_eq!(word_summary(&long, FormatKind::Docx), "1 words · DOCX · First 1M characters searchable");
+    }
+
+    #[test]
+    fn unreadable_fonts_leave_the_document_to_open_without_them() {
+        for bytes in [&b"not a zip"[..], &b"PK\x03\x04 truncated"[..], &[][..]] {
+            assert_eq!(read_fonts_or_none(FormatKind::Docx, bytes), EmbeddedFonts::default());
+        }
     }
 }
 

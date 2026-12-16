@@ -11,7 +11,8 @@
 //! Every offset here is a UTF-8 byte offset into `Paragraph::text`, on a
 //! grapheme boundary. The view converts to UTF-16 only at the platform edge.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use markie_office::docx::inspect_docx_bitmap;
 use markie_office::model::*;
@@ -128,6 +129,18 @@ pub struct WordEditor {
     pub error: Option<String>,
     /// The host forces read-only (a DOC text view, for example).
     pub host_read_only: bool,
+    /// Each paragraph's index by id, for the document as it is now. The page
+    /// view looks paragraphs up for every block it draws, and a linear search
+    /// made that grow with the square of the document (ENG-9512).
+    index: RefCell<ParagraphIndex>,
+}
+
+/// `paragraph_index`'s map and the document it was built from: the
+/// generation and where its paragraphs live.
+#[derive(Default)]
+struct ParagraphIndex {
+    key: Option<(u64, usize, usize)>,
+    map: HashMap<String, usize>,
 }
 
 fn message(error: markie_office::OfficeError) -> String {
@@ -217,6 +230,7 @@ impl WordEditor {
             original_view: false,
             error: None,
             host_read_only: false,
+            index: RefCell::default(),
         }
     }
 
@@ -230,6 +244,12 @@ impl WordEditor {
 
     pub fn doc(&self) -> &OfficeDocument {
         &self.doc
+    }
+
+    /// Which version of the document this is: each edit makes a new one,
+    /// and undo and redo bring an earlier one back.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn rich(&self) -> &RichDocument {
@@ -274,11 +294,22 @@ impl WordEditor {
     // ----- selection ------------------------------------------------------
 
     pub fn paragraph_index(&self, id: &str) -> Option<usize> {
-        self.doc.paragraphs.iter().position(|p| p.id == id)
+        let paragraphs = &self.doc.paragraphs;
+        let key = (self.generation, paragraphs.as_ptr() as usize, paragraphs.len());
+        let mut index = self.index.borrow_mut();
+        if index.key != Some(key) {
+            index.map.clear();
+            for (i, p) in paragraphs.iter().enumerate() {
+                // The first of two paragraphs with one id wins, as a search would find it.
+                index.map.entry(p.id.clone()).or_insert(i);
+            }
+            index.key = Some(key);
+        }
+        index.map.get(id).copied()
     }
 
     pub fn paragraph(&self, id: &str) -> Option<&Paragraph> {
-        self.doc.paragraph(id)
+        self.paragraph_index(id).map(|i| &self.doc.paragraphs[i])
     }
 
     /// The text and runs as shown: the original text in the Original view.

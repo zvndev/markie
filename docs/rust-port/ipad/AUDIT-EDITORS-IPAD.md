@@ -22,7 +22,8 @@ Rows are counted once, by their worst open item, so 8.6 counts under "needs a re
 | Gap | Rows | Estimate (agent time) |
 |---|---|---|
 | Link preview cards need hover. gpui_ios sends no pointer hover, so a trackpad or mouse on an iPad never shows the card. Fix: a `UIHoverGestureRecognizer` on the window's view that sends GPUI mouse moves, then a check that hover styles in every lane still behave. Not done here: it changes hover for the whole app, not only the editors, and XCUITest cannot hover on iPad, so nothing here could check it. A finger never hovers and the Mac has no touch screen, so the card is owed only to a pointer | 24.1 | 0.5 day, plus a real iPad with a trackpad to check it |
-| Word documents redraw every paragraph on every frame: 47 ms a frame at 50 pages, about 490 ms at 500 (see "Large files"). Shared code, and office files are lane J's area. Fix: draw only the pages near the viewport, as the rich editor does with its off-screen blocks, then measure the Mac too | None: found by the large-file runs. 7.9 covers .md and .txt, which hold | 1 to 1.5 days |
+
+Word documents used to redraw every paragraph on every frame: 47 ms a frame at 50 pages, about 490 ms at 500. Lane M, [ENG-9512](https://gocircular.dev/s/tkjbjg6), fixed that in the shared Word view, so it is no longer a gap. See "Large files".
 
 ### Needs a real iPad
 
@@ -68,14 +69,14 @@ What each column means:
 | 100 MB .txt | 326 | 341 | 1.2 (24.4) | 0.7 | 1.1 | 1.3 | 0.1 |
 | 10 KB Markdown, rich | 54 | 61.5, an older build | 5.5 (8.8) | 3.3 | 5.7 | not measured | 0.1 |
 | 900 KB Markdown, rich | 96 | 146 | 7.1 (210.7) | not measured | 7.4 | 5.1 | 0.1 |
-| 50-page .docx | 102 to 133 | 56.2 | 45.5 (52.4) | not measured | 47.2 | not measured | read-only |
-| 500-page .docx | 818 | not measured | 487 (731) | not measured | none drawn | not measured | read-only |
+| 50-page .docx | 100 | 37 | 2.8 (7.6) | 2.2 | 2.6 | 1.5 | read-only |
+| 500-page .docx | 267 | 210 | 4.7 (7.6) | 2.7 | 4.4 | 1.5 | read-only |
 
 All times in ms. What they show:
 
 - **Source and plain text: as fast as the Mac at every size.** Opening is the same or quicker, keys and scroll frames stay under 2.5 ms, and the worst key (about 20 ms at 50 and 100 MB) is ⌘A or ⌘↓ across the whole file. A typed character costs 0.1 to 1.3 ms. Row 7.9 holds on iPad.
 - **Rich: close to the Mac.** Frames cost 5.5 to 7.4 ms against the Mac's 3.3 to 5.1, inside a 120 Hz frame. The whole-document text map lane G added for iOS (`ios_map`) costs 0.1 ms a typed character at 900 KB, so it needs no change. ⌘A on 900 KB drew one 210 ms frame. [ENG-9513](https://gocircular.dev/s/vgbdje6) brought it to 14 to 16 ms (see "Fixed since").
-- **Word documents are slow, and it is not the iPad's doing.** The Word view clones the document and builds every block of it on every frame (`markie-office-view`'s `render_sheet`), so a frame costs about 47 ms at 50 pages and about 490 ms at 500. That is shared code, so the Mac should pay the same, though PERF.md never measured it. Office files are lane J's area, so it is listed under "Gaps left" and not fixed here.
+- **Word documents: fast at any length now.** The Word view used to clone the document and build every block of it on every frame (`markie-office-view`'s `render_sheet`). Lane M, [ENG-9512](https://gocircular.dev/s/tkjbjg6), builds only the blocks near the screen. A key now costs 2.8 ms at 50 pages and 4.7 ms at 500, against 63 and 672 ms from the old build. A scroll frame costs 2.6 and 4.4 ms; before, it cost 63 ms at 50 pages, and at 500 pages the swipes drew no frame at all. Opening takes 100 and 267 ms, down from 143 and 870. These two rows are medians of two runs of each build, run in turns under a load average of 15 to 64. The old build is `rust/ipad` at de1dd2c6, with the Word fidelity work (#211) in both. The Mac gains the same: its columns are from PERF.md's "Word documents" section, measured headless on the same code, with no window on screen. Its open time runs from reading the .docx to the view's first painted frame. One frame stays as slow as before: the first one after a zoom step, which lays out every block above the view again so the view lands on the same text. What it draws has not changed. Screenshots of the 50-page document, at the top and the middle at 100%, at two places at 125% and at the end at 75%, match the old build's pixel for pixel. So do the same five places in a report with a table and lists, and in a file of borders and shading. The test is `testMWordPixels`, run by `rust/scripts/ios-word-pixels.sh`; the `M-` shots in this folder are from it.
 
 ## Every row
 

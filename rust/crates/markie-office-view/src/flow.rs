@@ -5,7 +5,9 @@
 //! GPUI's `StyledText` shapes a whole element at one size and has no
 //! justified alignment, so the page view paints paragraphs with this instead.
 //! Runs of one size are shaped once through the text system's line cache and
-//! split at break points, so no glyph is shaped twice in a frame.
+//! split at break points, so no glyph is shaped twice in a frame. A paragraph
+//! drawn again with the same text, runs and width keeps the last frame's
+//! lines (`FlowText::keep`), so scrolling shapes only what comes into view.
 //!
 //! Word files also get Word's tab stops (`FlowText::tabs`): a tab reaches the
 //! next custom stop, lined up left, centered, right or on a decimal point, or
@@ -25,7 +27,7 @@ pub enum FlowAlign {
 }
 
 /// One styled run and the size it is shaped at.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct FlowRun {
     pub run: TextRun,
     pub size: Pixels,
@@ -111,6 +113,8 @@ struct Line {
 }
 
 struct Laid {
+    /// What these lines were built from.
+    spec: Rc<Spec>,
     wrap: Option<Pixels>,
     lines: Vec<Line>,
     origin: Point<Pixels>,
@@ -149,6 +153,7 @@ struct Tab {
     leader: Option<char>,
 }
 
+#[derive(PartialEq)]
 struct Spec {
     text: SharedString,
     runs: Vec<FlowRun>,
@@ -318,7 +323,7 @@ fn split_token(token: Token, room: Pixels, text: &str) -> (Token, Token) {
     )
 }
 
-fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
+fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
     let text = spec.text.as_ref();
     let system = window.text_system().clone();
     let strut = system.shape_line(" ".into(), spec.strut_size, &[TextRun { len: 1, ..spec.strut.clone() }], None);
@@ -453,7 +458,7 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
         top += height;
         cursor = end;
     }
-    Laid { wrap, lines, origin: Point::default(), size: size(width, top), text: spec.text.clone() }
+    Laid { spec: spec.clone(), wrap, lines, origin: Point::default(), size: size(width, top), text: spec.text.clone() }
 }
 
 /// A tab's leader: as many of its glyphs as fit, ending at the stop.
@@ -621,6 +626,18 @@ impl FlowText {
 
     pub fn layout(&self) -> &FlowLayout {
         &self.layout
+    }
+
+    /// Take over `previous`, the layout this paragraph had last frame, when
+    /// it was built from the same text, runs and look: its lines are reused
+    /// as long as the width is the same too.
+    pub fn keep(mut self, previous: Option<&FlowLayout>) -> Self {
+        if let Some(previous) = previous
+            && previous.0.borrow().as_ref().is_some_and(|laid| Rc::ptr_eq(&laid.spec, &self.spec) || *laid.spec == *self.spec)
+        {
+            self.layout = previous.clone();
+        }
+        self
     }
 }
 

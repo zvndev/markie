@@ -283,6 +283,7 @@ pub fn create_rich_snapshot(format: Format, inputs: &[ParagraphInput], options: 
             floats: vec![],
             hyperlinks: vec![],
             page_breaks: vec![],
+            notes: vec![],
             metadata: options.metadata,
             diagnostics: options.diagnostics,
             can_edit,

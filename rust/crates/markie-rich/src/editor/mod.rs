@@ -236,8 +236,56 @@ impl Editor {
     pub fn leaf_len(&self, block: usize, leaf: usize) -> usize {
         match self.kind(Pos::new(block, leaf, 0)) {
             Some(LeafKind::Atom) => 1,
-            Some(_) => self.units(block, leaf).len(),
+            Some(_) => {
+                // Counted in place: building the units clones every
+                // character's marks, and a selection over a large document
+                // asks this of every leaf in it each frame.
+                let mut n = 0;
+                self.leaf_runs(block, leaf, |run, len| {
+                    n += if run.is_some() { len } else { 1 };
+                    true
+                });
+                n
+            }
             None => 0,
+        }
+    }
+
+    /// The units of a leaf as `units` would build them, a run at a time and
+    /// without copying: `(Some(marks), n)` for n characters sharing those
+    /// marks, `(None, 1)` for an atom. `f` returns false to stop early.
+    pub(crate) fn leaf_runs(&self, block: usize, leaf: usize, mut f: impl FnMut(Option<&Marks>, usize) -> bool) {
+        let Some(b) = self.doc.blocks.get(block) else { return };
+        let Some(l) = self.leaves.get(block).and_then(|v| v.get(leaf)) else { return };
+        let plain = Marks::default();
+        let text = |f: &mut dyn FnMut(Option<&Marks>, usize) -> bool, s: &str| {
+            let n = s.chars().count();
+            if n > 0 {
+                f(Some(&plain), n);
+            }
+        };
+        let nodes = match &b.content {
+            BlockContent::Opaque(_) => return text(&mut f, &b.source),
+            BlockContent::Nodes(n) => n,
+        };
+        match tree::node_at(nodes, &l.path) {
+            Some(Node::Paragraph { content, .. }) | Some(Node::Heading { content, .. }) => {
+                for i in content {
+                    let go = match i {
+                        Inline::Text { text, marks } => match text.chars().count() {
+                            0 => true,
+                            n => f(Some(marks), n),
+                        },
+                        _ => f(None, 1),
+                    };
+                    if !go {
+                        return;
+                    }
+                }
+            }
+            Some(Node::CodeBlock { code, .. }) => text(&mut f, code),
+            Some(Node::MathBlock { source }) => text(&mut f, tree::math_body(source).1),
+            _ => {}
         }
     }
 

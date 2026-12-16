@@ -1384,8 +1384,8 @@ def build(out):
         wsp(400, 400, preset("ellipse"), solid(scheme("accent6")), outline(), off=(1600, 0), in_group=4),
     ], ch=(2000, 400))
     dots_shape = floating_shape("wpg", dots, 1.2, 0.4, ("margin", "align", "right"), ("page", 5.7), name="Group")
-    by = (p(r("Prepared by the market committee", size(12), color("404040")), spacing(after=0))
-          + p(r("Jordan Reyes, market coordinator", size(12), color("404040")), spacing(after=0))
+    # A line break in a box, as Word's cover pages have.
+    by = (p(r("Prepared by the market committee\nJordan Reyes, market coordinator", size(12), color("404040")), spacing(after=0))
           + p(r("15 December 2026", size(12), color("7F7F7F"))))
     byline = floating_shape("wps", wsp(emu(6.5), emu(1.0), preset("rect"), "<a:noFill/>",
                                        outline(), by, fit=True), 6.5, 1.0, ("margin", 0.0), ("page", 9.0), name="Text Box")
@@ -1393,8 +1393,12 @@ def build(out):
                               ("margin", 0.0), ("page", 8.9), name="Straight Connector")
     cover = (p([band, wave, heading, year, dots_shape, top_rule, byline])
              + p(['<w:r><w:br w:type="page"/></w:r>']))
+    # An object placed against the second page.
+    tab = floating_shape("wps", wsp(emu(1.0), emu(0.35), preset("rect"), solid(scheme("accent2")), outline(),
+                                    p(r("Plan", B, size(10), color("FFFFFF")), jc("center")), anchor="ctr", insets=(0, 0, 0, 0)),
+                         1.0, 0.35, ("page", 7.0), ("page", 0.4), name="Text Box")
     d.add(sdt_cover(cover),
-          p("Overview", style="Heading1"),
+          p([tab, r("Overview")], style="Heading1"),
           p(prose(5)),
           p(prose(4, 5)))
     files["27-cover-page.docx"] = d

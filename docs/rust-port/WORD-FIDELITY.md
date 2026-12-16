@@ -127,11 +127,26 @@ Text taller than its box starts at the box's top and is hidden at its foot, as i
 
 New corpus files: `25-text-box-paragraphs` (a tinted box and a Word 2007 box), `26-shapes` (preset shapes, a dashed rule, a group with custom geometry, an inline star), `27-cover-page` (a made-up cover in a content control, with a line break in a box, and a tab placed against the second page), `28-pictures-front-behind` and `29-chart-fallback` (a chart in a type the reader does not know, with its fallback picture, and an older VML picture).
 
+Before and after on the iPad simulator, 75% zoom, light paper. The cover's and the pictures' shots are cut from the first screen: `harness.py` finds the paper by its white rows, which a page-wide band or a large picture hides.
+
+![25-text-box-paragraphs](word-fidelity/25-text-box-paragraphs.png)
+
+![26-shapes](word-fidelity/26-shapes.png)
+
+![27-cover-page](word-fidelity/27-cover-page.png)
+
+![28-pictures-front-behind](word-fidelity/28-pictures-front-behind.png)
+
+![29-chart-fallback](word-fidelity/29-chart-fallback.png)
+
+Word's own cover-page building blocks, drawn locally and not kept here, now read as covers, each on its own page.
+
 Left after lane Q, and why:
 
 - **Square, tight and through wrap.** Text runs below the object instead of beside it. Wrapping needs per-line exclusions in `flow.rs` (lane R): `FlowText` would take the boxes of the paragraph's objects as left or right exclusions over a range of lines, and the view would drop the room it keeps above the paragraph.
 - **Pages.** The explicit page breaks stand in for pages, and the cover rule keeps a cover readable. Lane P will need: each object placed against the page that holds its anchor (`FloatTop::Page` is in points from that page's top, against the last section's page today), the section's own page box, and the room logic in `view_float.rs` (`pad_blocks`, `page_bottoms`) dropped. Objects and watermarks in headers and footers need drawing.rs run over the header and footer parts.
 - **SmartArt and plain charts.** Word writes no fallback picture for either. SmartArt carries its shapes in its drawing part (`dsp:drawing`), which needs DrawingML text runs to draw; a plain chart needs a chart renderer.
+- **Text colors on objects.** White text on a mid fill, such as Word's orange, is under the 3:1 contrast that keeps a run's authored color, so it is drawn in the fill's automatic color, dark. Lane R's `ColorRule` draws authored colors exactly on Light Paper. Once it lands, text on an object should take the exact rule on every paper, one line in `view_float.rs`, since the fill under it is authored too.
 - **Smaller gaps.** Objects in a table cell sit against the table's top. Pictures and text boxes are drawn unrotated (shapes rotate). Shadows, glow, 3D, picture crops, pattern and picture fills, vertical text, and VML groups and freeforms are not drawn. In Continuous view, objects keep their page positions against the text column.
 
 Rank 9, the picture frame, moved to lane R.

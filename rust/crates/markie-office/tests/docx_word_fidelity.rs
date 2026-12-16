@@ -171,3 +171,21 @@ fn shows_floating_pictures_read_only_instead_of_dropping_every_picture() {
     let (inline, _) = corpus("17-pictures-inline.docx");
     assert!(!inline.images.is_empty() && inline.images.iter().all(|i| !i.id.starts_with("view-")));
 }
+
+#[test]
+fn reads_tab_stops_and_leaders() {
+    use markie_office::model::{TabAlign, TabLeader, TabStop};
+    let (d, _) = corpus("06-tabs-breaks.docx");
+    let stop = |position_points: f64, align: TabAlign, leader: Option<TabLeader>| TabStop { position_points, align, leader };
+    let mixed = &paragraph(&d, "Left\tCenter").display;
+    assert_eq!(
+        mixed.tabs,
+        vec![stop(72.0, TabAlign::Left, None), stop(234.0, TabAlign::Center, None), stop(360.0, TabAlign::Right, None), stop(432.0, TabAlign::Decimal, None)]
+    );
+    assert_eq!(mixed.default_tab_points, 36.0);
+    assert_eq!(paragraph(&d, "Introduction\t").display.tabs, vec![stop(468.0, TabAlign::Right, Some(TabLeader::Dot))]);
+    assert_eq!(paragraph(&d, "Chapter One").display.tabs, vec![stop(468.0, TabAlign::Right, Some(TabLeader::Hyphen))]);
+    assert_eq!(paragraph(&d, "Signature").display.tabs, vec![stop(468.0, TabAlign::Right, Some(TabLeader::Underscore))]);
+    // A paragraph with no stops of its own keeps only the default interval.
+    assert!(paragraph(&d, "06: tabs").display.tabs.is_empty());
+}

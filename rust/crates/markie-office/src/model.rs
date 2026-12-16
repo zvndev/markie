@@ -142,6 +142,34 @@ pub enum LineRule {
     AtLeast(f64),
 }
 
+/// Where text after a tab lines up against its stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAlign {
+    Left,
+    Center,
+    Right,
+    /// The first decimal point sits on the stop.
+    Decimal,
+}
+
+/// The characters Word repeats across a tab's space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabLeader {
+    Dot,
+    Hyphen,
+    Underscore,
+    Heavy,
+    MiddleDot,
+}
+
+/// A custom tab stop, measured from the left edge of the text column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabStop {
+    pub position_points: f64,
+    pub align: TabAlign,
+    pub leader: Option<TabLeader>,
+}
+
 /// A list marker as Word draws it: the level's own text and number format.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListMarker {
@@ -176,6 +204,11 @@ pub struct ParagraphDisplay {
     /// Word's own defaults apply where nothing is set: single lines and no
     /// space after, rather than the page view's 1.4 lines and 8 pt.
     pub word_defaults: bool,
+    /// Custom tab stops, left to right, after style and direct layers merge.
+    pub tabs: Vec<TabStop>,
+    /// The document's default stop interval (`w:defaultTabStop`); 0 when the
+    /// file is not a Word file.
+    pub default_tab_points: f64,
 }
 
 /// How Word draws a table cell (DOCX only). Display only.

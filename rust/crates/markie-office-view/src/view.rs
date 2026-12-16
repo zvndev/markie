@@ -28,7 +28,7 @@ use crate::commands::{available_commands, menu_commands, run_command};
 use crate::editor::{Common, Outcome, Tool, WordEditor};
 use crate::icons;
 use markie_office::model::RunFormat;
-use crate::flow::{FlowAlign, FlowLayout, FlowLine, FlowRun, FlowText};
+use crate::flow::{FlowAlign, FlowLayout, FlowLine, FlowRun, FlowTab, FlowTabAlign, FlowText};
 use crate::layout::{self, Alignment, BreakHint, DEFAULT_FONT, PX_PER_POINT};
 use crate::text;
 
@@ -211,6 +211,29 @@ fn hsla_rgb(color: Hsla) -> [u8; 3] {
 
 fn rgb_hsla([r, g, b]: [u8; 3]) -> Hsla {
     rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32).into()
+}
+
+/// Word's custom tab stops as the flow lays them out, in pixels.
+fn word_tab_stops(stops: &[markie_office::model::TabStop], scale: f32) -> Vec<FlowTab> {
+    use markie_office::model::{TabAlign, TabLeader};
+    stops
+        .iter()
+        .map(|stop| FlowTab {
+            x: px(stop.position_points as f32 * scale),
+            align: match stop.align {
+                TabAlign::Left => FlowTabAlign::Left,
+                TabAlign::Center => FlowTabAlign::Center,
+                TabAlign::Right => FlowTabAlign::Right,
+                TabAlign::Decimal => FlowTabAlign::Decimal,
+            },
+            leader: stop.leader.map(|leader| match leader {
+                TabLeader::Dot => '.',
+                TabLeader::Hyphen => '-',
+                TabLeader::Underscore | TabLeader::Heavy => '_',
+                TabLeader::MiddleDot => '\u{b7}',
+            }),
+        })
+        .collect()
 }
 
 fn flow_align(alignment: Alignment) -> FlowAlign {
@@ -846,6 +869,10 @@ impl WordView {
                 _ => size * factor.unwrap_or(1.2) * multiple,
             };
             flow = flow.strut(TextRun { len: 1, font: font(family), color: colors.text, background_color: None, underline: None, strikethrough: None }, size).line(rule, factor);
+            if look.default_tab_points > 0.0 {
+                let scale = PX_PER_POINT * zoom;
+                flow = flow.tabs(word_tab_stops(&look.tabs, scale), px(look.default_tab_points as f32 * scale), px(look.indent_px * zoom));
+            }
         }
         self.building.borrow_mut().insert(paragraph.id.clone(), Painted { layout: flow.layout().clone() });
         // Word adds a paragraph's space before to the space after the one above; CSS collapses them.

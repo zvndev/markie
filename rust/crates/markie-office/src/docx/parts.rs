@@ -633,6 +633,8 @@ pub(crate) struct ThemeRun {
 }
 
 pub(crate) struct ThemeResolver {
+    /// `w:defaultTabStop` in points (half an inch when unset).
+    default_tab_points: f64,
     latin_theme_known: bool,
     latin_fonts: HashMap<&'static str, Option<String>>,
     mapped_colors: HashMap<&'static str, Option<String>>,
@@ -684,7 +686,19 @@ impl ThemeResolver {
             let value = if settings_known && mappings.len() <= 1 { slot.and_then(|s| palette.get(s).cloned().flatten()) } else { None };
             mapped_colors.insert(*token, value);
         }
-        ThemeResolver { latin_theme_known, latin_fonts, mapped_colors }
+        let default_tab_points = settings
+            .as_ref()
+            .and_then(|s| s.children.iter().find(|n| is_word(n, "defaultTabStop")))
+            .and_then(|n| val(Some(n)))
+            .and_then(super::display::twips_points)
+            .filter(|p| *p >= 1.0 && *p <= 1584.0)
+            .unwrap_or(36.0);
+        ThemeResolver { default_tab_points, latin_theme_known, latin_fonts, mapped_colors }
+    }
+
+    /// Word's stop interval for tabs past the last custom stop.
+    pub(crate) fn default_tab_points(&self) -> f64 {
+        self.default_tab_points
     }
 
     /// A scheme color by its WordprocessingML token (`accent1`, `text1`), tinted or shaded.

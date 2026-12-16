@@ -2,7 +2,7 @@
 //! looks in points, block page-break hints, and pagination over measured
 //! block heights.
 
-use markie_office::model::{Block, Borders, LineRule, ListKind, Paragraph, RichDocument, Run, VerticalAlign};
+use markie_office::model::{Block, Borders, LineRule, ListKind, Paragraph, RichDocument, Run, TabStop, VerticalAlign};
 
 /// CSS pixels per point, as the Electron page uses (`points * 96 / 72`).
 pub const PX_PER_POINT: f32 = 96.0 / 72.0;
@@ -152,6 +152,10 @@ pub struct ParagraphLook {
     pub joins_next: bool,
     /// Lines follow Word's rule: each font's own single line times the multiple.
     pub word_lines: bool,
+    /// Word's custom tab stops, from the text column's left edge.
+    pub tabs: Vec<TabStop>,
+    /// Default stops past the last custom one; 0 outside Word files.
+    pub default_tab_points: f64,
 }
 
 /// Word's single line as a multiple of the font size: the font's Windows
@@ -241,6 +245,8 @@ pub fn paragraph_look(paragraph: &Paragraph) -> ParagraphLook {
         joins_previous: display.joins_previous,
         joins_next: display.joins_next,
         word_lines: display.word_defaults,
+        tabs: display.tabs.clone(),
+        default_tab_points: display.default_tab_points,
     }
 }
 

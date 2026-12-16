@@ -11,7 +11,7 @@
 use super::State;
 use super::edit::{is_word, own, val, word_child};
 use super::parts::{StyleResolver, ThemeResolver, docx_part_source, related_docx_part};
-use crate::model::{Border, BorderStyle, Borders, CellDisplay, Indent, LineRule, ListMarker, ParagraphDisplay, RunDisplay, TableDisplay, VerticalAlign};
+use crate::model::{Border, BorderStyle, Borders, CellDisplay, Indent, LineRule, ListMarker, ParagraphDisplay, RunDisplay, TabAlign, TabLeader, TabStop, TableDisplay, VerticalAlign};
 use crate::xml::{XmlElement, parse_xml};
 use std::collections::HashMap;
 
@@ -211,10 +211,39 @@ pub(crate) fn run_display(resolver: &StyleResolver, table: &[&XmlElement], parag
 /// Paragraph looks from property layers, lowest first: document defaults,
 /// table style, paragraph style chain, list level, direct formatting.
 pub(crate) fn paragraph_display(layers: &[&XmlElement], theme: &ThemeResolver) -> ParagraphDisplay {
-    let mut out = ParagraphDisplay { word_defaults: true, ..Default::default() };
+    let mut out = ParagraphDisplay { word_defaults: true, default_tab_points: theme.default_tab_points(), ..Default::default() };
     let (mut left, mut right, mut first): (Option<f64>, Option<f64>, Option<f64>) = (None, None, None);
     let mut borders = Borders::default();
+    // Stops by position in twentieths of a point; a later layer's `clear` removes an inherited stop.
+    let mut tabs: std::collections::BTreeMap<i64, TabStop> = std::collections::BTreeMap::new();
     for layer in layers {
+        if let Some(list) = word_child(Some(layer), "tabs") {
+            for tab in list.children.iter().filter(|n| is_word(n, "tab")) {
+                let Some(position) = own(Some(tab), "pos").and_then(twips_points) else { continue };
+                let key = (position * 20.0).round() as i64;
+                let align = match own(Some(tab), "val") {
+                    Some("clear") | None => {
+                        tabs.remove(&key);
+                        continue;
+                    }
+                    Some("center") => TabAlign::Center,
+                    Some("right" | "end") => TabAlign::Right,
+                    Some("decimal") => TabAlign::Decimal,
+                    // A bar tab draws a rule and is no stop.
+                    Some("bar") => continue,
+                    _ => TabAlign::Left,
+                };
+                let leader = match own(Some(tab), "leader") {
+                    Some("dot") => Some(TabLeader::Dot),
+                    Some("hyphen") => Some(TabLeader::Hyphen),
+                    Some("underscore") => Some(TabLeader::Underscore),
+                    Some("heavy") => Some(TabLeader::Heavy),
+                    Some("middleDot") => Some(TabLeader::MiddleDot),
+                    _ => None,
+                };
+                tabs.insert(key, TabStop { position_points: position, align, leader });
+            }
+        }
         if let Some(ind) = word_child(Some(layer), "ind") {
             let read = |names: &[&str]| names.iter().find_map(|n| own(Some(ind), n)).and_then(twips_points);
             if let Some(v) = read(&["left", "start"]) {
@@ -255,6 +284,7 @@ pub(crate) fn paragraph_display(layers: &[&XmlElement], theme: &ThemeResolver) -
         out.indent = Some(Indent { left_points: left.unwrap_or(0.0), right_points: right.unwrap_or(0.0), first_line_points: first.unwrap_or(0.0) });
     }
     out.borders = borders;
+    out.tabs = tabs.into_values().collect();
     out
 }
 

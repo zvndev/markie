@@ -11,7 +11,8 @@
 # Lane J's suites (AuditJTests, SafeSaveJTests) run here too, seeded by the
 # same scripts as ios-uitest-audit.sh and ios-uitest-safe-save.sh. Lane L's
 # LaunchLTests checks every launch draws; L_LAUNCHES sets how many relaunches.
-# Lane O's WordFidelityOTests skips here: only ios-word-fidelity.sh runs it.
+# Lane O's WordFidelityOTests and lane M's testMWordPixels skip here: only
+# ios-word-fidelity.sh and ios-word-pixels.sh run them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="$1"

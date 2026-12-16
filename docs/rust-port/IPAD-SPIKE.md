@@ -262,12 +262,13 @@ scripts/ios-uitest-all.sh <out-dir>        # every lane's tests
 
 The out dir gets `summary.txt`, with one line per test and the totals, beside `xcodebuild.log`, the screenshots and each lane's log. The script exits non-zero when a test fails or the export check finds no PDF in On My iPad.
 
-Five tests skip by design:
+Six tests skip by design:
 
 - I2, the Cloud sign-in, unless `I_CLOUD`, `I_EMAIL` and `I_PASSWORD` name a scratch server and a made-up account on it. `ios-uitest-library-cloud.sh` says how to start one.
 - Lane H's large-file perf test. Only `scripts/ios-perf-large.sh` runs it.
 - Lane H's two manual probes, which run only with `H_PROBE` set.
 - Lane O's Word fidelity shots, `WordFidelityOTests`. Only `scripts/ios-word-fidelity.sh` runs them, with its list of Word files.
+- Lane M's Word view pixel shots, `testMWordPixels`. Only `scripts/ios-word-pixels.sh` runs them, with the Word file it names.
 
 Each lane's own script still runs that lane's tests alone, seeded the same way:
 
@@ -282,6 +283,7 @@ Each lane's own script still runs that lane's tests alone, seeded the same way:
 | `ios-uitest-safe-save.sh` | Lane J, `SafeSaveJTests` |
 | `ios-perf-large.sh <out-dir> <fixture>...` | Lane H's perf test |
 | `ios-word-fidelity.sh <list> <out-dir>` | Lane O, `WordFidelityOTests` |
+| `ios-word-pixels.sh <out-dir> <fixture.docx>` | Lane M, `testMWordPixels` |
 
 `L_LAUNCHES=<n>` makes LaunchLTests' L2 relaunch Markie n times instead of 4. Lane L ([ENG-9511](https://gocircular.dev/s/g85j63t)) ran it with 100.
 

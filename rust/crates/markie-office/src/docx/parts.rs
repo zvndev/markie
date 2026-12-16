@@ -541,6 +541,20 @@ fn transform_color(rgb: &str, tint: Option<&str>, shade: Option<&str>) -> Option
     Some(channels.iter().map(|c| format!("{:02x}", crate::model::js_round((c + m).clamp(0.0, 1.0) * 255.0) as u8)).collect())
 }
 
+/// `w:themeFontLang/@w:val` names the language of Latin text. Word draws Latin
+/// text in the theme's `a:latin` face when that language is written in the
+/// Latin script, which is what nearly every Word file declares (`en-US`).
+/// Vietnamese picks the theme's `Viet` face instead, and a non-Latin language
+/// here is unusual enough that it stays unresolved rather than guessed.
+fn latin_script_language(tag: &str) -> bool {
+    const LATIN: &[&str] = &[
+        "af", "ca", "cs", "cy", "da", "de", "en", "es", "et", "eu", "fi", "fil", "fo", "fr", "fy", "ga", "gd", "gl", "hr", "hu", "id", "is", "it", "lb",
+        "lt", "lv", "ms", "mt", "nb", "nl", "nn", "no", "pl", "pt", "rm", "ro", "sk", "sl", "sq", "sv", "sw", "tr", "zu",
+    ];
+    let primary = tag.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    LATIN.contains(&primary.as_str())
+}
+
 #[derive(Clone, Debug, Default)]
 struct FontAuthority {
     literal: Option<String>,
@@ -569,7 +583,8 @@ impl ThemeResolver {
         let mappings: Vec<&XmlElement> = settings.as_ref().map_or(vec![], |s| s.children.iter().filter(|n| is_word(n, "clrSchemeMapping")).collect());
         let languages: Vec<&XmlElement> = settings.as_ref().map_or(vec![], |s| s.children.iter().filter(|n| is_word(n, "themeFontLang")).collect());
         let settings_known = settings_absent || settings.is_some();
-        let latin_theme_known = settings_known && languages.len() <= 1 && val(languages.first().copied()).is_none();
+        let language = val(languages.first().copied());
+        let latin_theme_known = settings_known && languages.len() <= 1 && language.is_none_or(latin_script_language);
         let mut latin_fonts = HashMap::new();
         for kind in ["major", "minor"] {
             let family = drawing_child(fonts, &format!("{kind}Font"));

@@ -274,15 +274,17 @@ def margins(top=None, left=None, bottom=None, right=None):
 
 
 def sect(width=12240, height=15840, orient=None, top=1440, right=1440, bottom=1440, left=1440, header=720, footer=720,
-         cols=None, kind=None, refs="", title_page=False, page_start=None):
+         cols=None, kind=None, refs="", title_page=False, page_start=None, page_format=None, page_borders=None):
     parts = [refs]
     if kind:
         parts.append(f'<w:type w:val="{kind}"/>')
     parts.append(f'<w:pgSz w:w="{width}" w:h="{height}"{attrs(orient=orient)}/>')
     parts.append(f'<w:pgMar w:top="{top}" w:right="{right}" w:bottom="{bottom}" w:left="{left}" '
                  f'w:header="{header}" w:footer="{footer}" w:gutter="0"/>')
-    if page_start is not None:
-        parts.append(f'<w:pgNumType w:start="{page_start}"/>')
+    if page_borders:
+        parts.append(page_borders)
+    if page_start is not None or page_format:
+        parts.append(f'<w:pgNumType{attrs(fmt=page_format, start=page_start)}/>')
     parts.append(cols or '<w:cols w:space="720"/>')
     if title_page:
         parts.append("<w:titlePg/>")
@@ -801,6 +803,8 @@ class Doc:
         self.footnotes = []
         self.endnotes = []
         self.settings_extra = ""
+        self.even_and_odd = False
+        self.page_color = None
         self.final_sect = sect()
 
     def add(self, *xml):
@@ -844,6 +848,9 @@ class Doc:
     def save(self, path):
         from docx.opc.constants import CONTENT_TYPE as CT
         self.add(self.final_sect)
+        if self.page_color:
+            # w:background is the document's first child, before the body.
+            self.doc.element.insert(0, etree.fromstring(f'<w:background {DECL} w:color="{self.page_color}"/>'))
         if self.footnotes:
             notes = [
                 '<w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote>',
@@ -912,6 +919,12 @@ def write_clean(data, path, d):
     if d.settings_extra:
         # footnotePr sits just before compat in CT_Settings.
         edit("word/settings.xml", lambda t: t.replace("<w:compat>", d.settings_extra + "<w:compat>", 1))
+    if d.page_color:
+        # displayBackgroundShape follows zoom in CT_Settings.
+        edit("word/settings.xml", lambda t: t.replace('<w:zoom w:val="bestFit"/>', '<w:zoom w:val="bestFit"/><w:displayBackgroundShape/>', 1))
+    if d.even_and_odd:
+        # evenAndOddHeaders follows defaultTabStop in CT_Settings.
+        edit("word/settings.xml", lambda t: t.replace('<w:defaultTabStop w:val="720"/>', '<w:defaultTabStop w:val="720"/><w:evenAndOddHeaders/>', 1))
     edit("docProps/core.xml", lambda t: re.sub(r"<dcterms:(created|modified)[^>]*>[^<]*</dcterms:\1>",
                                                 lambda m: f'<dcterms:{m.group(1)} xsi:type="dcterms:W3CDTF">2026-12-15T00:00:00Z</dcterms:{m.group(1)}>', t))
     out = io.BytesIO()
@@ -1455,6 +1468,92 @@ def build(out):
           p(prose(2, 5)))
     files["30-vml-text-box.docx"] = d
 
+    # 40: pages. Word's rules where a page breaks: widows and orphans, keep with
+    # next, keep lines together, page break before, and a long table whose
+    # header row repeats on every page.
+    d = Doc(styles="2013")
+    d.add(label("40: pages. Headings keep with the text after them, no paragraph leaves one line alone, and the table's header row repeats."),
+          p("Harbor Lane annual report", style="Title"))
+    for k in range(9):
+        d.add(p(f"Section {k + 1}", style="Heading1"), p(prose(5, k)), p(prose(4, k + 3)))
+        if k % 3 == 1:
+            d.add(p("A sub-heading that keeps with its text", style="Heading2"), p(prose(6, k + 1)))
+    d.add(p("This paragraph keeps its lines together. " + prose(5, 2), "<w:keepLines/>"),
+          p("Widow control is off for this paragraph, so it may leave one line alone. " + prose(6, 4), '<w:widowControl w:val="0"/>'),
+          p("Stall fees by lane", "<w:pageBreakBefore/>", style="Heading1"))
+    rows = [[cell(v, width=w, shading="D9E2F3") for v, w in zip(["Lane", "Stall", "Holder", "Fee"], [1400, 1400, 4160, 2400])]]
+    for n in range(60):
+        rows.append([cell(v, width=w) for v, w in zip([f"Lane {n // 6 + 1}", f"Stall {n + 1}", ["The bakery", "Fish counter", "Flower cart", "Book table", "Cheese stand"][n % 5], f"${120 + 15 * (n % 7)}"],
+                                                     [1400, 1400, 4160, 2400])])
+    d.add(table(rows, [1400, 1400, 4160, 2400], width=9360, borders=all_borders(), header_rows=1), p(prose(3, 5)))
+    files["40-pages-keep-rules.docx"] = d
+
+    # 41: headers and footers on odd and even pages, and a section that numbers its pages again in roman numerals.
+    d = Doc(styles="2013")
+    d.even_and_odd = True
+    first = d.header_footer("header", p(r("Harbor Lane Cooperative", B, size(16), color("2F5496")), style="Header"), "first")
+    odd = d.header_footer("header", p([r("Annual report 2026		"), r("Odd page", I)], style="Header"), "default")
+    even = d.header_footer("header", p([r("Even page		", I), r("Harbor Lane Cooperative")], style="Header"), "even")
+    odd_foot = d.header_footer("footer", p([r("Page "), field("PAGE", "1"), r(" of "), field("NUMPAGES", "6")], jc("right"), style="Footer"), "default")
+    even_foot = d.header_footer("footer", p([r("Page "), field("PAGE", "2")], jc("left"), style="Footer"), "even")
+    head_cells = [cell(p(r("HLC", B, color("2F5496"))), width=2000), cell(p(r("Appendix"), jc("center")), width=5360),
+                  cell(p(r("December 2026"), jc("right")), width=2000)]
+    appendix_head = d.header_footer("header", table([head_cells], [2000, 5360, 2000], width=9360,
+                                                    borders=border("bottom", sz=8, color="2F5496")) + p("", style="Header"), "default")
+    appendix_foot = d.header_footer("footer", p([r("Appendix page "), field("PAGE", "i"), r(" of "), field("SECTIONPAGES", "ii")], jc("center"), style="Footer"), "default")
+    d.add(label("41: headers and footers. A first-page header, odd and even pages, then an appendix numbered i, ii in its own section."),
+          p("Odd and even pages", style="Title"))
+    for k in range(30):
+        d.add(p(prose(4, k)))
+    d.add(p("", sect(refs=first + odd + even + odd_foot + even_foot, title_page=True)))
+    d.add(p("Appendix", style="Heading1"))
+    for k in range(14):
+        d.add(p(prose(4, k + 2)))
+    d.set_section(sect(refs=appendix_head + appendix_foot, page_start=1, page_format="lowerRoman"))
+    files["41-headers-odd-even.docx"] = d
+
+    # 42: a landscape page in the middle of a portrait file, and three columns with a line between them.
+    d = Doc(styles="2013")
+    d.add(label("42: sections. A portrait page, a landscape page with a wide table, then portrait again with three columns."),
+          p("Portrait", style="Heading1"), p(prose(5)), p(prose(4, 3)), p("", sect()))
+    wide = [[cell(f"Q{q}" if n == 0 else f"{(n * 37 + q * 11) % 90 + 10}", width=1300) for q in range(10)] for n in range(8)]
+    d.add(p("Landscape", style="Heading1"), p(prose(2, 4)),
+          table(wide, [1300] * 10, width=13000, borders=all_borders()),
+          p("", sect(width=15840, height=12240, orient="landscape")))
+    d.add(p("Portrait again", style="Heading1"), p(prose(2, 6)),
+          p("", sect(kind="nextPage")))
+    for k in range(6):
+        d.add(p(prose(4, k)))
+    d.set_section(sect(kind="continuous", cols='<w:cols w:num="3" w:sep="1" w:space="432"/>'))
+    files["42-landscape-columns.docx"] = d
+
+    # 43: a watermark, a page border and a page color.
+    d = Doc(styles="2013")
+    d.page_color = "FFF8E5"
+    mark = ('<w:r><w:rPr><w:noProof/></w:rPr><w:pict>'
+            '<v:shapetype id="_x0000_t136" coordsize="21600,21600" o:spt="136" adj="10800" path="m@7,l@8,m@5,21600l@6,21600e">'
+            '<v:formulas><v:f eqn="sum #0 0 10800"/><v:f eqn="prod #0 2 1"/><v:f eqn="sum 21600 0 @1"/><v:f eqn="sum 0 0 @2"/>'
+            '<v:f eqn="sum 21600 0 @3"/><v:f eqn="if @0 @3 0"/><v:f eqn="if @0 21600 @1"/><v:f eqn="if @0 0 @2"/><v:f eqn="if @0 @4 21600"/>'
+            '<v:f eqn="mid @5 @6"/><v:f eqn="mid @8 @5"/><v:f eqn="mid @7 @8"/><v:f eqn="mid @6 @7"/><v:f eqn="sum @6 0 @5"/></v:formulas>'
+            '<v:path textpathok="t" o:connecttype="custom" o:connectlocs="@9,0;@10,10800;@11,21600;@12,10800" o:connectangles="270,180,90,0"/>'
+            '<v:textpath on="t" fitshape="t"/><v:handles><v:h position="#0,bottomRight" xrange="6629,14971"/></v:handles>'
+            '<o:lock v:ext="edit" text="t" shapetype="t"/></v:shapetype>'
+            '<v:shape id="PowerPlusWaterMarkObject1" o:spid="_x0000_s2049" type="#_x0000_t136" '
+            'style="position:absolute;margin-left:0;margin-top:0;width:412.4pt;height:247.45pt;rotation:315;z-index:-251657216;'
+            'mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin" '
+            'o:allowincell="f" fillcolor="silver" stroked="f"><v:fill opacity=".5"/>'
+            '<v:textpath style="font-family:&quot;Calibri&quot;;font-size:1pt" string="DRAFT"/>'
+            '<w10:wrap anchorx="margin" anchory="margin"/></v:shape></w:pict></w:r>')
+    header = d.header_footer("header", p(mark, style="Header"), "default")
+    box = ('<w:pgBorders w:offsetFrom="page">'
+           + "".join(f'<w:{side} w:val="double" w:sz="6" w:space="24" w:color="2F5496"/>' for side in ("top", "left", "bottom", "right"))
+           + "</w:pgBorders>")
+    d.add(label("43: a DRAFT watermark behind the text, a double page border and a cream page color."),
+          p("Draft budget", style="Title"))
+    for k in range(10):
+        d.add(p(prose(4, k)))
+    d.set_section(sect(refs=header, page_borders=box))
+    files["43-watermark-border-color.docx"] = d
     build_phase2(files)
 
     for name, d in sorted(files.items()):

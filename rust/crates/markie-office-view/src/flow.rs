@@ -1085,6 +1085,12 @@ impl FlowLayout {
         line_end(laid, line, last)
     }
 
+    /// Each line's bottom in window coordinates, as last laid out: where
+    /// Page view may break the paragraph across pages.
+    pub fn line_bottoms(&self) -> Vec<Pixels> {
+        self.0.borrow().as_ref().map_or_else(Vec::new, |l| l.lines.iter().map(|line| l.origin.y + line.top + line.height).collect())
+    }
+
     /// The start or end of the visual line holding byte `index`.
     pub fn line_edge(&self, index: usize, end: bool) -> usize {
         let laid = self.0.borrow();

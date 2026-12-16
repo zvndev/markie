@@ -11,9 +11,11 @@
 //!   room above its paragraph's text: the text runs below it, as top and
 //!   bottom wrap has it. Wrapping lines beside it needs per-line exclusions
 //!   in `flow.rs`.
-//! - The sheet has no pages, so the explicit page breaks stand for them. A
-//!   page whose objects are placed against the page (a cover page) keeps the
-//!   text after its break below its lowest object. Real pages replace this.
+//! - Continuous view has no pages, so the explicit page breaks stand for
+//!   them. A page whose objects are placed against the page (a cover page)
+//!   keeps the text after its break below its lowest object. Page view draws
+//!   real pages (view_page.rs) and places each object on the page that holds
+//!   its anchor, so it keeps only the room above paragraphs.
 //!
 //! That room is not in the blocks' measured heights (sheet.rs): the plan
 //! counts it on top of them, and the sheet draws it as a spacer before the
@@ -39,9 +41,9 @@ pub(super) struct Floats {
     key: Option<(DocKey, LookKey, usize)>,
     /// The block each object is drawn with: its anchor paragraph's, through
     /// the text boxes and table cells it sits in.
-    anchors: Vec<Option<usize>>,
+    pub(super) anchors: Vec<Option<usize>>,
     /// The room each block keeps above its text for objects anchored to it.
-    reserve: Vec<f32>,
+    pub(super) reserve: Vec<f32>,
     /// The inline shapes' widths in each block, side by side.
     inline_width: Vec<f32>,
     /// The first block of each page, from the explicit page breaks.
@@ -53,22 +55,23 @@ pub(super) struct Floats {
     page_bottoms: Vec<Option<f32>>,
     /// This frame: the room above each block, every object's box in the
     /// sheet's content, the lowest box edge and the sheet's height.
-    extra: Vec<f32>,
-    placed: Vec<Placed>,
+    pub(super) extra: Vec<f32>,
+    pub(super) placed: Vec<Placed>,
     bottom: f32,
     total: f32,
     /// The part of the sheet's content on screen, and the room drawn beyond it.
     pub(super) view: Option<(Range<f32>, f32)>,
 }
 
-/// One object's box in the sheet's content, in pixels.
+/// One object's box in the sheet's content, in pixels. In Page view, x is
+/// from the body's left edge and y down the pages (view_page.rs).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Placed {
-    index: usize,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub(super) struct Placed {
+    pub(super) index: usize,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) h: f32,
 }
 
 fn hsla_of(color: &ShapeColor) -> Hsla {
@@ -224,6 +227,44 @@ impl WordView {
         self.sheet.floats = Floats { key: Some(key), anchors, reserve, inline_width, firsts, pad_blocks, page_bottoms, ..Floats::default() };
     }
 
+    /// Page view: each object's anchor and the room above each block, read
+    /// once per document and look. Returns whether the file has objects.
+    pub(super) fn page_floats(&mut self) -> bool {
+        if self.editor.rich().floats.is_empty() {
+            if self.sheet.floats.key.is_some() {
+                self.sheet.floats = Floats::default();
+            }
+            return false;
+        }
+        let (Some(doc), Some(look)) = (self.sheet.doc, self.sheet.look) else { return false };
+        let key = (doc, look, self.editor.rich().blocks.len());
+        if self.sheet.floats.key != Some(key) {
+            self.prepare_floats(key);
+        }
+        true
+    }
+
+    /// The room block `i` keeps above its text for objects anchored to it.
+    pub(super) fn float_reserve(&self, i: usize) -> f32 {
+        self.sheet.floats.reserve.get(i).copied().unwrap_or(0.0)
+    }
+
+    /// Where block `b`'s first inline shape starts in a column `width` wide:
+    /// where its paragraph's alignment puts the shapes, side by side.
+    pub(super) fn inline_start(&self, b: usize, width: f32) -> f32 {
+        let row = self.sheet.floats.inline_width.get(b).copied().unwrap_or(0.0);
+        let look = match &self.editor.rich().blocks[b] {
+            Block::Paragraph(id) => self.editor.paragraph(id).map(layout::paragraph_look),
+            Block::Table(_) => None,
+        };
+        let start = match look.as_ref().map(|a| a.alignment) {
+            Some(Alignment::Center) => (width - row) / 2.0,
+            Some(Alignment::Right) => width - row,
+            _ => look.map_or(0.0, |a| a.indent_px * self.zoom),
+        };
+        start.max(0.0)
+    }
+
     /// This frame's boxes and room, from the blocks' heights. Returns the
     /// slots with that room counted in, when there is any: the plan places
     /// the blocks by them.
@@ -282,21 +323,11 @@ impl WordView {
         let mut inline_at: HashMap<usize, f32> = HashMap::new();
         let mut bottom = 0f32;
         for (index, float) in doc.floats.iter().enumerate() {
-            let Some(b) = floats.anchors.get(index).copied().flatten() else { continue };
-            let page = floats.firsts.partition_point(|&f| f <= b).saturating_sub(1);
+            let Some(b) = self.sheet.floats.anchors.get(index).copied().flatten() else { continue };
+            let page = self.sheet.floats.firsts.partition_point(|&f| f <= b).saturating_sub(1);
             let (w, h) = (float.width_points as f32 * scale, float.height_points as f32 * scale);
             let x = if float.inline {
-                let row = floats.inline_width[b];
-                let alignment = match &doc.blocks[b] {
-                    Block::Paragraph(id) => self.editor.paragraph(id).map(layout::paragraph_look),
-                    Block::Table(_) => None,
-                };
-                let start = match alignment.as_ref().map(|a| a.alignment) {
-                    Some(Alignment::Center) => (width - row) / 2.0,
-                    Some(Alignment::Right) => width - row,
-                    _ => alignment.map_or(0.0, |a| a.indent_px * self.zoom),
-                };
-                let at = inline_at.entry(b).or_insert(start.max(0.0));
+                let at = inline_at.entry(b).or_insert_with(|| self.inline_start(b, width));
                 let x = *at;
                 *at += w;
                 x
@@ -312,6 +343,7 @@ impl WordView {
             placed.push(Placed { index, x, y, w, h });
         }
         let any = extra.iter().any(|e| *e > 0.0);
+        let floats = &mut self.sheet.floats;
         floats.extra = extra;
         floats.placed = placed;
         floats.bottom = bottom;
@@ -395,7 +427,7 @@ impl WordView {
 
     /// One object: its shapes in order, each with its fill, line, picture and text.
     #[allow(clippy::too_many_arguments)]
-    fn float_element(&self, float: &FloatingObject, placed: &Placed, beneath: &[&Placed], colors: &PageColors, scale: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn float_element(&self, float: &FloatingObject, placed: &Placed, beneath: &[&Placed], colors: &PageColors, scale: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let doc = self.editor.rich();
         let mut shapes = Vec::with_capacity(float.shapes.len());
         for (k, shape) in float.shapes.iter().enumerate() {
@@ -704,10 +736,12 @@ mod headless {
         assert_eq!(seen, [0, 1, 2], "every object came into view on the way");
     }
 
+    /// Continuous view: Page view draws an object with the page that holds
+    /// its anchor, and builds that page whole (view_page.rs).
     #[::core::prelude::v1::test]
     fn an_object_draws_while_its_anchor_block_is_a_spacer() {
         let mut app = test_app();
-        let mut window = open(&mut app, "27-cover-page.docx", 2.0, ViewMode::Page, false);
+        let mut window = open(&mut app, "27-cover-page.docx", 2.0, ViewMode::Continuous, false);
         // The caret's block is always laid out: put it at the end, away from the cover.
         window.update(|v, _, _| {
             let last = match v.editor.rich().blocks.last() {
@@ -730,10 +764,12 @@ mod headless {
         assert!(matches!(plan.first(), Some(Piece::Space(_))), "the anchor block is a spacer: {plan:?}");
     }
 
+    /// Continuous view, where explicit breaks stand for pages. Page view
+    /// draws the cover on its own page (`page_tests.rs`).
     #[::core::prelude::v1::test]
     fn a_cover_keeps_the_text_after_its_break_below_it_and_heights_stay_the_blocks_own() {
         let mut app = test_app();
-        let window = open(&mut app, "27-cover-page.docx", 1.0, ViewMode::Page, true);
+        let window = open(&mut app, "27-cover-page.docx", 1.0, ViewMode::Continuous, true);
         window.read(|v, _| {
             let floats = &v.sheet.floats;
             // The cover's own seven objects; the eighth is on the next page.
@@ -774,7 +810,8 @@ mod headless {
         window.read(|v, _| {
             let doc = v.editor.rich();
             let star = v.sheet.floats.placed.iter().find(|p| doc.floats[p.index].inline).unwrap();
-            let width = v.sheet.width.unwrap();
+            // Page view: the column the star's paragraph is in.
+            let width = v.page_block_width(v.sheet.floats.anchors[star.index].unwrap());
             assert!((star.x - (width - star.w) / 2.0).abs() < 0.5, "centered like its paragraph: {} in {width}", star.x);
         });
         let window = open(&mut app, "28-pictures-front-behind.docx", 1.0, ViewMode::Page, true);

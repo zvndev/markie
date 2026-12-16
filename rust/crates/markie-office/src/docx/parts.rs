@@ -82,6 +82,25 @@ pub(crate) fn related_docx_part(state: &State, kind: &str) -> Result<Option<Stri
     Ok(Some(resolve_relative(&state.main_part, target)))
 }
 
+/// Every internal relationship of the main document part: id to part name.
+/// Lenient, for display: a part that does not parse gives none.
+pub(crate) fn docx_relationship_targets(state: &State) -> HashMap<String, String> {
+    let Some(source) = docx_part_source(state, &docx_relationships_part(&state.main_part)).ok().flatten() else { return HashMap::new() };
+    let Ok(root) = parse_xml(&source) else { return HashMap::new() };
+    root.children
+        .iter()
+        .filter(|n| n.plain("TargetMode") != Some("External"))
+        .filter_map(|n| {
+            let target = n.plain("Target")?;
+            let name = match target.strip_prefix('/') {
+                Some(abs) => abs.to_string(),
+                None => resolve_relative(&state.main_part, target),
+            };
+            Some((n.plain("Id")?.to_string(), name))
+        })
+        .collect()
+}
+
 /// Resolves a relative target against a source part (`..` pops).
 pub(crate) fn resolve_relative(source_part: &str, target: &str) -> String {
     let mut segments: Vec<&str> = if target.starts_with('/') { vec![] } else { source_part.split('/').collect() };

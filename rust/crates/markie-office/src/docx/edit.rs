@@ -512,7 +512,11 @@ fn format_paragraph(state: &State, paragraph: &XmlElement, format: &ParagraphFor
 }
 
 pub(crate) fn docx_page_layout(root: &XmlElement) -> PageLayout {
-    let section = word_child(word_child(Some(root), "body"), "sectPr");
+    section_page_layout(word_child(word_child(Some(root), "body"), "sectPr"))
+}
+
+/// One section's paper and margins (`w:pgSz`, `w:pgMar`).
+pub(crate) fn section_page_layout(section: Option<&XmlElement>) -> PageLayout {
     let size = word_child(section, "pgSz");
     let margin = word_child(section, "pgMar");
     let twips = |node: Option<&XmlElement>, key: &str, fallback: f64, signed: bool| -> f64 {

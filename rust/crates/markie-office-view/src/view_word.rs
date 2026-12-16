@@ -124,6 +124,9 @@ impl WordView {
     fn word_table_at(&self, table: &Table, colors: &PageColors, depth: usize) -> AnyElement {
         let zoom = self.zoom;
         let doc = self.editor.rich();
+        // Page view: a header's cells are drawn from the header (view_page.rs), and rows report where pages may break.
+        let story = self.story.borrow().clone();
+        let probe = self.take_row_probe();
         let display = &table.display;
         let grid = &display.grid_points;
         let total: f64 = grid.iter().sum();
@@ -159,7 +162,7 @@ impl WordView {
             })
             .children(rows.iter().enumerate().map(|(r, row)| {
                 let row_end = row.last().map_or(0, |(s, n, _)| s + n);
-                h_flex().w_full().items_stretch().children(row.iter().map(|&(start, span, cell)| {
+                h_flex().w_full().items_stretch().relative().children(probe.as_ref().map(super::page::row_probe)).children(row.iter().map(|&(start, span, cell)| {
                     let own = &cell.display;
                     let fraction = (grid[start..(start + span).min(grid.len())].iter().sum::<f64>() / total) as f32;
                     let above = r.checked_sub(1).and_then(|a| cell_at(a, start)).and_then(|c| c.display.borders.bottom.as_ref());
@@ -178,14 +181,16 @@ impl WordView {
                         previous = self.after_px(p);
                         element
                     };
+                    // A header's or footer's cells are in its story, not the document (view_page.rs).
+                    let find = |id: &String| doc.paragraph(id).or_else(|| story.as_ref().and_then(|s| s.get(id)));
                     // A cell with a table in it lists its paragraphs and tables in order.
                     let paragraphs: Vec<AnyElement> = if cell.blocks.is_empty() {
-                        cell.paragraph_ids.iter().filter_map(|id| doc.paragraph(id)).map(&mut paragraph).collect()
+                        cell.paragraph_ids.iter().filter_map(find).map(&mut paragraph).collect()
                     } else {
                         cell.blocks
                             .iter()
                             .filter_map(|block| match block {
-                                Block::Paragraph(id) => doc.paragraph(id).map(&mut paragraph),
+                                Block::Paragraph(id) => find(id).map(&mut paragraph),
                                 Block::Table(id) => doc
                                     .tables
                                     .iter()

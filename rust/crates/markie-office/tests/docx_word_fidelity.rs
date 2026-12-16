@@ -420,6 +420,90 @@ fn a_table_of_contents_entry_in_the_hyperlink_style_is_drawn_plain() {
     assert!(!heading.runs[0].display.plain_link);
 }
 
+#[test]
+fn reads_the_rules_where_a_page_breaks() {
+    let (d, _) = corpus("40-pages-keep-rules.docx");
+    let heading = paragraph(&d, "Section 1");
+    assert!(heading.display.keep_next && heading.display.keep_lines, "headings keep with the next paragraph");
+    assert!(paragraph(&d, "This paragraph keeps its lines together").display.keep_lines);
+    assert!(paragraph(&d, "Widow control is off").display.widows_allowed);
+    assert!(!paragraph(&d, "The committee").display.widows_allowed, "widow control is on by default");
+    assert!(paragraph(&d, "Stall fees by lane").display.page_break_before);
+    let fees = d.tables.iter().find(|t| t.rows.len() > 50).unwrap();
+    assert_eq!(fees.display.header_rows, 1);
+    assert_eq!(d.tables.iter().filter(|t| t.display.header_rows > 0).count(), 1);
+}
+
+#[test]
+fn reads_headers_and_footers_for_first_odd_and_even_pages() {
+    let (d, _) = corpus("41-headers-odd-even.docx");
+    let pages = &d.pages;
+    assert!(pages.even_and_odd);
+    assert_eq!(pages.sections.len(), 2);
+    let (body, appendix) = (&pages.sections[0], &pages.sections[1]);
+    assert!(body.title_page && !appendix.title_page);
+    assert_eq!(body.end, d.blocks.iter().position(|b| matches!(b, Block::Paragraph(id) if d.paragraph(id).unwrap().text.is_empty())).unwrap() + 1);
+    assert_eq!(appendix.end, d.blocks.len());
+    assert_eq!((appendix.number_start, appendix.number_format.as_deref()), (Some(1), Some("lowerRoman")));
+    let text = |story: Option<usize>| -> String {
+        let story = &pages.stories[story.expect("a story")];
+        story.paragraphs.iter().map(|p| p.text.clone()).collect::<Vec<_>>().join("|")
+    };
+    assert!(text(body.headers.first).contains("Harbor Lane Cooperative"));
+    assert!(text(body.headers.default).contains("Odd page"));
+    assert!(text(body.headers.even).starts_with("Even page"));
+    assert_eq!(body.footers.first, None, "a title page with no first footer has an empty footer");
+    // The appendix names its own default header and footer and keeps the body's even ones, as Word does.
+    assert_ne!(appendix.headers.default, body.headers.default);
+    assert_eq!(appendix.headers.even, body.headers.even);
+    assert_eq!(appendix.footers.even, body.footers.even);
+    let head = &pages.stories[appendix.headers.default.unwrap()];
+    assert_eq!(head.tables.len(), 1, "the appendix header is a table");
+    assert!(head.paragraph(&head.tables[0].rows[0].cells[1].paragraph_ids[0]).unwrap().text.contains("Appendix"));
+    // Page number fields are found in the footers, and their cached results stay as the run text.
+    let foot = &pages.stories[body.footers.default.unwrap()];
+    let kinds: Vec<PageField> = foot.fields.iter().map(|(_, f)| *f).collect();
+    assert_eq!(kinds, [PageField::Page, PageField::NumPages]);
+    let appendix_foot = &pages.stories[appendix.footers.default.unwrap()];
+    assert_eq!(appendix_foot.fields.iter().map(|(_, f)| *f).collect::<Vec<_>>(), [PageField::Page, PageField::SectionPages]);
+    // Headers and footers stay out of the body's paragraphs, so edits and find never reach them.
+    assert!(!d.paragraphs.iter().any(|p| p.text.contains("Odd page")));
+    assert_eq!(format_page_number(4, Some("lowerRoman")), "iv");
+}
+
+#[test]
+fn reads_each_sections_own_paper_and_columns() {
+    let (d, _) = corpus("42-landscape-columns.docx");
+    let sections = &d.pages.sections;
+    assert_eq!(sections.len(), 4);
+    assert_eq!(sections[0].layout.orientation, Orientation::Portrait);
+    assert_eq!((sections[1].layout.width_points, sections[1].layout.height_points), (792.0, 612.0));
+    assert_eq!(sections[1].layout.orientation, Orientation::Landscape);
+    assert_eq!(sections[2].layout.orientation, Orientation::Portrait);
+    assert_eq!(sections[3].start, SectionStart::Continuous);
+    assert_eq!((sections[3].columns.count, sections[3].columns.space_points, sections[3].columns.separator), (3, 21.6, true));
+    assert!(sections.windows(2).all(|w| w[0].end < w[1].end));
+    assert_eq!(sections[3].end, d.blocks.len());
+}
+
+#[test]
+fn reads_a_watermark_a_page_border_and_a_page_color() {
+    let (d, _) = corpus("43-watermark-border-color.docx");
+    assert_eq!(d.pages.color.as_deref(), Some("FFF8E5"));
+    let section = &d.pages.sections[0];
+    let borders = section.borders.as_ref().expect("page borders");
+    let top = borders.borders.top.as_ref().unwrap();
+    // A double line of 0.75 pt draws 2.25 pt wide: two lines and the gap between them.
+    assert_eq!((top.style, top.width_points, top.space_points, top.color.as_deref()), (BorderStyle::Double, 2.25, 24.0, Some("2F5496")));
+    assert!(!borders.from_text);
+    let header = &d.pages.stories[section.headers.default.unwrap()];
+    let mark = header.watermark.as_ref().expect("a watermark");
+    assert_eq!(mark.text, "DRAFT");
+    assert_eq!((mark.color.as_deref(), mark.opacity, mark.rotation), (Some("C0C0C0"), 0.5, 315.0));
+    assert_eq!((mark.width_points, mark.height_points), (412.4, 247.45));
+    assert_eq!(mark.font_family.as_deref(), Some("Calibri"));
+}
+
 // ---- Word fidelity phase 2, lane R (ENG-9524) ----
 
 #[test]
@@ -501,6 +585,30 @@ fn numbers_footnote_and_endnote_marks_and_reads_the_notes() {
     assert!(!d.can_edit);
     let (d, _) = corpus("19-footnotes.docx");
     assert_eq!(d.notes.len(), 2);
+}
+
+/// Page view sets a footnote at the foot of the page its mark is on: each
+/// note knows the body paragraph and the byte its first mark is drawn at.
+#[test]
+fn each_note_knows_where_its_mark_sits_in_the_body() {
+    let (d, _) = corpus("34-footnotes-endnotes.docx");
+    for note in &d.notes {
+        let at = note.reference.as_ref().unwrap_or_else(|| panic!("note {} has no reference", note.mark));
+        let paragraph = d.paragraph(&at.paragraph_id).unwrap();
+        assert!(!paragraph.id.starts_with("note~"));
+        // The mark's run starts at that byte.
+        let mut offset = 0;
+        let run = paragraph.runs.iter().find(|r| {
+            let here = offset == at.offset && r.display.note_mark.as_deref() == Some(note.mark.as_str());
+            offset += r.text.len();
+            here
+        });
+        assert!(run.is_some(), "mark {} at {} in {:?}", note.mark, at.offset, paragraph.text);
+    }
+    // The notes are in the order of their marks, so the paragraphs follow the body's.
+    let body: Vec<&str> = d.paragraphs.iter().map(|p| p.id.as_str()).collect();
+    let footnotes: Vec<usize> = d.notes.iter().filter(|n| n.kind == NoteKind::Footnote).map(|n| body.iter().position(|id| *id == n.reference.as_ref().unwrap().paragraph_id).unwrap()).collect();
+    assert!(footnotes.is_sorted(), "{footnotes:?}");
 }
 
 /// A file may ask notes to start at any number. Counting on from the

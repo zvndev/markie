@@ -239,6 +239,13 @@ pub struct ParagraphDisplay {
     /// The document's default stop interval (`w:defaultTabStop`); 0 when the
     /// file is not a Word file.
     pub default_tab_points: f64,
+    /// `w:keepNext`: on the same page as the paragraph after it.
+    pub keep_next: bool,
+    /// `w:keepLines`: never split across pages.
+    pub keep_lines: bool,
+    /// `w:widowControl` turned off: one line may be left alone at the top or
+    /// bottom of a page. Word's default keeps two.
+    pub widows_allowed: bool,
     /// Bar tabs (`w:tab w:val="bar"`): a vertical line at each position,
     /// measured like a stop. They are not stops.
     pub bar_tabs: Vec<f64>,
@@ -280,6 +287,9 @@ pub struct TableDisplay {
     pub indent_points: f64,
     /// Cell margins: top, left, bottom, right.
     pub cell_margins_points: [f64; 4],
+    /// Rows from the top marked `w:tblHeader`: Word repeats them at the top
+    /// of each page the table reaches.
+    pub header_rows: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -343,6 +353,12 @@ pub struct PageLayout {
     pub margin_left_points: f64,
 }
 
+impl Default for PageLayout {
+    fn default() -> Self {
+        DEFAULT_PAGE_LAYOUT
+    }
+}
+
 pub const DEFAULT_PAGE_LAYOUT: PageLayout = PageLayout {
     width_points: 612.0,
     height_points: 792.0,
@@ -352,6 +368,135 @@ pub const DEFAULT_PAGE_LAYOUT: PageLayout = PageLayout {
     margin_bottom_points: 72.0,
     margin_left_points: 72.0,
 };
+
+/// How Word lays a file out on pages (DOCX): its sections and their headers
+/// and footers. Display only, like `ParagraphDisplay`: it is never written
+/// back, and nothing that edits the document reads it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageSetup {
+    /// The body's sections in order. Empty for a file with no Word
+    /// sections (RTF, ODT): it has one, `RichDocument::page_layout`.
+    pub sections: Vec<Section>,
+    /// Headers and footers, which sections refer to by index.
+    pub stories: Vec<Story>,
+    /// `w:evenAndOddHeaders`: even pages take the even header and footer.
+    pub even_and_odd: bool,
+    /// `w:background`: the page color, six hex digits.
+    pub color: Option<String>,
+}
+
+/// How a section starts (`w:type`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SectionStart {
+    #[default]
+    NextPage,
+    Continuous,
+    EvenPage,
+    OddPage,
+    NextColumn,
+}
+
+/// A section's columns (`w:cols`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Columns {
+    /// Each column's width and the space after it, in points, when the
+    /// file sets them one by one. Empty for equal columns.
+    pub widths: Vec<(f64, f64)>,
+    pub count: u32,
+    pub space_points: f64,
+    /// `w:sep`: a line between columns.
+    pub separator: bool,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Self { widths: Vec::new(), count: 1, space_points: 36.0, separator: false }
+    }
+}
+
+/// A section's headers or footers: the story for the default, first and
+/// even pages, as indices into `PageSetup::stories`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorySet {
+    pub default: Option<usize>,
+    pub first: Option<usize>,
+    pub even: Option<usize>,
+}
+
+/// A page border (`w:pgBorders`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageBorders {
+    pub borders: Borders,
+    /// The borders' space is measured from the text, not the paper's edge.
+    pub from_text: bool,
+    /// Only on the first page (`w:display="firstPage"`), or on every page
+    /// but the first (`notFirstPage`).
+    pub first_only: bool,
+    pub not_first: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Section {
+    /// Body blocks before this index, after the previous section's end,
+    /// are in this section.
+    pub end: usize,
+    pub layout: PageLayout,
+    /// From the paper's edge to the header's top and the footer's bottom.
+    pub header_points: f64,
+    pub footer_points: f64,
+    pub start: SectionStart,
+    pub columns: Columns,
+    /// `w:titlePg`: the first page takes the first-page header and footer.
+    pub title_page: bool,
+    /// `w:pgNumType`: where page numbers restart, and their format
+    /// (`decimal`, `lowerRoman`, `upperLetter`...).
+    pub number_start: Option<u32>,
+    pub number_format: Option<String>,
+    pub headers: StorySet,
+    pub footers: StorySet,
+    pub borders: Option<PageBorders>,
+}
+
+/// A field whose text depends on the page it is drawn on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageField {
+    Page,
+    NumPages,
+    SectionPages,
+}
+
+/// Text drawn large and faint behind every page: Word's watermark.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watermark {
+    pub text: String,
+    pub font_family: Option<String>,
+    /// Six hex digits.
+    pub color: Option<String>,
+    pub opacity: f64,
+    /// Clockwise, in degrees.
+    pub rotation: f64,
+    pub width_points: f64,
+    pub height_points: f64,
+}
+
+/// A header or footer: its own paragraphs and tables, in no list of the
+/// body's. Display only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Story {
+    pub blocks: Vec<Block>,
+    pub paragraphs: Vec<Paragraph>,
+    pub tables: Vec<Table>,
+    /// Runs whose text is a page-number field's result: the view draws the
+    /// page's own number there.
+    pub fields: Vec<(String, PageField)>,
+    pub watermark: Option<Watermark>,
+}
+
+impl Story {
+    pub fn paragraph(&self, id: &str) -> Option<&Paragraph> {
+        self.paragraphs.iter().find(|p| p.id == id)
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableCell {
@@ -447,6 +592,18 @@ pub struct Note {
     /// The number Word draws for it, in the note's own format.
     pub mark: String,
     pub paragraph_ids: Vec<String>,
+    /// Where its first mark sits in the body, for Page view's foot of the
+    /// page. `None` when the mark is outside the body's paragraphs (in a
+    /// text box).
+    pub reference: Option<NoteReference>,
+}
+
+/// A note's mark in the body: its paragraph (a table cell's included) and
+/// the byte of the paragraph's text the mark is drawn before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteReference {
+    pub paragraph_id: String,
+    pub offset: usize,
 }
 
 /// A drawing's color: six hex digits and an opacity from 0 to 1 (DOCX only).
@@ -625,6 +782,8 @@ pub struct RichDocument {
     pub tables: Vec<Table>,
     pub blocks: Vec<Block>,
     pub page_layout: PageLayout,
+    /// Sections, headers and footers (DOCX). Display only.
+    pub pages: PageSetup,
     pub comments: Vec<Comment>,
     pub styles: Vec<NamedStyle>,
     pub images: Vec<Picture>,

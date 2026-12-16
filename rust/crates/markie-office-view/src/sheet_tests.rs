@@ -33,11 +33,17 @@ fn scroll(app: &mut TestApp, window: &mut Window, y: f32) {
     draw(app, window);
 }
 
-/// Every paragraph drawn, with where it was painted.
+/// Every paragraph drawn, with where it was painted: each copy's part on
+/// screen, when Page view splits a paragraph across pages.
 fn painted(window: &Window) -> Vec<(String, Bounds<Pixels>)> {
-    let mut out: Vec<_> = window.read(|v, _| v.painted.borrow().iter().map(|(id, p)| (id.clone(), p.layout.bounds())).collect());
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<_> = window.read(|v, _| v.painted.borrow().iter().flat_map(|(id, p)| p.visible().map(|(_, b)| (id.clone(), b)).collect::<Vec<_>>()).collect());
+    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.top().partial_cmp(&b.1.top()).unwrap()));
     out
+}
+
+/// Paragraph `id`'s copy drawn at `bounds`, else its first copy.
+fn copy_of(some: &[(String, Bounds<Pixels>)], id: &str, bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    some.iter().filter(|(i, _)| i == id).find(|(_, b)| *b == bounds).or_else(|| some.iter().find(|(i, _)| i == id)).map(|(_, b)| *b)
 }
 
 fn extent(window: &Window) -> (Pixels, Point<Pixels>) {
@@ -74,7 +80,7 @@ fn the_sheet_draws_every_block_where_drawing_all_of_them_does() {
             let on_screen: Vec<_> = every.iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect();
             assert!(!on_screen.is_empty());
             for (id, bounds) in on_screen {
-                let lazy_bounds = some.iter().find(|(i, _)| i == id).map(|(_, b)| *b);
+                let lazy_bounds = copy_of(&some, id, *bounds);
                 assert_eq!(lazy_bounds, Some(*bounds), "paragraph {id} at zoom {zoom} in {mode:?}, scrolled to {y}");
             }
             // A click anywhere in the view finds the same text.
@@ -124,7 +130,7 @@ fn word_files_draw_where_drawing_every_block_does() {
                 (drawn, total) = (drawn + some.len(), total + every.len());
                 let view = all.read(|v, _| v.scroll.bounds());
                 for (id, bounds) in every.iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()) {
-                    let lazy_bounds = some.iter().find(|(i, _)| i == id).map(|(_, b)| *b);
+                    let lazy_bounds = copy_of(&some, id, *bounds);
                     assert_eq!(lazy_bounds, Some(*bounds), "{name}: paragraph {id} at zoom {zoom} in {mode:?}, scrolled to {y}");
                 }
             }
@@ -215,7 +221,7 @@ fn a_zoom_or_a_mode_change_mid_document_lands_where_drawing_every_block_does() {
         let every: Vec<_> = painted(all).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect();
         assert!(every.len() > 3, "{when}");
         for (id, bounds) in every {
-            assert_eq!(some.iter().find(|(i, _)| *i == id).map(|(_, b)| *b), Some(bounds), "{id} {when}");
+            assert_eq!(copy_of(&some, &id, bounds), Some(bounds), "{id} {when}");
         }
     };
     for y in [max * 0.45, max * 0.9] {
@@ -278,7 +284,7 @@ fn an_edit_off_screen_moves_the_view_as_drawing_every_block_does() {
         let view = all.read(|v, _| v.scroll.bounds());
         let some = painted(lazy);
         for (id, bounds) in painted(all).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()) {
-            assert_eq!(some.iter().find(|(i, _)| *i == id).map(|(_, b)| *b), Some(bounds), "{id} {when}");
+            assert_eq!(copy_of(&some, &id, bounds), Some(bounds), "{id} {when}");
         }
     };
     // The very next frame already matches: changed blocks are drawn in the flow.
@@ -295,31 +301,43 @@ fn an_edit_off_screen_moves_the_view_as_drawing_every_block_does() {
     compare(&all, &lazy, "back near the top");
 }
 
+/// In Page view the text at the view's top holds still from the first
+/// frame. The rest of the screen holds still from the frame after the blocks
+/// on it were first measured: the jump's own frame breaks its pages at those
+/// blocks' estimated lines and rows (ENG-9525).
 #[::core::prelude::v1::test]
 fn the_view_holds_still_while_the_rest_of_the_document_is_measured() {
     let bytes = fixture(40);
-    let mut app = test_app();
-    let mut lazy = open_view(&mut app, &bytes, size(px(1180.), px(820.)));
-    draw(&mut app, &lazy);
-    // Jump deep into blocks not measured yet, as dragging the scrollbar does.
-    lazy.update(|v, _, _| v.scroll.set_offset(point(px(0.), px(-20000.))));
-    draw(&mut app, &lazy);
-    let on_screen = |w: &Window| {
-        let view = w.read(|v, _| v.scroll.bounds());
-        painted(w).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect::<Vec<_>>()
-    };
-    let first = on_screen(&lazy);
-    assert!(first.len() > 3);
-    let mut frames = 0;
-    while lazy.read(|v, _| v.sheet.slots.iter().any(|s| s.height.is_none())) {
+    for mode in [ViewMode::Continuous, ViewMode::Page] {
+        let mut app = test_app();
+        let mut lazy = open_view_in(&mut app, &bytes, mode);
         draw(&mut app, &lazy);
-        assert_eq!(on_screen(&lazy), first, "frame {frames} of measuring");
-        frames += 1;
-        assert!(frames < 100);
+        // Jump deep into blocks not measured yet, as dragging the scrollbar does.
+        lazy.update(|v, _, _| v.scroll.set_offset(point(px(0.), px(-20000.))));
+        draw(&mut app, &lazy);
+        let on_screen = |w: &Window| {
+            let view = w.read(|v, _| v.scroll.bounds());
+            painted(w).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect::<Vec<_>>()
+        };
+        let mut first = on_screen(&lazy);
+        assert!(first.len() > 3);
+        let mut frames = 0;
+        while lazy.read(|v, _| v.sheet.slots.iter().any(|s| s.height.is_none())) {
+            draw(&mut app, &lazy);
+            let now = on_screen(&lazy);
+            assert_eq!(now.first(), first.first(), "{mode:?}: the text at the top, frame {frames} of measuring");
+            if mode == ViewMode::Page && frames == 0 {
+                first = now;
+            } else {
+                assert_eq!(now, first, "{mode:?}: frame {frames} of measuring");
+            }
+            frames += 1;
+            assert!(frames < 100);
+        }
+        assert!(frames > 2, "{mode:?}: measuring took several frames ({frames})");
+        draw(&mut app, &lazy);
+        assert_eq!(on_screen(&lazy), first, "{mode:?}");
     }
-    assert!(frames > 2, "measuring took several frames ({frames})");
-    draw(&mut app, &lazy);
-    assert_eq!(on_screen(&lazy), first);
 }
 
 fn open_view_in(app: &mut TestApp, bytes: &[u8], mode: ViewMode) -> Window {
@@ -342,7 +360,7 @@ fn same_view(all: &Window, lazy: &Window, when: &str) {
     let every: Vec<_> = painted(all).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect();
     assert!(every.len() > 3, "{when}");
     for (id, bounds) in every {
-        assert_eq!(some.iter().find(|(i, _)| *i == id).map(|(_, b)| *b), Some(bounds), "{id} {when}");
+        assert_eq!(copy_of(&some, &id, bounds), Some(bounds), "{id} {when}");
     }
 }
 

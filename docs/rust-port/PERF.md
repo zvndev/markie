@@ -27,6 +27,15 @@ Medians of 3 runs of the old view and 4 of the new, run in turns. All times are 
 
 The iPad-sized "before" medians run high: one of their three runs started under a load average of 141 and ended under 801. In the Mac rows, the runs' scroll frames agree within 3% and their keys within 27%.
 
+Re-measured after taking in the Word fidelity work (#210), at 27cae120: medians of four runs of the new view, under a load average of 180 to 620. The fixture carries few Word looks, so this shows the merge cost the sheet nothing, not what a heavily styled file costs.
+
+| Window | Document | Open | Scroll frame | Key |
+|---|---|---|---|---|
+| Mac | 50 pages | 37 | 1.53 | 2.20 |
+| Mac | 500 pages | 210 | 1.54 | 2.66 |
+| iPad-sized | 50 pages | 54 | 1.48 | 2.27 |
+| iPad-sized | 500 pages | 247 | 1.33 | 1.87 |
+
 The zoom step, from its own test (`zoom_cost`): five steps at the end of the 500-page document, iPad-sized window, in the quietest run of each.
 
 | | First frame after the step | The next frame | The one after |
@@ -42,8 +51,8 @@ Under heavier load, single first frames after a zoom reached 1.2 to 3.4 s in the
 |---|---|---|
 | The view lends the document to each block instead of cloning it every frame | `view.rs` `render_sheet` | One copy of the document a frame fewer |
 | Only blocks on screen, half a screen either way, the caret's and the selection anchor's are built. The rest are spacers as tall as the blocks were when last drawn | `sheet.rs` `plan`, `view.rs` | A frame builds about one screen, at any length |
-| Each drawn block reports its laid-out height. A height holds until the block's content, the zoom, the view mode or the sheet's width changes. A block's content is fingerprinted from its text, runs, style, spacing, list, pictures and page breaks | `sheet.rs` `hash_paragraph`, `view.rs` `rebuild_sheet` | Spacers are exact, so every block sits where it did |
-| Blocks not measured yet count as an estimate from their text. 48 a frame are laid out hidden, out of the flow; the next frame moves the scroll by what they changed above the view | `sheet.rs` `settled_shift` | The view holds still while the document is measured |
+| Each drawn block reports its laid-out height. A height holds until the block's content, the zoom, the view mode or the sheet's width changes. A block's content is fingerprinted from its text, runs, style, spacing, list, pictures and page breaks, and from the Word looks it carries whole (borders, shading, indents, tab stops, line rules, run effects, a table's grid) | `sheet.rs` `hash_paragraph`, `view.rs` `rebuild_sheet` | Spacers are exact, so every block sits where it did |
+| Blocks not measured yet count as an estimate from their text, on the device-pixel grid as laid-out heights are. 48 a frame are laid out hidden, out of the flow; the next frame moves the scroll by what they changed above the view | `sheet.rs` `settled_shift` | The view holds still while the document is measured, to the device pixel |
 | A paragraph's lookup by id uses a map rebuilt once per document version. It was a search through every paragraph, for every block, so a frame grew with the square of the document | `editor.rs` `paragraph_index` | |
 | Page-break hints are found in one pass a document version, not per block | `layout.rs` `break_hints` | |
 | A paragraph drawn again with the same text, runs and width keeps last frame's lines | `flow.rs` `FlowText::keep` | Scrolling shapes only what comes into view |
@@ -52,6 +61,7 @@ Under heavier load, single first frames after a zoom reached 1.2 to 3.4 s in the
 What keeps the view the same:
 
 - `sheet_tests.rs` draws the same document twice, once building every block as before. At zooms 1, 1.25 and 0.75, in Page and Continuous view, scrolled to five places, every paragraph on screen is painted at the same pixels, the sheet is as tall, and clicks at four points find the same text.
+- The same check over the Word fidelity corpus's 24 files (borders and shading, tab stops, Word tables, numbering, pictures, text boxes), zoomed in a short window so most of each file is spacers.
 - Arrow keys through several screens, ⌘↓ and ⌘↑, and arrows up from the end move the caret and the view as before.
 - An edit far above the view moves the view as before, on the very next frame.
 - A zoom step or a view switch mid-document lands on the same text, at the same offset, on the very next frame. Without the relayout above the view, it landed 4.4 px off.

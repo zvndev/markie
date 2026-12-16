@@ -522,7 +522,7 @@ impl Workspace {
     /// Copy all.
     pub(super) fn document_mode(&self) -> bool {
         self.doc.as_ref().is_some_and(|d| {
-            let office = matches!(d.kind, DocKind::Office(_) | DocKind::Engine);
+            let office = matches!(d.kind, DocKind::Office(_) | DocKind::Engine(_));
             document_mode_for(office, matches!(d.kind, DocKind::Text { .. }), d.format, d.large)
         })
     }

@@ -21,7 +21,7 @@ use gpui_kit::component::WindowExt as _;
 
 use markie_core::formats::{self, Newline, Representation, TextEncoding};
 use markie_office::model::{Format, TextEdit};
-use markie_office::rich_document::{OfficeDocument, export_rich_document, open_rich_document, replace_rich_text};
+use markie_office::rich_document::{OfficeDocument, export_rich_document, replace_rich_text};
 use markie_vault::backup::{BackupFile, RestoreReport, VAULT_BACKUP_FILE_NAME, read_vault_backup_file, restore_vault_backup_file, write_vault_backup_file};
 use markie_vault::clipboard::{CLEAR_AFTER, SecretClipboard, ThreadScheduler};
 use markie_vault::device::{Biometric, DeviceKeeper, KeychainSecretStore, PromptDeclined, SecretStore, TouchIdKeeper, TouchIdStatus};
@@ -294,7 +294,12 @@ impl SecureDoc {
                 Err(_) => Body::Opaque,
             },
             Representation::Bytes if formats::classify(&name) == formats::FormatKind::Docx => {
-                open_rich_document(Format::Docx, &bytes).map(|doc| Body::Docx(Box::new(doc))).unwrap_or(Body::Opaque)
+                // A reader panic is logged and the file stays opaque, as one
+                // the reader turned down does.
+                super::office::read_document(formats::FormatKind::Docx, Format::Docx, &bytes)
+                    .inspect_err(super::office::log_reader_crash)
+                    .map(|doc| Body::Docx(Box::new(doc)))
+                    .unwrap_or(Body::Opaque)
             }
             Representation::Bytes => Body::Opaque,
         };
@@ -2251,7 +2256,7 @@ mod tests {
         repo.save(Some(&id), &doc.current_bytes().unwrap(), &meta).unwrap();
         repo.lock();
         repo.unlock(passphrase).unwrap();
-        let reopened = open_rich_document(Format::Docx, &repo.read(&id).unwrap().document.bytes).unwrap();
+        let reopened = markie_office::rich_document::open_rich_document(Format::Docx, &repo.read(&id).unwrap().document.bytes).unwrap();
         assert_eq!(reopened.paragraphs[0].text, "After");
     }
 

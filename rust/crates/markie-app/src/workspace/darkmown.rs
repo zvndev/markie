@@ -152,7 +152,17 @@ impl Default for DarkmownState {
 /// `MARKIE_RS_DEBUG_WD=1` traces compiles and frame updates to stderr.
 fn trace(message: impl FnOnce() -> String) {
     if std::env::var("MARKIE_RS_DEBUG_WD").is_ok_and(|v| v == "1") {
-        eprintln!("markie-rs wd: {}", message());
+        let message = message();
+        // iPad: an app the UI tests launch has no stderr anyone reads, so the
+        // lines also go to the container's tmp/markie-wd-trace.log (AuditJTests K20).
+        #[cfg(target_os = "ios")]
+        {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("markie-wd-trace.log")) {
+                let _ = writeln!(f, "markie-rs wd: {message}");
+            }
+        }
+        eprintln!("markie-rs wd: {message}");
     }
 }
 

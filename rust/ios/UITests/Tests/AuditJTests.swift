@@ -282,4 +282,39 @@ final class AuditJTests: XCTestCase {
         shot("k19-2-after-link")
         XCTAssertEqual(safari.state, .runningForeground, "the web link opens in Safari")
     }
+
+    /// ENG-9513: Darkmown trust belongs to the text, not the window. Trusted
+    /// in the first window, the same .wd opens trusted in a second one, and
+    /// Revoke trust there takes it back. GPUI draws no accessibility tree,
+    /// so the test reads the preview's own trace (MARKIE_RS_DEBUG_WD, which
+    /// on iPad also goes to the container's tmp/markie-wd-trace.log): each
+    /// frame the preview builds says whether it is trusted.
+    func testK20DarkmownTrustInEveryWindow() {
+        let trace = (env["SIM_DATA"]! as NSString).appendingPathComponent("tmp/markie-wd-trace.log")
+        try? FileManager.default.removeItem(atPath: trace)
+        /// The trust of the newest frame the preview built, in any window.
+        func lastFrameTrusted() -> Bool? {
+            let lines = ((try? String(contentsOfFile: trace, encoding: .utf8)) ?? "").split(separator: "\n")
+            guard let last = lines.last(where: { $0.contains("frame shows") }) else { return nil }
+            return last.contains("trusted=true")
+        }
+        launch("Everything.wd", extra: ["MARKIE_RS_DEBUG_WD": "1"])
+        XCTAssertEqual(lastFrameTrusted(), false, "the .wd opens untrusted")
+        at(955, 134).tap()     // Trust this document
+        step(3)
+        XCTAssertEqual(lastFrameTrusted(), true, "Trust rebuilds the frame trusted")
+        // A second window, then the .wd again from its Recent list.
+        app.typeKey("n", modifierFlags: [.command, .alternate])
+        step(5)
+        at(25, 191).tap()      // Recent, in the second window
+        step(2)
+        at(110, 330).tap()     // the first card: Everything.wd
+        step(5)
+        shot("k20-1-wd-trusted-in-second-window")
+        XCTAssertEqual(lastFrameTrusted(), true, "the second window shows the same text trusted")
+        at(976, 134).tap()     // Revoke trust, in the second window
+        step(3)
+        shot("k20-2-wd-revoked-in-second-window")
+        XCTAssertEqual(lastFrameTrusted(), false, "Revoke trust in the second window takes it back")
+    }
 }

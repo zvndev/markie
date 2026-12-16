@@ -1434,6 +1434,22 @@ impl DocxDocument {
         })
     }
 
+    /// Whether any edited run now holds a literal tab or line break inside
+    /// its text, as some tools other than Word write. In-place edits refuse
+    /// those characters, so undoing such an edit in place would fail: the
+    /// editor takes the snapshot path for it instead.
+    pub fn edits_touch_literal_breaks(&self, edits: &[TextEdit]) -> bool {
+        edits.iter().any(|e| {
+            self.state.edit_index.run_nodes.get(&e.run_id).is_some_and(|node| {
+                self.doc
+                    .paragraphs
+                    .get(node.paragraph_index)
+                    .and_then(|p| p.runs.get(node.run_index))
+                    .is_some_and(|run| run.text.contains(['\t', '\n']))
+            })
+        })
+    }
+
     fn prepare_text_edits(&self, edits: &[TextEdit]) -> Result<Option<PreparedTextEdits>> {
         require_editable(self)?;
         let run_nodes = &self.state.edit_index.run_nodes;
@@ -1506,7 +1522,10 @@ impl DocxDocument {
                 end - start
             };
             next_len += full_xml.len() as isize - prev_len as isize;
-            if node.cache_split.is_none() && full_xml == &self.state.source[start..end] {
+            // Back to the text the stored XML already holds (an undo after a
+            // structural edit gave the run new XML): keep those bytes, so the
+            // run is not rewritten with a new `xml:space` or tag form.
+            if node.cache_split.is_none() && (full_xml == &self.state.source[start..end] || edit.text == node.text) {
                 pending_updates.insert(edit.run_id.clone(), None);
             } else {
                 pending_updates.insert(edit.run_id.clone(), Some(PendingRunEdit { text: edit.text.clone(), xml: full_xml, start, end }));

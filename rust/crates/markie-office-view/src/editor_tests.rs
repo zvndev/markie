@@ -645,3 +645,52 @@ fn word_autosave_recovery_round_trips_incremental_edits_and_undo() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Some tools other than Word write a real tab inside `<w:t>`. Deleting it
+/// and then undoing must bring it back, not drop the undo step.
+#[test]
+fn undo_restores_a_run_that_held_a_literal_tab() {
+    let bytes = docx_body("<w:p><w:r><w:t xml:space=\"preserve\">left\tright</w:t></w:r></w:p>");
+    let mut editor = WordEditor::new(open_rich_document(Format::Docx, &bytes).unwrap());
+    assert_eq!(texts(editor.rich()), ["left\tright"]);
+    caret(&mut editor, 0, 5);
+    assert!(editor.backspace());
+    assert_eq!(texts(editor.rich()), ["leftright"]);
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["left\tright"]);
+    assert!(editor.error.is_none());
+    editor.redo();
+    assert_eq!(texts(editor.rich()), ["leftright"]);
+    assert_eq!(texts(&reopen(&editor)), ["leftright"]);
+}
+
+/// After a structural edit gives the runs new XML, typing and then undoing
+/// must leave those bytes as they were, not rewrite the run's tag.
+#[test]
+fn undo_after_a_merge_keeps_the_runs_bytes() {
+    let bytes = docx_body("<w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:p><w:r><w:t>world</w:t></w:r></w:p>");
+    let mut editor = WordEditor::new(open_rich_document(Format::Docx, &bytes).unwrap());
+    caret(&mut editor, 1, 0);
+    assert!(editor.backspace());
+    assert_eq!(texts(editor.rich()), ["Helloworld"]);
+    let merged = editor.export().unwrap();
+    for offset in [2, 10] {
+        caret(&mut editor, 0, offset);
+        editor.replace_selection("!");
+        editor.undo();
+        assert_eq!(texts(editor.rich()), ["Helloworld"]);
+        assert_eq!(editor.export().unwrap(), merged, "typing at {offset} then undoing");
+    }
+}
+
+/// The smallest DOCX package around `body`, for XML that `create_rich_document`
+/// would never write.
+fn docx_body(body: &str) -> Vec<u8> {
+    use markie_office::zip::{ZipEntry, write_zip};
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr/></w:body></w:document>"#
+    );
+    let types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    write_zip(&[ZipEntry::new("[Content_Types].xml", types), ZipEntry::new("_rels/.rels", rels), ZipEntry::new("word/document.xml", document)], Default::default()).unwrap()
+}

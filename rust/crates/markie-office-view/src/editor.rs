@@ -574,7 +574,8 @@ impl WordEditor {
     }
 
     fn apply_text_edits(&mut self, edits: &[TextEdit], after: Option<TextRange>) -> Result<(), String> {
-        let use_in_place = matches!(&self.doc, OfficeDocument::Docx(d) if !d.edits_invalidate_derived(edits));
+        let use_in_place =
+            matches!(&self.doc, OfficeDocument::Docx(d) if !d.edits_invalidate_derived(edits) && !d.edits_touch_literal_breaks(edits));
         if use_in_place {
             let OfficeDocument::Docx(docx) = &mut self.doc else { unreachable!() };
             if let Some(patch) = docx.replace_text_in_place(edits).map_err(message)? {
@@ -633,7 +634,14 @@ impl WordEditor {
                         HistoryState::TextDelta { inverse: patch.inverse, revision: patch.previous_revision }
                     }
                     Ok(None) => HistoryState::TextDelta { inverse, revision: self.doc.revision },
-                    Err(_) => return,
+                    Err(error) => {
+                        // Keep the step, so it is not lost without a word,
+                        // and say why it did not apply.
+                        let kept = HistoryEntry { state: HistoryState::TextDelta { inverse, revision }, ..entry };
+                        if from_undo { self.undo.push(kept) } else { self.redo.push(kept) }
+                        self.error = Some(format!("{} could not be applied: {}", if from_undo { "Undo" } else { "Redo" }, message(error)));
+                        return;
+                    }
                 }
             }
         };

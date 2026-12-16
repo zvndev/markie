@@ -19,12 +19,20 @@ DOCS="$DATA/Documents/Markie/word-fidelity"
 rm -rf "$DOCS"
 mkdir -p "$DOCS" "$DATA/tmp"
 SEEDED="$DATA/tmp/word-fidelity.list"
-: > "$SEEDED"
-while IFS=$'\t' read -r path name screens; do
-  [[ -n "$path" ]] || continue
-  cp "$path" "$DOCS/$name.docx"
-  printf '%s\t%s\t%s\n' "$DOCS/$name.docx" "$name" "$screens" >> "$SEEDED"
-done < "$LIST"
 xcrun simctl ui "$UDID" appearance light
-TEST_RUNNER_WF_LIST="$SEEDED" TEST_RUNNER_WF_OUT="$OUT" TEST_RUNNER_WF_STEP="${WF_STEP:-1000}" \
-  MARKIE_UITEST_CLASS=WordFidelityOTests scripts/ios-uitest.sh "$OUT"
+# Now and then the simulator fails to start the app ("does not have a process
+# ID"), which ends the test. Run again for the files with no last screen yet.
+for attempt in 1 2 3; do
+  : > "$SEEDED"
+  while IFS=$'\t' read -r path name screens; do
+    [[ -n "$path" ]] || continue
+    [[ -f "$OUT/$name-s$screens.png" ]] && continue
+    cp "$path" "$DOCS/$name.docx"
+    printf '%s\t%s\t%s\n' "$DOCS/$name.docx" "$name" "$screens" >> "$SEEDED"
+  done < "$LIST"
+  [[ -s "$SEEDED" ]] || exit 0
+  ((attempt == 1)) || echo "ios-word-fidelity: run $attempt for $(wc -l < "$SEEDED" | tr -d ' ') files a failed launch left out" >&2
+  TEST_RUNNER_WF_LIST="$SEEDED" TEST_RUNNER_WF_OUT="$OUT" TEST_RUNNER_WF_STEP="${WF_STEP:-1000}" \
+    MARKIE_UITEST_CLASS=WordFidelityOTests scripts/ios-uitest.sh "$OUT" && exit 0
+done
+exit 1

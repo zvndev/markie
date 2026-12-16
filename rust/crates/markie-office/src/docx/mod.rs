@@ -12,6 +12,7 @@ mod media;
 mod parts;
 mod review;
 mod structure;
+mod display;
 
 use crate::error::{OfficeError, Result};
 use crate::model::*;
@@ -290,6 +291,25 @@ fn content_types(root: &XmlElement, names: &[String]) -> Result<Vec<(String, Str
     Ok(result)
 }
 
+/// A paragraph's runs in document order, read once. Word writes a text box
+/// or shape twice, in `mc:Choice` for itself and in `mc:Fallback` for older
+/// readers, so the fallback copy is skipped. Files with either are read-only.
+fn runs_once(paragraph: &XmlElement) -> Vec<&XmlElement> {
+    let mut result = Vec::new();
+    let mut stack = vec![paragraph];
+    while let Some(current) = stack.pop() {
+        if is_word(current, "r") {
+            result.push(current);
+        }
+        for child in current.children.iter().rev() {
+            if !(child.local_name == "Fallback" && child.namespace == MC) {
+                stack.push(child);
+            }
+        }
+    }
+    result
+}
+
 fn allowed_children(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "document" => &["body"],
@@ -543,6 +563,57 @@ fn safe_drawings(state: &State, root: &XmlElement) -> Result<Vec<usize>> {
     Ok(safe)
 }
 
+/// Word's neighbor rules, within the body or one table cell: contextual
+/// spacing between paragraphs of one style, and one shared box for
+/// neighbors with the same borders, shading and indents.
+fn join_neighbors(paragraphs: &mut [Paragraph], blocks: &[Block], tables: &[Table]) {
+    let index: HashMap<&str, usize> = paragraphs.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut current = Vec::new();
+    for block in blocks {
+        match block {
+            Block::Paragraph(id) => current.extend(index.get(id.as_str()).copied()),
+            Block::Table(_) => runs.push(std::mem::take(&mut current)),
+        }
+    }
+    runs.push(current);
+    for cell in tables.iter().flat_map(|t| t.rows.iter().flat_map(|r| r.cells.iter())) {
+        runs.push(cell.paragraph_ids.iter().filter_map(|id| index.get(id.as_str()).copied()).collect());
+    }
+    for run in runs {
+        for pair in run.windows(2) {
+            let (a, b) = (&paragraphs[pair[0]], &paragraphs[pair[1]]);
+            let same_style = a.style_id == b.style_id;
+            let drop_after = same_style && a.display.contextual_spacing;
+            let drop_before = same_style && b.display.contextual_spacing;
+            let (da, db) = (&a.display, &b.display);
+            let joins = (!da.borders.is_empty() || da.shading.is_some()) && da.borders == db.borders && da.shading == db.shading && da.indent == db.indent;
+            paragraphs[pair[0]].display.drop_after |= drop_after;
+            paragraphs[pair[1]].display.drop_before |= drop_before;
+            paragraphs[pair[0]].display.joins_next |= joins;
+            paragraphs[pair[1]].display.joins_previous |= joins;
+        }
+    }
+}
+
+/// Body blocks in order, with content controls and custom XML unwrapped.
+/// Files that have them open read-only, so these blocks are only shown.
+fn display_blocks(container: &XmlElement) -> Vec<&XmlElement> {
+    let mut out = Vec::new();
+    for n in &container.children {
+        if is_word(n, "p") || is_word(n, "tbl") {
+            out.push(n);
+        } else if is_word(n, "sdt") {
+            if let Some(content) = word_child(Some(n), "sdtContent") {
+                out.extend(display_blocks(content));
+            }
+        } else if is_word(n, "customXml") {
+            out.extend(display_blocks(n));
+        }
+    }
+    out
+}
+
 fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<String, String>, revision: u64) -> Result<DocxDocument> {
     let root = parse_xml(&state.source)?;
     index_docx_identities(&mut state)?;
@@ -557,12 +628,32 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let mut list_counts: HashMap<String, BTreeMap<u32, u32>> = HashMap::new();
     let mut paragraphs: Vec<Paragraph> = Vec::new();
     let mut paragraph_ids: HashMap<usize, String> = HashMap::new();
+    // Display-only looks (display.rs): never written back.
+    let lists = display::ListDisplay::read(&state, &resolver);
+    let mut list_counter = display::ListCounter::default();
+    let all_tables: Vec<&XmlElement> = xml_descendants(&root).into_iter().filter(|n| is_word(n, "tbl")).collect();
+    let table_layouts: HashMap<usize, display::TableLayout> = all_tables.iter().map(|t| (t.start, display::table_layout(&resolver, t))).collect();
+    // The table-style paragraph and run layers of each paragraph in a cell, innermost table last.
+    let mut cell_layers: HashMap<usize, (Vec<&XmlElement>, Vec<&XmlElement>)> = HashMap::new();
+    for table in &all_tables {
+        let layout = &table_layouts[&table.start];
+        for (row, cells) in table.children.iter().filter(|n| is_word(n, "tr")).zip(&layout.cells) {
+            for (cell, (_, paragraph_layers, run_layers)) in row.children.iter().filter(|n| is_word(n, "tc")).zip(cells) {
+                for p in cell.children.iter().filter(|n| is_word(n, "p")) {
+                    cell_layers.insert(p.start, (paragraph_layers.clone(), run_layers.clone()));
+                }
+            }
+        }
+    }
     for p in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p")) {
         let ppr = word_child(Some(p), "pPr");
         let style_id = val(word_child(ppr, "pStyle")).map(str::to_string);
-        let inherited = resolver.paragraph(style_id.as_deref());
+        let in_cell = cell_layers.get(&p.start);
+        let table_paragraph: &[&XmlElement] = in_cell.map_or(&[], |c| c.0.as_slice());
+        let table_run: &[&XmlElement] = in_cell.map_or(&[], |c| c.1.as_slice());
+        let inherited = if in_cell.is_some() { resolver.paragraph_in_table(style_id.as_deref(), table_paragraph) } else { resolver.paragraph(style_id.as_deref()) };
         let pending_paragraph = revisions.ranges.iter().any(|r| r.paragraph_start == p.start);
-        let all_runs: Vec<&XmlElement> = xml_descendants(p).into_iter().filter(|n| is_word(n, "r")).collect();
+        let all_runs: Vec<&XmlElement> = runs_once(p);
         let read_run = |state: &mut State, r: &XmlElement, original: bool| -> Run {
             if !state.identities.contains_key(&r.start) {
                 let id = state.fresh("r~");
@@ -583,8 +674,10 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             }
             let props = word_child(Some(r), "rPr");
             let style = read_docx_run_style(props);
-            let resolved = resolver.run(style_id.as_deref(), val(word_child(props, "rStyle")), &style, props, &text);
+            let resolved = resolver.run_with(table_run, style_id.as_deref(), val(word_child(props, "rStyle")), &style, props, &text);
+            let display = display::run_display(&resolver, table_run, style_id.as_deref(), val(word_child(props, "rStyle")), props);
             Run {
+                display,
                 can_edit: editable && text_editable && !tracked && !original && !pending_paragraph,
                 hyperlink_id: hyperlink.map(|h| h.id.clone()),
                 target: hyperlink.map(|h| h.target.clone()),
@@ -623,6 +716,15 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
                 }
             }
         }
+        let style_chain = resolver.style_chain("paragraph", style_id.as_deref().or(resolver.default_paragraph_id()));
+        let list = display::paragraph_numbering(ppr, &style_chain);
+        let mut display_layers = resolver.paragraph_layers(style_id.as_deref(), table_paragraph);
+        if let Some(properties) = list.as_ref().and_then(|(num, level)| lists.level(num, *level)).and_then(|l| l.properties.as_ref()) {
+            display_layers.push(properties);
+        }
+        display_layers.extend(ppr);
+        let mut paragraph_display = display::paragraph_display(&display_layers, resolver.theme());
+        paragraph_display.marker = list.and_then(|(num, level)| list_counter.next(&lists, &num, level, word_child(ppr, "rPr")));
         let spacing_number = |name: &str, divisor: f64| own(spacing, name).filter(|t| digits(t)).and_then(|t| t.parse::<f64>().ok()).map(|v| v / divisor);
         let rule = own(spacing, "lineRule");
         let id = state.identities.get(&p.start).cloned().unwrap_or_default();
@@ -642,32 +744,39 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             revision_ids: revisions.ranges.iter().filter(|r| r.paragraph_start == p.start).map(|r| r.revision.id.clone()).collect(),
             runs,
             id,
+            display: paragraph_display,
         });
     }
     let body = word_child(Some(&root), "body").expect("body");
-    let tables: Vec<Table> = body
-        .children
+    // Content controls (a table of contents, a cover page) hold body blocks too.
+    let body_blocks = display_blocks(body);
+    let tables: Vec<Table> = body_blocks
         .iter()
         .filter(|n| is_word(n, "tbl"))
-        .map(|table| Table {
-            id: state.identities.get(&table.start).cloned().unwrap_or_default(),
-            rows: table.children.iter().filter(|n| is_word(n, "tr")).map(|row| TableRow {
-                cells: row.children.iter().filter(|n| is_word(n, "tc")).map(|cell| TableCell {
-                    paragraph_ids: cell.children.iter().filter(|n| is_word(n, "p")).filter_map(|p| paragraph_ids.get(&p.start).cloned()).collect(),
+        .map(|table| {
+            let layout = table_layouts.get(&table.start);
+            Table {
+                id: state.identities.get(&table.start).cloned().unwrap_or_default(),
+                rows: table.children.iter().filter(|n| is_word(n, "tr")).enumerate().map(|(r, row)| TableRow {
+                    cells: row.children.iter().filter(|n| is_word(n, "tc")).enumerate().map(|(c, cell)| TableCell {
+                        paragraph_ids: cell.children.iter().filter(|n| is_word(n, "p")).filter_map(|p| paragraph_ids.get(&p.start).cloned()).collect(),
+                        display: layout.and_then(|l| l.cells.get(r)).and_then(|row| row.get(c)).map(|(d, _, _)| d.clone()).unwrap_or_default(),
+                    }).collect(),
                 }).collect(),
-            }).collect(),
+                display: layout.map(|l| l.table.clone()).unwrap_or_default(),
+            }
         })
         .collect();
-    let blocks: Vec<Block> = body
-        .children
+    let blocks: Vec<Block> = body_blocks
         .iter()
         .filter_map(|n| {
             let id = state.identities.get(&n.start).cloned().unwrap_or_default();
             if is_word(n, "p") { Some(Block::Paragraph(id)) } else if is_word(n, "tbl") { Some(Block::Table(id)) } else { None }
         })
         .collect();
+    join_neighbors(&mut paragraphs, &blocks, &tables);
     let comments = if revisions.problem.is_some() { inspect_docx_comments(&state)?.comments } else { inspect_docx_comments(&project_docx_revision_view(&state, true)?)?.comments };
-    let images = inspect_docx_images(&state)?.images;
+    let images = shown_docx_images(&state)?;
     let doc = RichDocument {
         format: Format::Docx,
         text: paragraphs.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n"),
@@ -1164,8 +1273,18 @@ pub fn export_docx(document: &DocxDocument) -> Result<Vec<u8>> {
 }
 
 /// An owned copy of a picture's bytes for the host to decode; never a remote URL.
+/// The editable pictures, or, when the file is outside the editable
+/// picture subset, every picture Word would show (read-only).
+fn shown_docx_images(state: &State) -> Result<Vec<InternalImage>> {
+    let inspected = inspect_docx_images(state)?;
+    if inspected.problem.is_none() {
+        return Ok(inspected.images);
+    }
+    display_docx_images(state)
+}
+
 pub fn get_docx_image_bytes(document: &DocxDocument, image_id: &str) -> Result<Vec<u8>> {
-    let images = inspect_docx_images(&document.state)?.images;
+    let images = shown_docx_images(&document.state)?;
     let image = images.iter().find(|i| i.id == image_id).ok_or_else(|| err("invalid-image", "Unknown image identity."))?;
     Ok(docx_part(&document.state, &image.part_name).unwrap_or_default().to_vec())
 }

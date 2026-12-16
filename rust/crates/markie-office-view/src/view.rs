@@ -20,7 +20,7 @@ use gpui_kit::component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use markie_office::model::{Block, Format, ImageType, Paragraph, RichDocument, TextPosition};
+use markie_office::model::{Block, Format, ImageType, LineRule, Paragraph, RichDocument, TextPosition};
 use markie_office::rich_document::rich_image_bytes;
 
 use crate::actions::{self, CONTEXT, WordCopy, WordCut, WordFind, WordPaste, WordRedo, WordSelectAll, WordUndo};
@@ -29,11 +29,13 @@ use crate::commands::{available_commands, menu_commands, run_command};
 use crate::editor::{Common, Outcome, Tool, WordEditor};
 use crate::icons;
 use markie_office::model::RunFormat;
-use crate::flow::{FlowAlign, FlowLayout, FlowRun, FlowText};
+use crate::flow::{FlowAlign, FlowLayout, FlowLine, FlowRun, FlowTab, FlowTabAlign, FlowText};
 use crate::layout::{self, Alignment, BreakHint, DEFAULT_FONT, PX_PER_POINT};
 use crate::sheet::{self, Piece, Slot};
 use crate::text;
 
+#[path = "view_word.rs"]
+mod word;
 // The Word view headless, with real text: its frame cost (frame_tests.rs)
 // and the sheet against every block drawn (sheet_tests.rs).
 #[cfg(all(test, target_os = "macos"))]
@@ -165,6 +167,7 @@ pub(crate) struct Inputs {
     pub replace: Entity<InputState>,
 }
 
+#[derive(Clone)]
 pub(crate) struct PageColors {
     pub paper: Hsla,
     pub text: Hsla,
@@ -173,6 +176,28 @@ pub(crate) struct PageColors {
     pub selection: Hsla,
     pub rule: Hsla,
     pub rgb: [u8; 3],
+}
+
+impl PageColors {
+    /// The colors on a shaded paragraph or cell: authored colors are judged
+    /// against the fill, and automatic text turns white on a dark fill, as
+    /// Word draws it.
+    pub(crate) fn on(&self, fill: [u8; 3]) -> PageColors {
+        PageColors { rgb: fill, text: auto_text(fill, self.text), ..self.clone() }
+    }
+}
+
+/// Word's automatic text color on a fill: black, or white on a dark fill.
+fn auto_text(fill: [u8; 3], page_text: Hsla) -> Hsla {
+    let white = crate::colors::contrast_ratio([255, 255, 255], fill);
+    let black = crate::colors::contrast_ratio([0, 0, 0], fill);
+    if white > black {
+        rgb(0xffffff).into()
+    } else if crate::colors::contrast_ratio(hsla_rgb(page_text), fill) >= crate::colors::ADAPTED_RUN_CONTRAST {
+        page_text
+    } else {
+        rgb(0x000000).into()
+    }
 }
 
 /// `.docs-word-outline`'s width.
@@ -247,6 +272,29 @@ fn hsla_rgb(color: Hsla) -> [u8; 3] {
 
 fn rgb_hsla([r, g, b]: [u8; 3]) -> Hsla {
     rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32).into()
+}
+
+/// Word's custom tab stops as the flow lays them out, in pixels.
+fn word_tab_stops(stops: &[markie_office::model::TabStop], scale: f32) -> Vec<FlowTab> {
+    use markie_office::model::{TabAlign, TabLeader};
+    stops
+        .iter()
+        .map(|stop| FlowTab {
+            x: px(stop.position_points as f32 * scale),
+            align: match stop.align {
+                TabAlign::Left => FlowTabAlign::Left,
+                TabAlign::Center => FlowTabAlign::Center,
+                TabAlign::Right => FlowTabAlign::Right,
+                TabAlign::Decimal => FlowTabAlign::Decimal,
+            },
+            leader: stop.leader.map(|leader| match leader {
+                TabLeader::Dot => '.',
+                TabLeader::Hyphen => '-',
+                TabLeader::Underscore | TabLeader::Heavy => '_',
+                TabLeader::MiddleDot => '\u{b7}',
+            }),
+        })
+        .collect()
 }
 
 fn flow_align(alignment: Alignment) -> FlowAlign {
@@ -721,7 +769,7 @@ impl WordView {
 
     /// The text runs of a paragraph, split where the selection and the marked
     /// text start and end.
-    fn text_runs(&self, paragraph: &Paragraph, display: &str, colors: &PageColors) -> Vec<FlowRun> {
+    fn text_runs(&self, paragraph: &Paragraph, display: &mut String, colors: &PageColors) -> Vec<FlowRun> {
         let (shown, runs) = self.editor.shown(paragraph);
         let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
         // (length, run index) over the shown text.
@@ -757,7 +805,28 @@ impl WordView {
                 }
                 let selected = selection.is_some_and(|(a, b)| from >= a && to <= b && a < b);
                 let points = look.as_ref().map_or(layout::DEFAULT_SIZE_POINTS, |l| l.size_points);
-                out.push(FlowRun { run: self.text_run(to - from, look.as_ref(), marked, selected, colors), size: px(points as f32 * PX_PER_POINT * self.zoom) });
+                let rise = px(look.as_ref().map_or(0.0, |l| l.rise_points) as f32 * PX_PER_POINT * self.zoom);
+                let size = px(points as f32 * PX_PER_POINT * self.zoom);
+                let line_factor = look.as_ref().and_then(|l| l.font_family.as_deref()).and_then(layout::word_single_line);
+                if look.as_ref().is_some_and(|l| l.hidden) {
+                    // Word does not draw hidden text; it keeps its bytes for the caret.
+                    let run = TextRun { color: transparent_black(), background_color: None, underline: None, strikethrough: None, ..self.text_run(to - from, look.as_ref(), marked, false, colors) };
+                    out.push(FlowRun { run, size: px(0.1), rise, line_factor: None });
+                    continue;
+                }
+                if look.as_ref().is_some_and(|l| l.small_caps) {
+                    // Lowercase letters draw as smaller capitals.
+                    for (a, b, lower) in text::case_spans(&display[from..to]) {
+                        let size = if lower { size * layout::SMALL_CAPS_SCALE as f32 } else { size };
+                        out.push(FlowRun { run: self.text_run(b - a, look.as_ref(), marked, selected, colors), size, rise, line_factor });
+                    }
+                } else {
+                    out.push(FlowRun { run: self.text_run(to - from, look.as_ref(), marked, selected, colors), size, rise, line_factor });
+                }
+                if look.as_ref().is_some_and(|l| l.caps || l.small_caps) {
+                    let upper = text::upper_same_length(&display[from..to]);
+                    display.replace_range(from..to, &upper);
+                }
             }
             at += len;
         }
@@ -765,6 +834,16 @@ impl WordView {
     }
 
     fn text_run(&self, len: usize, look: Option<&layout::RunLook>, marked: bool, selected: bool, colors: &PageColors) -> TextRun {
+        // A highlight or run shading is the ground this run's color is judged on.
+        let ground = look.and_then(|l| l.background.as_deref()).and_then(crate::colors::parse_hex);
+        let shaded;
+        let colors = match ground {
+            Some(fill) => {
+                shaded = colors.on(fill);
+                &shaded
+            }
+            None => colors,
+        };
         let color = match look.and_then(|l| l.color.as_deref()) {
             Some(hex) => match display_run_color(hex, colors.rgb) {
                 Some(RunColor::Rgb(c)) => rgb_hsla(c),
@@ -790,13 +869,14 @@ impl WordView {
             font.style = FontStyle::Italic;
         }
         let underline = marked || look.is_some_and(|l| l.underline);
+        let strike = look.filter(|l| l.strike || l.double_strike).map(|l| StrikethroughStyle { thickness: px(if l.double_strike { 2. } else { 1. }), color: Some(color) });
         TextRun {
             len,
             font,
             color,
-            background_color: selected.then_some(colors.selection),
+            background_color: if selected { Some(colors.selection) } else { ground.map(rgb_hsla) },
             underline: underline.then_some(UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
-            strikethrough: None,
+            strikethrough: strike,
         }
     }
 
@@ -815,45 +895,111 @@ impl WordView {
     fn paragraph_with_break(&self, paragraph: &Paragraph, colors: &PageColors, collapse: Pixels, hint: BreakHint) -> AnyElement {
         let zoom = self.zoom;
         let look = layout::paragraph_look(paragraph);
-        let display = self.display_text(paragraph);
-        let runs = self.text_runs(paragraph, &display, colors);
+        // A shaded paragraph judges its text colors against its fill.
+        let shaded;
+        let colors = match look.shading.as_deref().and_then(crate::colors::parse_hex) {
+            Some(fill) => {
+                shaded = colors.on(fill);
+                &shaded
+            }
+            None => colors,
+        };
+        let mut display = self.display_text(paragraph);
+        let runs = self.text_runs(paragraph, &mut display, colors);
         // Electron's paragraph box is Georgia 12 pt; runs set their own size
         // and the box's line height is the strut every line keeps.
         let size = px(layout::DEFAULT_SIZE_POINTS as f32 * PX_PER_POINT * zoom);
         let multiple = look.line_multiple as f32;
         let line_height = size * multiple;
         let strut = TextRun { len: 1, font: font(DEFAULT_FONT), color: colors.text, background_color: None, underline: None, strikethrough: None };
-        let flow = FlowText::new(display, runs, flow_align(look.alignment), multiple, strut, size)
-            .keep(self.painted.borrow().get(&paragraph.id).map(|p| &p.layout));
+        let mut flow = FlowText::new(display, runs, flow_align(look.alignment), multiple, strut, size).first_line(px(look.first_line_px * zoom));
+        let mut size = size;
+        let mut line_height = line_height;
+        if look.word_lines {
+            // Word has no strut of its own: an empty line is as tall as the paragraph mark's font.
+            let mark = paragraph.runs.first().map(|r| layout::run_look(r, paragraph));
+            size = px(layout::paragraph_size_points(paragraph) as f32 * PX_PER_POINT * zoom);
+            let name = mark.as_ref().and_then(|m| m.font_family.clone());
+            let family: SharedString = name
+                .as_deref()
+                .and_then(|n| markie_core::fonts::office_native_family(n, self.embedded_fonts.get(&n.trim().to_lowercase()).map(String::as_str)))
+                .unwrap_or_else(|| DEFAULT_FONT.to_string())
+                .into();
+            let factor = name.as_deref().and_then(layout::word_single_line);
+            let rule = match look.line {
+                Some(LineRule::Exact(points)) => FlowLine::Exact(px(points as f32 * PX_PER_POINT * zoom)),
+                Some(LineRule::AtLeast(points)) => FlowLine::AtLeast(px(points as f32 * PX_PER_POINT * zoom)),
+                None => FlowLine::Word(multiple),
+            };
+            line_height = match rule {
+                FlowLine::Exact(h) => h,
+                _ => size * factor.unwrap_or(1.2) * multiple,
+            };
+            flow = flow.strut(TextRun { len: 1, font: font(family), color: colors.text, background_color: None, underline: None, strikethrough: None }, size).line(rule, factor);
+            if look.default_tab_points > 0.0 {
+                let scale = PX_PER_POINT * zoom;
+                flow = flow.tabs(word_tab_stops(&look.tabs, scale), px(look.default_tab_points as f32 * scale), px(look.indent_px * zoom));
+            }
+        }
+        // Last frame's lines, when the finished spec (tabs and line rule included) is the same.
+        let flow = flow.keep(self.painted.borrow().get(&paragraph.id).map(|p| &p.layout));
         if !self.measuring.get() {
             self.building.borrow_mut().insert(paragraph.id.clone(), Painted { layout: flow.layout().clone() });
         }
-        let before = (px(look.before_points as f32 * PX_PER_POINT * zoom) - collapse).max(px(0.));
+        // Word adds a paragraph's space before to the space after the one above; CSS collapses them.
+        let before = px(look.before_points as f32 * PX_PER_POINT * zoom);
+        let before = if look.word_lines { before } else { (before - collapse).max(px(0.)) };
         let after = px(look.after_points as f32 * PX_PER_POINT * zoom);
         let indent = px(look.indent_px * zoom);
-        let marker_left = if look.marker.as_deref() == Some("•") { px(19.) } else { px(24.) } * zoom;
-        div()
+        let right = px(look.indent_right_px * zoom);
+        let marker = look.marker.clone().map(|text| self.marker_element(paragraph, &look, text, colors, line_height));
+        let text = div()
             .w_full()
             .relative()
-            .pt(before)
-            .pb(after)
-            .pl(indent)
-            .when_some(look.marker, |d, marker| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(before)
-                        .left(indent - marker_left)
-                        .text_size(size)
-                        .line_height(line_height)
-                        .font_family(DEFAULT_FONT)
-                        .text_color(colors.text)
-                        .child(marker),
-                )
+            .when(!look.word_lines, |d| d.min_h(size * 1.4))
+            .when_some(marker, |d, marker| d.child(div().absolute().top_0().left(px(look.marker_x_px * zoom)).child(marker)))
+            .child(flow);
+        let content = |d: Div| {
+            d.when(hint.empty_line_before(), |d| d.child(div().h(line_height)).child(self.break_marker(colors)))
+                .child(text)
+                .when(hint.empty_line_after(), |d| d.child(self.break_marker(colors)).child(div().h(line_height)))
+        };
+        if look.borders.is_empty() && look.shading.is_none() {
+            return content(div().w_full().relative().pt(before).pb(after).pl(indent).pr(right)).into_any_element();
+        }
+        word::bordered_paragraph(&look, colors, zoom, before, after, indent, right, content)
+    }
+
+    /// A list marker in the level's own look, else the paragraph's.
+    fn marker_element(&self, paragraph: &Paragraph, look: &layout::ParagraphLook, text: String, colors: &PageColors, line_height: Pixels) -> AnyElement {
+        let zoom = self.zoom;
+        let first = paragraph.runs.first().map(|r| layout::run_look(r, paragraph));
+        let points = look.marker_size_points.unwrap_or_else(|| layout::paragraph_size_points(paragraph));
+        let size = px(points as f32 * PX_PER_POINT * zoom);
+        let name = look.marker_font.clone().or_else(|| first.as_ref().and_then(|f| f.font_family.clone()));
+        let family: SharedString = name
+            .as_deref()
+            .and_then(|name| markie_core::fonts::office_native_family(name, self.embedded_fonts.get(&name.trim().to_lowercase()).map(String::as_str)))
+            .unwrap_or_else(|| DEFAULT_FONT.to_string())
+            .into();
+        let color = look
+            .marker_color
+            .as_deref()
+            .or(first.as_ref().and_then(|f| f.color.as_deref()))
+            .and_then(|hex| match display_run_color(hex, colors.rgb) {
+                Some(RunColor::Rgb(c)) => Some(rgb_hsla(c)),
+                _ => None,
             })
-            .when(hint.empty_line_before(), |d| d.child(div().h(line_height)).child(self.break_marker(colors)))
-            .child(div().w_full().min_h(size * 1.4).child(flow))
-            .when(hint.empty_line_after(), |d| d.child(self.break_marker(colors)).child(div().h(line_height)))
+            .unwrap_or(colors.text);
+        let bold = look.marker_bold.or(first.as_ref().map(|f| f.bold)).unwrap_or(false);
+        div()
+            .text_size(size)
+            .line_height(line_height.max(size * look.line_multiple as f32))
+            .font_family(family)
+            .when(bold, |d| d.font_weight(FontWeight::BOLD))
+            .text_color(color)
+            .whitespace_nowrap()
+            .child(text)
             .into_any_element()
     }
 
@@ -974,12 +1120,12 @@ impl WordView {
     /// A paragraph's width on one unwrapped line, list indent included: the
     /// max-content width a table cell gives it.
     fn max_content_px(&self, paragraph: &Paragraph, colors: &PageColors, window: &Window) -> f32 {
-        let display = self.display_text(paragraph);
+        let mut display = self.display_text(paragraph);
         let indent = layout::paragraph_look(paragraph).indent_px * self.zoom;
         let mut at = 0;
         let mut widest = 0f32;
         let mut line = 0f32;
-        for run in self.text_runs(paragraph, &display, colors) {
+        for run in self.text_runs(paragraph, &mut display, colors) {
             let end = (at + run.run.len).min(display.len());
             let text = &display[at..end];
             for (i, piece) in text.split('\n').enumerate() {
@@ -998,7 +1144,11 @@ impl WordView {
     }
 
     /// The space a paragraph leaves below itself, for margin collapsing.
+    /// A paragraph that shares its box with the next keeps that space inside the box.
     fn after_px(&self, paragraph: &Paragraph) -> Pixels {
+        if paragraph.display.joins_next {
+            return px(0.);
+        }
         px(layout::paragraph_look(paragraph).after_points as f32 * PX_PER_POINT * self.zoom)
     }
 
@@ -1087,6 +1237,10 @@ impl WordView {
             }
             Block::Table(id) => {
                 let Some(table) = doc.tables.iter().find(|t| &t.id == id) else { return (div().into_any_element(), collapse) };
+                // Word tables draw at their own grid widths, borders and shading.
+                if table.display.grid_points.iter().sum::<f64>() > 0.0 {
+                    return (self.word_table(table, colors), px(0.));
+                }
                 let cell_pad = px(layout::CELL_PADDING_PX * zoom);
                 let columns = table.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
                 let mut content = vec![0f32; columns];
@@ -1284,6 +1438,7 @@ impl WordView {
             self.sheet.width = None;
             self.sheet.anchor = None;
         }
+        let scale = window.scale_factor();
         let doc: &RichDocument = self.editor.rich();
         let mut pictures: HashMap<String, Vec<usize>> = HashMap::new();
         if doc.format == Format::Docx {
@@ -1326,9 +1481,11 @@ impl WordView {
                 }
                 Block::Table(id) => {
                     if let Some(table) = doc.tables.iter().find(|t| &t.id == id) {
+                        sheet::hash_debug(&mut h, &table.display);
                         for row in &table.rows {
                             row.cells.len().hash(&mut h);
                             for cell in &row.cells {
+                                sheet::hash_debug(&mut h, &cell.display);
                                 cell.paragraph_ids.len().hash(&mut h);
                                 for pid in &cell.paragraph_ids {
                                     block_of.insert(pid.clone(), i);
@@ -1358,6 +1515,10 @@ impl WordView {
                 Some(slot) if same_mode && slot.height.is_some() => (slot.size() * old_zoom.map_or(1.0, |z| self.zoom / z), true),
                 _ => (self.guess_height(block, hint, collapse, width), true),
             };
+            // On the device-pixel grid, as every laid-out height is: the scroll
+            // then moves by whole device pixels as estimates become heights,
+            // and what is on screen keeps its exact pixels.
+            let guess = (guess * scale).round() / scale;
             slots.push(Slot { id: id.clone(), stamp, height: None, guess, estimated });
             hints.push(hint);
             collapses.push(collapse);

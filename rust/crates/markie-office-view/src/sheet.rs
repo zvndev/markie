@@ -169,8 +169,23 @@ pub fn floated(pieces: &[Piece], slots: &[Slot]) -> Vec<(usize, f32)> {
     pieces.iter().filter_map(|p| if let Piece::Float(i, _) = p { Some((*i, slots[*i].size())) } else { None }).collect()
 }
 
+/// Feeds a value's `Debug` text to a hasher without building the string.
+/// The Word looks a file carries (`ParagraphDisplay`, `RunDisplay`, a
+/// table's and its cells') hold floats and grow a field at a time; hashing
+/// them whole means a new look can never leave a stale height behind.
+pub fn hash_debug<H: Hasher>(h: &mut H, value: &dyn std::fmt::Debug) {
+    struct Feed<'a, H: Hasher>(&'a mut H);
+    impl<H: Hasher> std::fmt::Write for Feed<'_, H> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    let _ = std::fmt::write(&mut Feed(h), format_args!("{value:?}"));
+}
+
 /// A fingerprint of what a paragraph's height depends on: its shown text and
-/// runs, style, spacing, alignment and list.
+/// runs, style, spacing, alignment, list and Word looks.
 pub fn hash_paragraph(h: &mut impl Hasher, paragraph: &Paragraph, original_view: bool) {
     let (text, runs) = match (&paragraph.original_runs, original_view) {
         (Some(runs), true) => (paragraph.original_text.as_deref().unwrap_or(&paragraph.text), runs.as_slice()),
@@ -186,6 +201,7 @@ pub fn hash_paragraph(h: &mut impl Hasher, paragraph: &Paragraph, original_view:
     paragraph.list_kind.map(|k| k as u8).hash(h);
     paragraph.list_level.hash(h);
     paragraph.list_number.hash(h);
+    hash_debug(h, &paragraph.display);
     runs.len().hash(h);
     for run in runs {
         hash_run(h, run);
@@ -201,6 +217,7 @@ fn hash_run(h: &mut impl Hasher, run: &Run) {
     }
     run.hyperlink_id.is_some().hash(h);
     run.page_breaks.len().hash(h);
+    hash_debug(h, &run.display);
 }
 
 fn hash_style(h: &mut impl Hasher, style: &RunStyle) {
@@ -330,6 +347,30 @@ mod tests {
         let mut spaced = p.clone();
         spaced.spacing_after_points = Some(20.0);
         assert_ne!(stamp(&p, false), stamp(&spaced, false));
+        // Word's display-only looks: a border or a run's caps changes a height too.
+        let mut bordered = p.clone();
+        bordered.display.borders.bottom = Some(markie_office::model::Border {
+            style: markie_office::model::BorderStyle::Single,
+            width_points: 0.5,
+            space_points: 1.0,
+            color: None,
+        });
+        assert_ne!(stamp(&p, false), stamp(&bordered, false));
+        let mut runs = p.clone();
+        runs.runs = vec![Run {
+            id: "r".into(),
+            text: "Hello".into(),
+            style: RunStyle::default(),
+            resolved_style: None,
+            can_edit: true,
+            hyperlink_id: None,
+            target: None,
+            page_breaks: vec![],
+            display: Default::default(),
+        }];
+        let mut caps = runs.clone();
+        caps.runs[0].display.caps = true;
+        assert_ne!(stamp(&runs, false), stamp(&caps, false));
         let mut original = p.clone();
         original.original_text = Some("Hi".into());
         original.original_runs = Some(vec![]);

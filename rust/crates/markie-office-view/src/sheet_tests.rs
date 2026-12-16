@@ -87,6 +87,52 @@ fn the_sheet_draws_every_block_where_drawing_all_of_them_does() {
     }
 }
 
+/// The Word fidelity corpus: real Word looks (borders and shading, tab
+/// stops, Word tables, numbering, pictures, text boxes, headers), zoomed in a
+/// short window so each file is several screens tall and most of it is spacers.
+#[::core::prelude::v1::test]
+fn word_files_draw_where_drawing_every_block_does() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../markie-office/tests/fixtures/word-fidelity");
+    let mut files: Vec<_> = std::fs::read_dir(&folder).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "docx")).collect();
+    files.sort();
+    assert!(files.len() >= 20, "the corpus is there: {}", files.len());
+    let size = size(px(900.), px(240.));
+    let (mut drawn, mut total) = (0, 0);
+    for file in &files {
+        let bytes = std::fs::read(file).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy();
+        for (zoom, mode) in [(1.5, ViewMode::Page), (2.0, ViewMode::Continuous)] {
+            let mut app = test_app();
+            let mut all = open_view(&mut app, &bytes, size);
+            let mut lazy = open_view(&mut app, &bytes, size);
+            for (window, every) in [(&mut all, true), (&mut lazy, false)] {
+                window.update(|v, _, _| {
+                    v.draw_all = every;
+                    v.set_zoom(zoom);
+                    v.mode = mode;
+                });
+            }
+            settle(&mut app, &mut all);
+            settle(&mut app, &mut lazy);
+            let (max, _) = extent(&all);
+            assert_eq!(extent(&lazy).0, max, "{name}: the sheet is as tall at zoom {zoom} in {mode:?}");
+            for y in [0.0, f32::from(max) / 3.0, f32::from(max) * 2.0 / 3.0, f32::from(max)] {
+                scroll(&mut app, &mut all, y);
+                scroll(&mut app, &mut lazy, y);
+                assert_eq!(extent(&lazy), extent(&all), "{name}: scrolled to {y}");
+                let (every, some) = (painted(&all), painted(&lazy));
+                (drawn, total) = (drawn + some.len(), total + every.len());
+                let view = all.read(|v, _| v.scroll.bounds());
+                for (id, bounds) in every.iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()) {
+                    let lazy_bounds = some.iter().find(|(i, _)| i == id).map(|(_, b)| *b);
+                    assert_eq!(lazy_bounds, Some(*bounds), "{name}: paragraph {id} at zoom {zoom} in {mode:?}, scrolled to {y}");
+                }
+            }
+        }
+    }
+    assert!(drawn * 3 < total * 2, "most of each file was spacers: {drawn} of {total} paragraphs drawn");
+}
+
 #[::core::prelude::v1::test]
 fn caret_moves_and_reveals_match_drawing_every_block() {
     let bytes = fixture(12);

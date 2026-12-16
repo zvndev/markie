@@ -35,11 +35,12 @@ rows, or pieces of a row that the Mac audit did not score.
 | 4 | iPad words where the Mac's were wrong: "iPadOS didn't let Markie look inside", no "macOS will ask first", "Moving from another device?", "This iPad" in vault messages and Settings › Account, Remote agents intro without "agents on this computer". | 31.476, 22.375, 15.15 | `AuditJTests` K09, K14, K15, K16; J-4-1, J-4-2, J-4-3 |
 | 5 | Links in web views (Darkmown preview, video player) did nothing on iPad: they were handed to `/usr/bin/open`, and iPadOS runs no child processes. They now go to `UIApplication openURL`. | 18.5, 18.7, 18.9, 31.483 | `AuditJTests` K19: the web link opens Safari; J-5-1, J-5-2 |
 
+Lane K ([ENG-9510](https://gocircular.dev/s/vyc3dus)) later fixed the keyboard gap this lane listed: the window lays out above the docked keyboard, so Agents and Account stay hittable, and opening a document no longer raises the keyboard. See `IpadKKeyboardTests` K1 to K4 and `K-2-rail-above-keyboard.png`.
+
 ### Gaps left, with estimates (agent time)
 
 | Gap | Where | Estimate |
 |---|---|---|
-| The soft keyboard covers the rail's lowest icons (Agents, Account) while a document has focus. A hardware keyboard or hiding the keyboard brings them back. The window does not shrink for the keyboard. | lane F area, `gpui-pre-ios` window insets | 2 to 3 h |
 | Local agents on iPad. See "Agents on iPad" below. | new work | 3 to 5 days |
 | Mac bug found, not fixed (the Mac must not change): Help › Reveal Crash Log likely does nothing on the Mac either, for the same reason as fix 3. | `main.rs`, Mac | 30 min, Mac lane |
 | Darkmown trust is per window: a `.wd` trusted in one window opens untrusted in a second window. The Mac has one window, so this never came up. | `darkmown.rs` | 1 to 2 h, if wanted |

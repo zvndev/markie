@@ -150,6 +150,7 @@ impl Workspace {
             return None;
         }
         let t = self.tokens(cx);
+        let keyboard = super::chrome::keyboard_inset(window);
         let (panel, top_anchored, strong) = match &self.dialogs.open {
             Overlay::None => return None,
             Overlay::Settings { section, colors_open } => (self.render_settings(*section, *colors_open, &t, window, cx), false, false),
@@ -202,6 +203,9 @@ impl Workspace {
                 .flex()
                 .justify_center()
                 .when_else(top_anchored, |el| el.items_start().pt(px(96.)), |el| el.items_center().p_4())
+                // iPad: the panel sits above the on-screen keyboard; the scrim
+                // still covers the whole window (0 on the Mac).
+                .when(keyboard > 0., |el| el.pb(px(keyboard + 16.)))
                 .child(panel)
                 .into_any_element(),
         )

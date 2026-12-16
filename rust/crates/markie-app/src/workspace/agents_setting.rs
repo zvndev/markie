@@ -73,9 +73,9 @@ impl Workspace {
                         .child(
                             text(t)
                                 .child("Show Skills & agent files in the sidebar")
-                                .child(detail(t).child(
+                                .child(detail(t).child(super::ui::device_words(
                                     "Adds a button to the left rail that lists the skills, instructions and agent files on this Mac, from Claude, Codex, Gemini and Cursor.",
-                                )),
+                                ))),
                         )
                         .child(switch(on, t))
                         .on_click(cx.listener(move |this, _, _, cx| this.set_skills_enabled(!on, cx))),

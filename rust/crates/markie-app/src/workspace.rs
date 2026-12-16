@@ -960,6 +960,11 @@ impl Workspace {
                 if let Some(OpenDoc { kind: DocKind::Office(office), .. }) = &self.doc {
                     office.focus(window, cx);
                 }
+                // On the Mac the document always takes the keyboard; on iPad
+                // only with a hardware keyboard (`opens_with_keyboard`).
+                if !self.opens_with_keyboard() {
+                    self.open_without_keyboard(window);
+                }
                 if let Some(reg) = &self.registry {
                     let _ = reg.track_opened(&doc.path);
                 }
@@ -1446,6 +1451,38 @@ impl Workspace {
         handle.focus(window, cx);
     }
 
+    /// Whether a document that opens takes the keyboard. On the Mac it
+    /// always does. On iPad only with a hardware keyboard: Notes and Pages
+    /// open a document without raising the on-screen keyboard, and a tap in
+    /// the text brings it up (lane K, ENG-9510).
+    #[cfg(not(target_os = "ios"))]
+    fn opens_with_keyboard(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "ios")]
+    fn opens_with_keyboard(&self) -> bool {
+        crate::ios::keyboard::hardware_keyboard_connected()
+    }
+
+    /// iPad without a hardware keyboard: whether the on-screen keyboard is
+    /// down, so a document's new editor keeps it down. A floating keyboard
+    /// takes no room and counts as down. Always false on the Mac.
+    fn keyboard_down(&self, window: &Window) -> bool {
+        !self.opens_with_keyboard() && chrome::keyboard_inset(window) <= 0.
+    }
+
+    /// iPad: the document's editor keeps the focus it was just given, so its
+    /// shortcuts, selection and long press work as on the Mac, but the
+    /// on-screen keyboard stays down until a tap in the text (gpui_ios holds
+    /// it for the focused field). Never called on the Mac.
+    fn open_without_keyboard(&self, window: &mut Window) {
+        #[cfg(target_os = "ios")]
+        window.dismiss_virtual_keyboard();
+        #[cfg(not(target_os = "ios"))]
+        let _ = window;
+    }
+
     /// ⌘E: Source from View or Split, View from Source.
     fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = if self.mode == Mode::Source { Mode::View } else { Mode::Source };
@@ -1479,6 +1516,9 @@ impl Workspace {
         }
         let format = doc.format;
         let was = self.mode;
+        // iPad: a switch the person made with the on-screen keyboard down
+        // keeps it down (the toolbar's mode button, ⌘2). Never on the Mac.
+        let keyboard_down = self.keyboard_down(window);
         let source_latest = match was {
             Mode::Source => true,
             Mode::Split => self.split_source_latest,
@@ -1502,6 +1542,9 @@ impl Workspace {
             Mode::Split if was == Mode::Source => self.focus_editor(window, cx),
             _ if self.rich_active() => self.focus_rich(window, cx),
             _ => {}
+        }
+        if keyboard_down {
+            self.open_without_keyboard(window);
         }
         cx.notify();
     }
@@ -2036,6 +2079,8 @@ impl Render for Workspace {
             SidePanel::None => None,
         };
         let dialogs = self.render_dialogs(window, cx);
+        // iPad: the window lays out above the on-screen keyboard (0 on the Mac).
+        let keyboard = chrome::keyboard_inset(window);
         let root = v_flex()
             .id("workspace")
             .track_focus(&self.focus_handle)
@@ -2156,6 +2201,7 @@ impl Render for Workspace {
             }))
             .relative()
             .size_full()
+            .when(keyboard > 0., |root| root.pb(px(keyboard)))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .map(|root| {

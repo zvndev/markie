@@ -20,6 +20,8 @@ use super::text_input::{self, TextInputView};
 use super::text_selection::{self, EditCommand, TextGesture};
 // Markie patch (lane G): selection autoscroll.
 use crate::selection_support;
+// Markie patch (lane K): room for the keyboard.
+use crate::keyboard_support;
 use gpui::{ScrollDelta, ScrollEvent, ScrollSource};
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
@@ -67,6 +69,10 @@ use std::{
 };
 
 const KEYBOARD_DISMISS_DISTANCE: Pixels = px(24.);
+
+/// Markie patch (lane K): how many times a caret the keyboard hid is
+/// scrolled toward view, should the first scroll fall short.
+const CARET_REVEAL_PASSES: u8 = 2;
 
 /// Markie patch (lane G): seconds between selection autoscroll steps.
 const TEXT_AUTOSCROLL_INTERVAL: f64 = 1. / 30.;
@@ -305,6 +311,13 @@ define_class!(
                 .with_window(IosWindowState::present_text_edit_menu);
         }
 
+        // Markie patch (lane K): after the frame laid out above the keyboard.
+        #[unsafe(method(revealCaretAboveKeyboard))]
+        fn reveal_caret_above_keyboard(&self) {
+            self.ivars()
+                .with_window(IosWindowState::reveal_caret_above_keyboard);
+        }
+
         // Markie patch: UITextInteraction validates its own edit menu against
         // the view it is installed on, so the commands forward to the text input.
         #[unsafe(method(canPerformAction:withSender:))]
@@ -479,6 +492,19 @@ pub(crate) struct IosWindowState {
     /// Where the back gesture an element claimed started, while it runs.
     back_gesture_start: Cell<Option<Point<Pixels>>>,
     keyboard_height: Cell<f32>,
+    /// Markie patch (lane K): the docked keyboard's frame in its screen's
+    /// coordinates, if one is docked on this window's screen.
+    keyboard_frame: Cell<Option<CGRect>>,
+    /// Markie patch (lane K): how many points at the window's foot the
+    /// docked keyboard covers. GPUI's `insets().ime.bottom`.
+    keyboard_overlap: Cell<f32>,
+    /// Markie patch (lane K): the keyboard grew over the window; once the
+    /// text is laid out above it, scroll a caret it hides into view. The
+    /// passes left: a second one follows a scroll the editor cut short.
+    caret_reveal_passes: Cell<u8>,
+    /// Markie patch (lane K): where a tap GPUI is handling ended, for
+    /// `release_hold_after_tap`.
+    hold_tap: Cell<Option<Point<Pixels>>>,
     /// Current mouse position (from touch)
     mouse_position: Cell<Point<Pixels>>,
     /// Current modifiers
@@ -704,6 +730,10 @@ impl IosWindow {
             keyboard_dismiss_touch: Cell::new(None),
             back_gesture_start: Cell::new(None),
             keyboard_height: Cell::new(0.),
+            keyboard_frame: Cell::new(None),
+            keyboard_overlap: Cell::new(0.),
+            caret_reveal_passes: Cell::new(0),
+            hold_tap: Cell::new(None),
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
             handle,
@@ -812,14 +842,18 @@ impl IosWindowState {
                     };
                     let frame = frame_value.CGRectValue();
                     if let Some(window) = window.upgrade() {
-                        window.set_keyboard_height(frame.size.height as f32);
+                        // Markie patch (lane K): the screen the keyboard is
+                        // on (iOS 16 and later), so a window on another
+                        // display leaves room for no keyboard.
+                        let screen = notification.as_ref().object().and_then(|object| object.downcast::<UIScreen>().ok());
+                        window.keyboard_changed(Some(frame), screen);
                     }
                 });
 
             let window = Rc::downgrade(self);
             let hide_block = block2::RcBlock::new(move |_notification: NonNull<NSNotification>| {
                 if let Some(window) = window.upgrade() {
-                    window.set_keyboard_height(0.);
+                    window.keyboard_changed(None, None);
                 }
             });
 
@@ -896,6 +930,23 @@ impl IosWindowState {
         self.track_gpui_tap(id, &event);
         self.input_callback
             .with(|callback| callback(PlatformInput::Touch(event)));
+        self.release_hold_after_tap();
+    }
+
+    /// Markie patch (lane K): after GPUI has handled a tap, a keyboard held
+    /// for the focused text comes up if the tap was in that text: the caret
+    /// is now on the tapped line. Where the touch started is not enough: a
+    /// scrolled editor's element can be its first screen of content.
+    fn release_hold_after_tap(&self) {
+        let Some(position) = self.hold_tap.take() else { return };
+        let started_in_text = self.touch_start_text.borrow().is_some();
+        let in_text = self
+            .with_input_handler(|handler| text_selection::caret_on_line_at(handler, position))
+            .flatten()
+            .unwrap_or(started_in_text);
+        if self.text_input_view.keyboard_hold_tapped(in_text) {
+            self.show_keyboard();
+        }
     }
 
     /// Markie patch (lane G): remembers where GPUI's last tap ended, for
@@ -915,6 +966,11 @@ impl IosWindowState {
                 });
                 self.last_gpui_tap
                     .set(tap.then(|| (std::time::Instant::now(), event.position)));
+                // Markie patch (lane K): once GPUI has the tap,
+                // `release_hold_after_tap` looks where it put the caret.
+                if tap {
+                    self.hold_tap.set(Some(event.position));
+                }
                 if tap && self.multi_tap.get() {
                     unsafe {
                         let view: &objc2_foundation::NSObject = &self.view;
@@ -1062,8 +1118,8 @@ impl IosWindowState {
         };
         if allowed {
             // UIKit only shows a selection while its text input is first
-            // responder.
-            self.text_input_view.set_keyboard_visible(true);
+            // responder. Markie patch (lane K): which ends a keyboard hold.
+            self.show_keyboard();
             self.text_input_view.reconcile_now();
             // Markie patch (lane G): follow a handle or loupe drag, to
             // scroll the text when it reaches an edge.
@@ -1165,7 +1221,7 @@ impl IosWindowState {
         // element can be its scrolled content (Markie's rich editor), so it
         // only lowers the top edge when it starts inside the window.
         let top = if element.top() >= window.top() { element.top() } else { window.top() };
-        let bottom = window.bottom() - px(self.keyboard_height.get());
+        let bottom = window.bottom() - px(self.keyboard_overlap.get());
         let step = selection_support::autoscroll_step(
             f32::from(drag.position.y),
             f32::from(drag.began.y),
@@ -1396,6 +1452,26 @@ impl IosWindowState {
         let handled = self.dispatch_key_down(event.clone());
         super::trace::trace!("key down {:?} handled {handled}", event.keystroke);
         let route = keys::route_key_after_dispatch(&keystroke.key, handled);
+        // Markie patch (lane K): a character typed on a hardware keyboard
+        // while the on-screen keyboard is held down for the focused text (a
+        // keyboard connected after the document opened). The Metal view has
+        // the press and cannot insert it: the text takes it, and the hold
+        // ends, so the text input view takes the keys from now on.
+        if route == PressRoute::System
+            && self.text_input_view.keyboard_held_for_field()
+            && let Some(text) = keyboard_support::typed_text(
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.function,
+            )
+        {
+            super::trace::trace!("typed {text:?} while the keyboard was held");
+            self.show_keyboard();
+            self.with_input_handler(|handler| handler.replace_text_in_range(None, text));
+            self.presses
+                .borrow_mut()
+                .insert(code, (PressRoute::Gpui, Some(keystroke)));
+            return false;
+        }
         self.presses
             .borrow_mut()
             .insert(code, (route, Some(keystroke)));
@@ -1574,7 +1650,9 @@ impl IosWindowState {
                 left: px(left),
             },
             ime: Edges {
-                bottom: px(self.keyboard_height.get()),
+                // Markie patch (lane K): the part of a docked keyboard over
+                // this window, not the keyboard's whole height.
+                bottom: px(self.keyboard_overlap.get()),
                 ..Default::default()
             },
             corner_radii: self.display_corner_radii(),
@@ -1603,16 +1681,140 @@ impl IosWindowState {
         self.appearance_changed_callback.with(|callback| callback());
     }
 
-    fn set_keyboard_height(&self, height: f32) {
-        let height = height.max(0.);
-        if (self.keyboard_height.get() - height).abs() <= 0.5 {
+    /// Markie patch (lane K): the keyboard's end frame from a frame-change
+    /// notification (None when it hides), and the screen it is on.
+    /// `keyboard_height` keeps the whole keyboard's height for the dismiss
+    /// drag; the insets take only a docked keyboard's part over this window.
+    fn keyboard_changed(&self, frame: Option<CGRect>, screen: Option<Retained<UIScreen>>) {
+        let height = frame.map_or(0., |frame| frame.size.height as f32).max(0.);
+        if (self.keyboard_height.get() - height).abs() > 0.5 {
+            self.keyboard_height.set(height);
+            if height <= 0. {
+                self.keyboard_dismiss_touch.set(None);
+            }
+        }
+        let own_screen = self.window.screen();
+        let on_this_screen = screen.is_none_or(|screen| std::ptr::eq(&*screen, &*own_screen));
+        let docked = frame.filter(|frame| {
+            on_this_screen && keyboard_support::is_docked(support_rect(*frame), support_rect(own_screen.bounds()))
+        });
+        self.keyboard_frame.set(docked);
+        super::trace::trace!("keyboard frame {frame:?}, docked {}", docked.is_some());
+        if self.update_keyboard_overlap() {
+            self.notify_insets_changed();
+        }
+    }
+
+    /// Markie patch (lane K): measures the docked keyboard against the view
+    /// as it is laid out now (after a rotation or a Stage Manager resize too).
+    /// Returns whether the overlap changed.
+    fn update_keyboard_overlap(&self) -> bool {
+        let overlap = match self.keyboard_frame.get() {
+            Some(frame) => {
+                let screen = self.window.screen();
+                let in_view = self.view.convertRect_fromCoordinateSpace(frame, &screen.coordinateSpace());
+                let bounds = self.view.bounds();
+                keyboard_support::covered_height(
+                    support_rect(in_view),
+                    bounds.size.width as f32,
+                    bounds.size.height as f32,
+                )
+            }
+            None => 0.,
+        };
+        let old = self.keyboard_overlap.replace(overlap);
+        if (old - overlap).abs() <= 0.5 {
+            return false;
+        }
+        super::trace::trace!("keyboard overlap {old} -> {overlap}");
+        if overlap <= 0. {
+            self.caret_reveal_passes.set(0);
+        } else if overlap > old {
+            self.caret_reveal_passes.set(CARET_REVEAL_PASSES);
+        }
+        true
+    }
+
+    /// Markie patch (lane K): asks for the caret reveal after the frame being
+    /// drawn, the first one laid out above the keyboard.
+    fn schedule_caret_reveal(&self) {
+        if self.keyboard_overlap.get() <= 0. {
+            self.caret_reveal_passes.set(0);
             return;
         }
-        self.keyboard_height.set(height);
-        if height <= 0. {
-            self.keyboard_dismiss_touch.set(None);
+        // With the trace on, every frame's caret is checked against the
+        // keyboard, for the UI tests; nothing scrolls unless a reveal is owed.
+        if self.caret_reveal_passes.get() == 0 && !super::trace::enabled() {
+            return;
         }
-        self.notify_insets_changed();
+        // Each frame while it is owed asks again; the first run clears it.
+        unsafe {
+            let view: &objc2_foundation::NSObject = &self.view;
+            objc2_foundation::NSObjectNSDelayedPerforming::performSelector_withObject_afterDelay(
+                view,
+                sel!(revealCaretAboveKeyboard),
+                None,
+                0.0,
+            );
+        }
+    }
+
+    /// Markie patch (lane K): the keyboard came up over the focused text. Its
+    /// window is now laid out above the keyboard; if the caret ended up below
+    /// the visible text, scroll the text under it up, the way a UITextView
+    /// keeps its caret above the keyboard. Typing from then on keeps the
+    /// caret in the editor's own (now shorter) view.
+    fn reveal_caret_above_keyboard(&self) {
+        let passes = self.caret_reveal_passes.replace(0);
+        if passes == 0 && !super::trace::enabled() {
+            return;
+        }
+        let overlap = self.keyboard_overlap.get();
+        let Some(element) = self.text_input_view.element_bounds() else { return };
+        let Some((_, _, caret)) = self.text_input_view.selection_ends() else { return };
+        let window = self.bounds.get();
+        let visible_bottom = window.bottom() - px(overlap);
+        // An editor's element can be its scrolled content (Markie's rich
+        // editor), so it only lowers the top edge when it starts inside.
+        let visible_top = element.top().max(window.top());
+        // The element's bottom is no limit: a scrolled editor's element
+        // moves with its scroll.
+        let delta = keyboard_support::reveal_delta(
+            f32::from(caret.top()),
+            f32::from(caret.bottom()),
+            f32::from(visible_top),
+            f32::from(visible_bottom),
+        );
+        super::trace::trace!(
+            "caret check: caret {}..{}, text {}..{}, keyboard {overlap}, owed {passes}, scroll {delta}",
+            f32::from(caret.top()),
+            f32::from(caret.bottom()),
+            f32::from(visible_top),
+            f32::from(visible_bottom),
+        );
+        if passes == 0 || delta == 0. {
+            return;
+        }
+        // Look again after the scroll: an editor can stop short of it.
+        self.caret_reveal_passes.set(passes - 1);
+        // Scroll over the visible text, where the editor's scroll area is,
+        // not over the caret under the keyboard: the middle of it, or inside
+        // a short element (a field) that ends above the keyboard.
+        let bottom = if element.bottom() > visible_top { visible_bottom.min(element.bottom()) } else { visible_bottom };
+        let position = Point::new(
+            caret.left().clamp(element.left() + px(1.), (element.right() - px(1.)).max(element.left())),
+            visible_top + (bottom - visible_top) / 2.,
+        );
+        self.input_callback.with(|callback| {
+            callback(PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(Point::new(px(0.), px(delta))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            }))
+        });
+        self.request_frame();
     }
 
     /// Markie patch: whether this window is the key window, in the scene in front.
@@ -1629,11 +1831,15 @@ impl IosWindowState {
     }
 
     pub fn show_keyboard(&self) {
+        // Markie patch (lane K): showing it ends a hold.
+        self.text_input_view.end_keyboard_hold();
         self.text_input_view.set_keyboard_visible(true);
     }
 
+    /// Markie patch (lane K): the keyboard stays down for the focused field
+    /// until a tap in its text (`KeyboardHold`), not until the next frame.
     pub fn hide_keyboard(&self) {
-        self.text_input_view.set_keyboard_visible(false);
+        self.text_input_view.hold_keyboard();
     }
 
     pub(super) fn with_input_handler<R>(
@@ -1678,6 +1884,9 @@ impl IosWindowState {
         let old_scale = self.scale_factor.get();
 
         let new_size = size(px(width), px(height));
+        // Markie patch (lane K): rotation and Stage Manager move the keyboard
+        // against the view.
+        self.update_keyboard_overlap();
         self.notify_insets_changed();
 
         if old_bounds.size == new_size && (old_scale - new_scale).abs() < 0.01 {
@@ -1771,6 +1980,16 @@ fn restrict_scene_size(scene: &UIWindowScene, min: CGSize) {
     if let Some(restrictions) = scene.sizeRestrictions() {
         restrictions.setMinimumSize(min);
     }
+}
+
+/// Markie patch (lane K): a UIKit rectangle for `keyboard_support`.
+fn support_rect(rect: CGRect) -> keyboard_support::Rect {
+    keyboard_support::Rect::new(
+        rect.origin.x as f32,
+        rect.origin.y as f32,
+        rect.size.width as f32,
+        rect.size.height as f32,
+    )
 }
 
 /// Whether UIKit can resolve corner configurations, which arrived in iOS 26.
@@ -1880,6 +2099,9 @@ impl PlatformWindow for IosWindow {
         // Markie patch (lane G): after this frame, tell UIKit about any
         // selection GPUI moved on its own.
         self.text_input_view.schedule_sync();
+        // Markie patch (lane K): and keep the caret above a keyboard that
+        // just came up.
+        self.schedule_caret_reveal();
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {

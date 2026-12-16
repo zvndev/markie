@@ -3,6 +3,7 @@
 //! hang reports. The share sheet that stands in for Reveal in Finder lives in
 //! the vendored gpui_ios (`gpui_ios::ios::share_paths`), because GPUI's
 //! `reveal_path` reaches it from every call site.
+pub mod keyboard;
 pub mod metrics;
 pub mod print;
 pub mod probe;

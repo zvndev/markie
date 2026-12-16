@@ -21,12 +21,13 @@ pub enum Tone {
 }
 
 /// The Mac's copy, as it reads on the device it runs on. On iPad, "Touch ID"
-/// becomes the iPad's biometric (usually Face ID) and "this Mac" becomes
-/// "this iPad". Everywhere else the text is unchanged.
+/// becomes the iPad's biometric (usually Face ID), "this Mac" becomes
+/// "this iPad" and Time Machine, which an iPad lacks, a backup. Everywhere
+/// else the text is unchanged.
 pub fn device_words(text: impl Into<SharedString>) -> SharedString {
     let text = text.into();
     #[cfg(target_os = "ios")]
-    if text.contains("Touch ID") || text.contains("Mac") || text.contains("fingerprint") {
+    if text.contains("Touch ID") || text.contains("Mac") || text.contains("fingerprint") || text.contains("Time Machine") {
         let bio = markie_vault::device::biometric_name();
         let fingerprint = if bio == "Touch ID" { "your fingerprint" } else { bio };
         return text
@@ -35,6 +36,7 @@ pub fn device_words(text: impl Into<SharedString>) -> SharedString {
             .replace("this Mac", "this iPad")
             .replace("This Mac", "This iPad")
             .replace("another Mac", "another device")
+            .replace("by Time Machine", "by a backup")
             .into();
     }
     text

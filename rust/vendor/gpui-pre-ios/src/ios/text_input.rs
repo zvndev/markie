@@ -1,5 +1,7 @@
 use super::text_selection::EditCommand;
 use super::window::{IosWindowState, PressPhase, WindowReference, presses_for_uikit};
+// Markie patch (lane K).
+use crate::keyboard_support::KeyboardHold;
 use gpui::{
     Autocapitalize, PlatformInputHandler, TextInputAction, TextInputConfiguration,
     TextInputStateChange, px,
@@ -133,6 +135,9 @@ pub(super) struct TextInputIvars {
     sync_pending: Cell<bool>,
     /// A native edit changed the state; the next check records it silently.
     absorb_sync: Cell<bool>,
+    /// Markie patch (lane K): the keyboard held down for a focused field
+    /// (`hold_keyboard`).
+    keyboard_hold: Cell<KeyboardHold<gpui::FocusId>>,
 }
 
 /// Markie patch (lane G): what UIKit knows about the focused text.
@@ -634,6 +639,7 @@ impl TextInputView {
             known_state: RefCell::new(None),
             sync_pending: Cell::new(false),
             absorb_sync: Cell::new(false),
+            keyboard_hold: Cell::new(KeyboardHold::Off),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -933,6 +939,9 @@ impl TextInputView {
     }
 
     pub(super) fn set_input_field(&self, field: Option<gpui::FocusId>) {
+        // Markie patch (lane K): a held keyboard stays down for its field.
+        let (hold, held) = self.ivars().keyboard_hold.get().on_field(field);
+        self.ivars().keyboard_hold.set(hold);
         // Taking the handler during draw must not clear this identity: the
         // replacement adapter can still represent the same focused document.
         if self.ivars().input_field.replace(field) != field {
@@ -941,9 +950,39 @@ impl TextInputView {
             if field.is_some() {
                 self.ivars().content_changed.set(true);
                 self.ivars().selection_changed.set(true);
-                self.set_keyboard_visible(true);
+                if !held {
+                    self.set_keyboard_visible(true);
+                }
             }
         }
+    }
+
+    /// Markie patch (lane K): puts the keyboard down and keeps it down for
+    /// the next field to take the text input, until a tap in that text, a
+    /// long press or another field (`KeyboardHold`). The field keeps GPUI's
+    /// focus, so its shortcuts and its selection gestures still work.
+    pub(super) fn hold_keyboard(&self) {
+        self.ivars().keyboard_hold.set(KeyboardHold::Next);
+        self.set_keyboard_visible(false);
+    }
+
+    /// Markie patch (lane K): whether the keyboard is held down for the
+    /// field that has the text input now.
+    pub(super) fn keyboard_held_for_field(&self) -> bool {
+        matches!(self.ivars().keyboard_hold.get(), KeyboardHold::Field(_))
+    }
+
+    /// Markie patch (lane K): ends a hold; the caller shows the keyboard.
+    pub(super) fn end_keyboard_hold(&self) {
+        self.ivars().keyboard_hold.set(KeyboardHold::Off);
+    }
+
+    /// Markie patch (lane K): a tap GPUI handled, in the focused text or
+    /// not. Returns whether it lets a held keyboard up.
+    pub(super) fn keyboard_hold_tapped(&self, in_focused_text: bool) -> bool {
+        let (hold, release) = self.ivars().keyboard_hold.get().on_tap(in_focused_text);
+        self.ivars().keyboard_hold.set(hold);
+        release
     }
 
     pub(super) fn refresh_keyboard(&self) {
@@ -972,7 +1011,11 @@ impl TextInputView {
             TextInputStateChange::FocusGained => {
                 self.ivars().content_changed.set(true);
                 self.ivars().selection_changed.set(true);
-                self.set_keyboard_visible(true);
+                // Markie patch (lane K): not while held; `set_input_field`
+                // ends a hold kept for another field.
+                if !self.ivars().keyboard_hold.get().holds() {
+                    self.set_keyboard_visible(true);
+                }
             }
             TextInputStateChange::FocusLost => {
                 self.invalidate_session();

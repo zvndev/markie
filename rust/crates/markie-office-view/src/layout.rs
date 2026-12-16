@@ -80,16 +80,19 @@ pub fn run_look(run: &Run, paragraph: &Paragraph) -> RunLook {
     // entries are plain). Electron's looks are only for a file with no styles.
     let word_styled = paragraph.display.word_defaults && style.font_size_points.is_some();
     let link = run.hyperlink_id.is_some() && !word_styled;
+    // Word draws a table of contents entry plain though its text is in the Hyperlink style.
+    let plain = display.plain_link;
     RunLook {
         bold: style.bold.unwrap_or(!word_styled && fallback.is_some_and(|(_, bold)| bold)),
         italic: style.italic == Some(true),
         underline: match style.underline.as_deref() {
+            _ if plain => false,
             Some("none") => false,
             Some(_) => true,
             None => link,
         },
         link,
-        color: style.color.clone().filter(|c| c.len() == 6 && c.chars().all(|ch| ch.is_ascii_hexdigit())),
+        color: style.color.clone().filter(|c| !plain && c.len() == 6 && c.chars().all(|ch| ch.is_ascii_hexdigit())),
         font_family: style.font_family.clone(),
         size_points: size * if display.vertical.is_some() { SCRIPT_SCALE } else { 1.0 },
         strike: display.strike,
@@ -610,16 +613,21 @@ mod tests {
     #[test]
     fn a_styled_word_link_looks_the_way_its_style_says() {
         let mut entry = run(RunStyle::default());
-        entry.hyperlink_id = Some("toc".into());
+        entry.hyperlink_id = Some("link".into());
         entry.resolved_style = Some(RunStyle { font_size_points: Some(11.0), ..Default::default() });
-        let mut p = paragraph(Some("TOC1"));
+        let mut p = paragraph(None);
         p.display.word_defaults = true;
-        // A table of contents entry has no Hyperlink style, so Word draws it plain.
+        // A link with no character style draws plain, as Word draws it.
         let look = run_look(&entry, &p);
         assert!(!look.underline && !look.link);
+        // In the Hyperlink style it is blue and underlined.
         entry.resolved_style = Some(RunStyle { font_size_points: Some(11.0), underline: Some("single".into()), color: Some("0563C1".into()), ..Default::default() });
         let look = run_look(&entry, &p);
         assert!(look.underline);
         assert_eq!(look.color.as_deref(), Some("0563C1"));
+        // A table of contents entry in the Hyperlink style is drawn plain.
+        entry.display.plain_link = true;
+        let look = run_look(&entry, &paragraph(Some("TOC1")));
+        assert!(!look.underline && look.color.is_none());
     }
 }

@@ -1423,6 +1423,18 @@ def build(out):
           p(prose(2, 2)))
     files["29-chart-fallback.docx"] = d
 
+    # 30: a Word 2007 text box, the file's only drawing besides an inline picture (ENG-9523).
+    d = Doc(styles="2010")
+    d.add(label("30: a Word 2007 text box on the right, the only floating object in the file, with no DrawingML copy; an inline picture below."),
+          p([vml_text_box(p(r("Market hours", B)) + p("Saturdays, eight until one.") + p("Closed on the first Saturday of May."),
+                          180, 76, "mso-position-horizontal:right;mso-position-horizontal-relative:margin;"
+                                   "margin-top:0;mso-position-vertical-relative:text", "DEEAF6", "2E75B6"),
+             r(prose(5, 3))]),
+          p(prose(3, 4)),
+          p([d.picture(LOGO, 0.6, 0.6, "A made-up logo")]),
+          p(prose(2, 5)))
+    files["30-vml-text-box.docx"] = d
+
     for name, d in sorted(files.items()):
         extra = getattr(d, "extra_styles", None)
         d.save(out / name)

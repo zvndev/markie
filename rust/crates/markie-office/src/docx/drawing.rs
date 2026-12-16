@@ -33,6 +33,10 @@ const WPS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingS
 const WPG: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup";
 const WP14: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing";
 const EMU_PER_POINT: f64 = 12700.0;
+/// The largest offset or size a float is drawn with, in points: the
+/// 25,400,000 EMU a drawing's extent may have. A damaged or hostile file's
+/// larger values are held to it, so the view's arithmetic stays finite.
+const MAX_POINTS: f64 = 25_400_000.0 / EMU_PER_POINT;
 /// Pictures a document shows at most, and their pixels together.
 const MAX_PICTURES: usize = 200;
 const MAX_PIXELS: u64 = 64_000_000;
@@ -195,6 +199,38 @@ fn attr_f64(node: Option<&XmlElement>, name: &str) -> Option<f64> {
     node?.plain(name).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
 }
 
+/// A float with every offset, size and point held to `MAX_POINTS`, and any
+/// value that is not a number drawn as 0.
+fn held(mut float: FloatingObject) -> FloatingObject {
+    let at = |v: f64| if v.is_nan() { 0.0 } else { v.clamp(-MAX_POINTS, MAX_POINTS) };
+    let size = |v: f64| at(v).max(0.0);
+    float.left_points = at(float.left_points);
+    float.top = match float.top {
+        FloatTop::Page(v) => FloatTop::Page(at(v)),
+        FloatTop::Paragraph(v) => FloatTop::Paragraph(at(v)),
+    };
+    (float.width_points, float.height_points) = (size(float.width_points), size(float.height_points));
+    float.distance_points = float.distance_points.map(size);
+    for shape in &mut float.shapes {
+        (shape.left_points, shape.top_points) = (at(shape.left_points), at(shape.top_points));
+        (shape.width_points, shape.height_points) = (size(shape.width_points), size(shape.height_points));
+        if let Some(line) = &mut shape.line {
+            line.width_points = size(line.width_points);
+        }
+        if let Some(text) = &mut shape.text {
+            text.insets_points = text.insets_points.map(size);
+        }
+        for step in shape.paths.iter_mut().flat_map(|p| &mut p.steps) {
+            match step {
+                PathStep::Move(x, y) | PathStep::Line(x, y) => (*x, *y) = (at(*x), at(*y)),
+                PathStep::Cubic(p) => *p = p.map(at),
+                PathStep::Close => {}
+            }
+        }
+    }
+    float
+}
+
 fn child<'a>(node: Option<&'a XmlElement>, namespace: &str, name: &str) -> Option<&'a XmlElement> {
     node?.children.iter().find(|c| c.namespace == namespace && c.local_name == name)
 }
@@ -352,7 +388,7 @@ impl<'a> Reader<'a> {
         let (left_points, top) = if anchored { self.position(frame, width, height) } else { (self.page.left, FloatTop::Paragraph(0.0)) };
         let wrap = if anchored { self.wrap(frame) } else { FloatWrap::TopAndBottom };
         let id = Found::unique(&mut found.float_ids, format!("float-{base}"));
-        found.floats.push(FloatingObject {
+        found.floats.push(held(FloatingObject {
             id,
             paragraph_id,
             left_points,
@@ -365,7 +401,7 @@ impl<'a> Reader<'a> {
             distance_points: [distance("distT"), distance("distR"), distance("distB"), distance("distL")],
             inline: !anchored,
             shapes,
-        });
+        }));
     }
 
     /// `wp14:sizeRelH` or `sizeRelV`: a size as a share of the page or its margins.
@@ -588,8 +624,8 @@ impl<'a> Reader<'a> {
         found.images.push(InternalImage {
             id: id.clone(),
             paragraph_id: paragraph_id.to_string(),
-            width_points: width,
-            height_points: height,
+            width_points: width.min(MAX_POINTS),
+            height_points: height.min(MAX_POINTS),
             alt_text: alt.to_string(),
             content_type: kind,
             drawing_start: start,
@@ -807,7 +843,7 @@ impl<'a> Reader<'a> {
         let (left_points, top) = if absolute { self.vml_position(&style, width, height) } else { (self.page.left, FloatTop::Paragraph(0.0)) };
         let base = shape.plain("id").map_or_else(|| format!("float-v{index}"), |id| format!("float-v-{id}"));
         let id = Found::unique(&mut found.float_ids, base);
-        found.floats.push(FloatingObject {
+        found.floats.push(held(FloatingObject {
             id,
             paragraph_id,
             left_points,
@@ -815,12 +851,12 @@ impl<'a> Reader<'a> {
             width_points: width,
             height_points: height,
             behind_text: absolute && z < 0,
-            z_order: (z + (1i64 << 40)).max(0) as u64,
+            z_order: z.saturating_add(1i64 << 40).max(0) as u64,
             wrap,
             distance_points: [0.0; 4],
             inline: !absolute,
             shapes: vec![drawn],
-        });
+        }));
     }
 
     fn vml_position(&self, style: &HashMap<String, String>, width: f64, height: f64) -> (f64, FloatTop) {
@@ -987,7 +1023,7 @@ fn adjustments(list: Option<&XmlElement>, a: &str) -> HashMap<String, f64> {
     let mut out = HashMap::new();
     for gd in list.map_or(&[][..], |l| l.children.as_slice()).iter().filter(|g| g.namespace == a && g.local_name == "gd") {
         let (Some(name), Some(formula)) = (gd.plain("name"), gd.plain("fmla")) else { continue };
-        if let Some(v) = formula.trim().strip_prefix("val ").and_then(|v| v.trim().parse::<f64>().ok()) {
+        if let Some(v) = formula.trim().strip_prefix("val ").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) {
             out.insert(name.to_string(), v);
         }
     }
@@ -1178,7 +1214,9 @@ fn turn(path: &mut ShapePath, w: f64, h: f64, degrees: f64, flip_h: bool, flip_v
 fn guide(formula: &str, values: &HashMap<String, f64>) -> Option<f64> {
     let mut parts = formula.split_whitespace();
     let op = parts.next()?;
-    let args: Vec<f64> = parts.map(|p| p.parse::<f64>().ok().or_else(|| values.get(p).copied())).collect::<Option<_>>()?;
+    // A number that is not finite (`NaN`, `inf`) fails the formula: `pin`
+    // with a NaN bound would panic in `clamp`.
+    let args: Vec<f64> = parts.map(|p| p.parse::<f64>().ok().or_else(|| values.get(p).copied()).filter(|v| v.is_finite())).collect::<Option<_>>()?;
     let arg = |i: usize| args.get(i).copied();
     let rad = |v: f64| (v / 60000.0).to_radians();
     let value = match op {
@@ -1250,7 +1288,7 @@ fn custom_paths(geometry: &XmlElement, a: &str, w: f64, h: f64) -> Vec<ShapePath
             }
         }
         let (sx, sy) = (w / gw, h / gh);
-        let number = |raw: Option<&str>| raw.and_then(|r| r.trim().parse::<f64>().ok().or_else(|| values.get(r.trim()).copied()));
+        let number = |raw: Option<&str>| raw.and_then(|r| r.trim().parse::<f64>().ok().or_else(|| values.get(r.trim()).copied())).filter(|v| v.is_finite());
         let point = |node: &XmlElement| -> Option<(f64, f64)> { Some((number(node.plain("x"))? * sx, number(node.plain("y"))? * sy)) };
         let points = |node: &XmlElement| -> Option<Vec<(f64, f64)>> { node.children.iter().filter(|p| p.local_name == "pt").map(point).collect() };
         let mut steps = Vec::new();
@@ -1319,9 +1357,13 @@ fn custom_paths(geometry: &XmlElement, a: &str, w: f64, h: f64) -> Vec<ShapePath
 /// DrawingML's `a:arcTo` from `current`, as cubic pieces of at most 90
 /// degrees. Its angles are visual angles on the ellipse, turned clockwise.
 fn arc(steps: &mut Vec<PathStep>, current: (f64, f64), rx: f64, ry: f64, start: f64, sweep: f64) -> (f64, f64) {
-    if rx <= 0.0 || ry <= 0.0 || sweep == 0.0 {
+    if !(rx > 0.0 && ry > 0.0 && start.is_finite() && sweep.is_finite()) || sweep == 0.0 {
         return current;
     }
+    // A sweep past a full turn draws that turn once and ends where the whole
+    // sweep ends, so a hostile sweep is never unwound turn by turn.
+    let sweep = if sweep.abs() > 360.0 { sweep.signum() * (360.0 + sweep.abs() % 360.0) } else { sweep };
+    let start = start % 360.0;
     // The parametric angle of a visual angle on an ellipse.
     let parametric = |degrees: f64| {
         let t = degrees.to_radians();
@@ -1465,6 +1507,10 @@ mod tests {
         assert_eq!(guide("val 5", &values), Some(5.0));
         assert_eq!(guide("pin 0 900 720", &values), Some(720.0));
         assert_eq!(guide("*/ 1 2 0", &values), None);
+        // Numbers that are not finite fail the formula; NaN as a `pin` bound panicked.
+        assert_eq!(guide("pin NaN 5 10", &values), None);
+        assert_eq!(guide("pin -inf 5 inf", &values), None);
+        assert_eq!(guide("val NaN", &values), None);
     }
 
     #[test]
@@ -1490,6 +1536,17 @@ mod tests {
         let end = arc(&mut steps, (20.0, 10.0), 10.0, 10.0, 0.0, 90.0);
         assert!((end.0 - 10.0).abs() < 1e-9 && (end.1 - 20.0).abs() < 1e-9, "{end:?}");
         assert_eq!(steps.len(), 1);
+        // A hostile sweep draws one turn and ends where the whole sweep ends:
+        // 1e20 degrees is a turn and 280 degrees more, at most eight pieces.
+        for (sweep, pieces) in [(36_000.0, 4), (450.0, 5), (-1e20, 8)] {
+            let mut steps = vec![];
+            let end = arc(&mut steps, (20.0, 10.0), 10.0, 10.0, 0.0, sweep);
+            assert_eq!(steps.len(), pieces, "{sweep}");
+            let mut once = vec![];
+            let expected = arc(&mut once, (20.0, 10.0), 10.0, 10.0, 0.0, sweep % 360.0);
+            assert!((end.0 - expected.0).abs() < 1e-6 && (end.1 - expected.1).abs() < 1e-6, "{sweep}: {end:?} {expected:?}");
+        }
+        assert!(arc(&mut vec![], (1.0, 2.0), 10.0, 10.0, 0.0, f64::NAN) == (1.0, 2.0));
     }
 
     #[test]

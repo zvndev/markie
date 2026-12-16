@@ -373,6 +373,29 @@ fn a_chart_draws_the_fallback_picture_the_file_carries() {
 }
 
 #[test]
+fn a_word_2007_text_box_is_drawn_in_a_file_with_no_drawingml_shapes() {
+    // The file's only DrawingML is an editable inline picture, so the picture
+    // reader finds nothing amiss; the box's text was shown nowhere.
+    let (d, bytes) = corpus("30-vml-text-box.docx");
+    assert!(!d.can_edit);
+    let host = paragraph(&d, "The treasurer read the figures twice");
+    assert!(!host.text.contains("Market hours"), "{:?}", host.text);
+    assert_eq!(d.floats.len(), 1);
+    let float = &d.floats[0];
+    assert_eq!(float.paragraph_id, host.id);
+    assert_eq!(box_text(&d, &float.shapes[0]), ["Market hours", "Saturdays, eight until one.", "Closed on the first Saturday of May."]);
+    // Right-aligned in the margins, 180 by 76 points, with its fill.
+    let page = &d.page_layout;
+    assert!(near(float.left_points + float.width_points, page.width_points - page.margin_right_points));
+    assert!(near(float.width_points, 180.0) && near(float.height_points, 76.0));
+    assert_eq!(float.shapes[0].fill, solid("deeaf6"));
+    // The inline picture is still shown, and its identity finds its bytes.
+    assert_eq!(d.images.len(), 1);
+    assert!(!get_docx_image_bytes(&d, &d.images[0].id).unwrap().is_empty());
+    assert_eq!(export(&d), bytes);
+}
+
+#[test]
 fn a_table_styles_header_row_and_first_column_do_not_cancel_bold() {
     // Grid Table 4 sets bold in its header row, first column and total row; a corner cell is in two.
     let (d, _) = corpus("11-table-styles.docx");

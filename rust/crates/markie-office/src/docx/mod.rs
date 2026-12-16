@@ -678,7 +678,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     // Pictures, and the floating objects of a file outside the editable
     // picture subset (drawing.rs). Display only: such files are read-only.
     let inspected = inspect_docx_images(&state)?;
-    let drawings = if inspected.problem.is_some() { Some(drawing::read_drawings(&state, &root, resolver.theme())?) } else { None };
+    let drawings = if shows_drawings(&root, &inspected) { Some(drawing::read_drawings(&state, &root, resolver.theme())?) } else { None };
     // A break outside the editable subset (a line break in a text box, a
     // page break in a hyperlink) leaves the file read-only and the strict
     // reader with no breaks. Its page breaks are still shown, as the
@@ -1348,10 +1348,20 @@ pub fn export_docx(document: &DocxDocument) -> Result<Vec<u8>> {
 /// picture subset, every picture Word would show (read-only).
 fn shown_docx_images(state: &State) -> Result<Vec<InternalImage>> {
     let inspected = inspect_docx_images(state)?;
-    if inspected.problem.is_none() {
+    if !shows_drawings(&parse_xml(&state.source)?, &inspected) {
         return Ok(inspected.images);
     }
     drawing::display_pictures(state)
+}
+
+/// Whether a file's drawings are read for display (drawing.rs): when it
+/// holds a picture outside the editable subset, or VML other than a plain
+/// horizontal rule (a Word 2007 text box, picture or object). Either leaves
+/// the file read-only, so an editable file keeps its picture identities.
+/// `snapshot` and `shown_docx_images` follow this one rule, so the pictures'
+/// identities match.
+fn shows_drawings(root: &XmlElement, inspected: &ImageInspection) -> bool {
+    inspected.problem.is_some() || xml_descendants(root).iter().any(|n| (is_word(n, "pict") && !is_horizontal_rule_pict(n)) || is_word(n, "object"))
 }
 
 pub fn get_docx_image_bytes(document: &DocxDocument, image_id: &str) -> Result<Vec<u8>> {

@@ -2,7 +2,7 @@
 //! looks in points, block page-break hints, and pagination over measured
 //! block heights.
 
-use markie_office::model::{Block, ListKind, Paragraph, RichDocument, Run};
+use markie_office::model::{Block, Borders, LineRule, ListKind, Paragraph, RichDocument, Run, VerticalAlign};
 
 /// CSS pixels per point, as the Electron page uses (`points * 96 / 72`).
 pub const PX_PER_POINT: f32 = 96.0 / 72.0;
@@ -24,7 +24,24 @@ pub struct RunLook {
     pub color: Option<String>,
     pub font_family: Option<String>,
     pub size_points: f64,
+    pub strike: bool,
+    pub double_strike: bool,
+    /// Highlighter or run shading as six hex digits.
+    pub background: Option<String>,
+    /// Baseline shift in points: superscript, subscript and `w:position`.
+    pub rise_points: f64,
+    pub caps: bool,
+    pub small_caps: bool,
+    pub hidden: bool,
 }
+
+/// Word draws superscript and subscript at about two thirds of the size,
+/// raised a third of the size or lowered a seventh.
+pub const SCRIPT_SCALE: f64 = 0.65;
+const SUPERSCRIPT_RISE: f64 = 0.33;
+const SUBSCRIPT_DROP: f64 = 0.14;
+/// Small capitals draw lowercase letters as capitals at this scale.
+pub const SMALL_CAPS_SCALE: f64 = 0.8;
 
 /// Heading sizes used only when the document's styles give none (RTF, ODT and
 /// bare packages). Word's own styles win whenever they resolve a size.
@@ -57,6 +74,8 @@ pub fn run_look(run: &Run, paragraph: &Paragraph) -> RunLook {
     let style = run.resolved_style.as_ref().unwrap_or(&run.style);
     let fallback = heading_fallback(paragraph.style_id.as_deref());
     let link = run.hyperlink_id.is_some();
+    let display = &run.display;
+    let size = style.font_size_points.or(fallback.map(|(size, _)| size)).unwrap_or(DEFAULT_SIZE_POINTS);
     RunLook {
         bold: style.bold.unwrap_or(fallback.is_some_and(|(_, bold)| bold)),
         italic: style.italic == Some(true),
@@ -68,7 +87,19 @@ pub fn run_look(run: &Run, paragraph: &Paragraph) -> RunLook {
         link,
         color: style.color.clone().filter(|c| c.len() == 6 && c.chars().all(|ch| ch.is_ascii_hexdigit())),
         font_family: style.font_family.clone(),
-        size_points: style.font_size_points.or(fallback.map(|(size, _)| size)).unwrap_or(DEFAULT_SIZE_POINTS),
+        size_points: size * if display.vertical.is_some() { SCRIPT_SCALE } else { 1.0 },
+        strike: display.strike,
+        double_strike: display.double_strike,
+        background: display.background.clone(),
+        rise_points: display.raise_points
+            + match display.vertical {
+                Some(VerticalAlign::Superscript) => size * SUPERSCRIPT_RISE,
+                Some(VerticalAlign::Subscript) => -size * SUBSCRIPT_DROP,
+                None => 0.0,
+            },
+        caps: display.caps,
+        small_caps: display.small_caps,
+        hidden: display.hidden,
     }
 }
 
@@ -99,11 +130,31 @@ pub struct ParagraphLook {
     pub before_points: f64,
     pub after_points: f64,
     pub line_multiple: f64,
-    /// Left indent in CSS pixels at 100% zoom (lists).
+    /// Left indent in CSS pixels at 100% zoom.
     pub indent_px: f32,
+    pub indent_right_px: f32,
+    /// Where the first line starts against the left indent; negative hangs.
+    pub first_line_px: f32,
     /// "•" or "3." for list items.
     pub marker: Option<String>,
+    /// Where the marker starts against the left indent.
+    pub marker_x_px: f32,
+    pub marker_font: Option<String>,
+    pub marker_bold: Option<bool>,
+    pub marker_color: Option<String>,
+    pub marker_size_points: Option<f64>,
+    pub borders: Borders,
+    pub shading: Option<String>,
+    /// Exact and minimum line heights in points.
+    pub line: Option<LineRule>,
+    /// Shares a bordered or shaded box with the paragraph above or below.
+    pub joins_previous: bool,
+    pub joins_next: bool,
 }
+
+/// Word's default tab stops, half an inch apart: a list marker with no
+/// hanging indent pushes its text to the next one.
+const DEFAULT_TAB_POINTS: f32 = 36.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alignment {
@@ -120,25 +171,54 @@ pub fn paragraph_look(paragraph: &Paragraph) -> ParagraphLook {
         Some("both" | "justify" | "distribute") => Alignment::Justify,
         _ => Alignment::Left,
     };
-    let (indent_px, marker) = match paragraph.list_kind {
-        None => (0.0, None),
-        Some(kind) => {
-            let level = paragraph.list_level.unwrap_or(0);
-            let indent = 24.0 * (level.min(8) as f32 + 1.0);
-            let marker = match kind {
-                ListKind::Bullet => "•".to_string(),
-                ListKind::Numbered => format!("{}.", paragraph.list_number.unwrap_or(1)),
-            };
-            (indent, Some(marker))
-        }
+    let display = &paragraph.display;
+    // Electron's list look, for files that give no indent: 24 px a level.
+    let fallback_marker = paragraph.list_kind.map(|kind| match kind {
+        ListKind::Bullet => "•".to_string(),
+        ListKind::Numbered => format!("{}.", paragraph.list_number.unwrap_or(1)),
+    });
+    let marker = match &display.marker {
+        Some(m) => Some(m.text.clone()).filter(|t| !t.is_empty()),
+        None => fallback_marker,
     };
+    let (indent_px, indent_right_px, mut first_line_px, marker_x_px) = match display.indent {
+        Some(indent) => {
+            let first = indent.first_line_points as f32 * PX_PER_POINT;
+            (indent.left_points as f32 * PX_PER_POINT, indent.right_points as f32 * PX_PER_POINT, first, first)
+        }
+        None if marker.is_some() => {
+            let level = paragraph.list_level.unwrap_or(0);
+            let left = if marker.as_deref() == Some("•") { -19.0 } else { -24.0 };
+            (24.0 * (level.min(8) as f32 + 1.0), 0.0, 0.0, left)
+        }
+        None => (0.0, 0.0, 0.0, 0.0),
+    };
+    if marker.is_some() && display.indent.is_some() {
+        // The marker sits at the first line's start and a tab takes the text to the left indent,
+        // or to the next default stop when the hanging indent leaves no room.
+        let hanging = -first_line_px;
+        first_line_px = if hanging >= 9.0 * PX_PER_POINT { 0.0 } else { first_line_px + DEFAULT_TAB_POINTS * PX_PER_POINT };
+    }
+    let marker_look = display.marker.as_ref();
     ParagraphLook {
         alignment,
-        before_points: paragraph.spacing_before_points.unwrap_or(0.0),
-        after_points: paragraph.spacing_after_points.unwrap_or(DEFAULT_AFTER_POINTS),
+        before_points: if display.drop_before { 0.0 } else { paragraph.spacing_before_points.unwrap_or(0.0) },
+        after_points: if display.drop_after { 0.0 } else { paragraph.spacing_after_points.unwrap_or(DEFAULT_AFTER_POINTS) },
         line_multiple: paragraph.line_spacing_multiple.filter(|m| *m > 0.0).unwrap_or(DEFAULT_LINE_MULTIPLE),
         indent_px,
+        indent_right_px,
+        first_line_px,
         marker,
+        marker_x_px,
+        marker_font: marker_look.and_then(|m| m.font_family.clone()),
+        marker_bold: marker_look.and_then(|m| m.bold),
+        marker_color: marker_look.and_then(|m| m.color.clone()),
+        marker_size_points: marker_look.and_then(|m| m.size_points),
+        borders: display.borders.clone(),
+        shading: display.shading.clone(),
+        line: display.line,
+        joins_previous: display.joins_previous,
+        joins_next: display.joins_next,
     }
 }
 
@@ -290,6 +370,7 @@ mod tests {
             hyperlink_id: None,
             target: None,
             page_breaks: vec![],
+            display: Default::default(),
         }
     }
 
@@ -369,6 +450,52 @@ mod tests {
         }
         assert_eq!(column_fractions(&[0.0, 0.0], 1.0), vec![0.5, 0.5]);
         assert!(column_fractions(&[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn word_run_looks_scale_and_raise_scripts() {
+        use markie_office::model::{RunDisplay, VerticalAlign};
+        let paragraph = paragraph(None);
+        let mut sup = run(RunStyle { font_size_points: Some(12.0), ..Default::default() });
+        sup.display = RunDisplay { vertical: Some(VerticalAlign::Superscript), strike: true, background: Some("FFFF00".into()), ..Default::default() };
+        let look = run_look(&sup, &paragraph);
+        assert!((look.size_points - 12.0 * SCRIPT_SCALE).abs() < 1e-9);
+        assert!((look.rise_points - 12.0 * 0.33).abs() < 1e-9);
+        assert!(look.strike && look.background.as_deref() == Some("FFFF00"));
+        let mut sub = run(RunStyle { font_size_points: Some(10.0), ..Default::default() });
+        sub.display = RunDisplay { vertical: Some(VerticalAlign::Subscript), raise_points: 1.0, ..Default::default() };
+        assert!((run_look(&sub, &paragraph).rise_points - (1.0 - 1.4)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn word_indents_and_list_markers_place_the_marker_in_the_hanging_indent() {
+        use markie_office::model::{Indent, ListMarker, ParagraphDisplay};
+        let mut p = paragraph(None);
+        p.display = ParagraphDisplay { indent: Some(Indent { left_points: 36.0, right_points: 9.0, first_line_points: -18.0 }), ..Default::default() };
+        let look = paragraph_look(&p);
+        assert_eq!((look.indent_px, look.indent_right_px, look.first_line_px), (48.0, 12.0, -24.0));
+        assert!(look.marker.is_none());
+        // A list item: the marker sits at the first line's start, the text at the left indent.
+        p.display.marker = Some(ListMarker { text: "a.".into(), font_family: None, bold: None, color: None, size_points: None });
+        let look = paragraph_look(&p);
+        assert_eq!((look.marker.as_deref(), look.marker_x_px, look.first_line_px), (Some("a."), -24.0, 0.0));
+        // No hanging room: the text goes to the next default tab stop.
+        p.display.indent = Some(Indent { left_points: 0.0, right_points: 0.0, first_line_points: 0.0 });
+        assert_eq!(paragraph_look(&p).first_line_px, 48.0);
+        // A numbering format of none draws no marker.
+        p.display.marker = Some(ListMarker { text: String::new(), font_family: None, bold: None, color: None, size_points: None });
+        assert!(paragraph_look(&p).marker.is_none());
+    }
+
+    #[test]
+    fn contextual_spacing_drops_the_shared_space() {
+        let mut p = paragraph(Some("ListParagraph"));
+        p.spacing_before_points = Some(6.0);
+        p.spacing_after_points = Some(8.0);
+        p.display.drop_before = true;
+        p.display.drop_after = true;
+        let look = paragraph_look(&p);
+        assert_eq!((look.before_points, look.after_points), (0.0, 0.0));
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub enum FlowAlign {
 pub struct FlowRun {
     pub run: TextRun,
     pub size: Pixels,
+    /// How far the baseline is raised (superscript, `w:position`); negative lowers it.
+    pub rise: Pixels,
 }
 
 struct Piece {
@@ -36,6 +38,7 @@ struct Piece {
     line_height: Pixels,
     /// Top of this piece's line box, below the line's top.
     top: Pixels,
+    rise: Pixels,
 }
 
 struct Line {
@@ -71,6 +74,7 @@ struct Token {
     breakable: bool,
     forced: bool,
     line_height: Pixels,
+    rise: Pixels,
 }
 
 struct Spec {
@@ -81,6 +85,8 @@ struct Spec {
     /// The paragraph's own font and size: the strut every line is at least as tall as.
     strut: TextRun,
     strut_size: Pixels,
+    /// Where the first line starts against the others: a first-line indent, or negative for a hanging one.
+    first_line: Pixels,
 }
 
 fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
@@ -90,11 +96,12 @@ fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
     let mut at = 0;
     let mut i = 0;
     while i < spec.runs.len() && at < text.len() {
-        // Consecutive runs of one size shape together.
+        // Consecutive runs of one size and baseline shape together.
         let size = spec.runs[i].size;
+        let rise = spec.runs[i].rise;
         let mut runs = Vec::new();
         let mut end = at;
-        while i < spec.runs.len() && spec.runs[i].size == size {
+        while i < spec.runs.len() && spec.runs[i].size == size && spec.runs[i].rise == rise {
             let len = spec.runs[i].run.len.min(text.len() - end);
             if len > 0 {
                 runs.push(TextRun { len, ..spec.runs[i].run.clone() });
@@ -125,7 +132,7 @@ fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
             let trimmed = token_text.trim_end().len();
             let width = head.width();
             let fit = head.x_for_index(trimmed);
-            out.push(Token { start: at + from, end: at + j, line: head, width, fit, breakable: breakable || ch.is_whitespace(), forced, line_height });
+            out.push(Token { start: at + from, end: at + j, line: head, width, fit, breakable: breakable || ch.is_whitespace(), forced, line_height, rise });
             rest = tail;
             from = j;
         }
@@ -148,7 +155,7 @@ fn split_token(token: Token, room: Pixels, text: &str) -> (Token, Token) {
     let tail_width = tail.width();
     let tail_fit = (token.fit - head_width).max(px(0.));
     (
-        Token { start: token.start, end: token.start + cut, width: head_width, fit: head_width, line: head, breakable: false, forced: false, line_height: token.line_height },
+        Token { start: token.start, end: token.start + cut, width: head_width, fit: head_width, line: head, breakable: false, forced: false, line_height: token.line_height, rise: token.rise },
         Token { start: token.start + cut, end: token.end, width: tail_width, fit: tail_fit, line: tail, ..token },
     )
 }
@@ -166,8 +173,11 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
     let mut x = px(0.);
     let mut pending: Vec<Token> = Vec::new();
     let mut all = tokens(spec, window).into_iter().peekable();
-    let limit = wrap.unwrap_or(px(f32::MAX));
+    let full = wrap.unwrap_or(px(f32::MAX));
+    // The first line is narrower by a first-line indent and wider by a hanging one.
+    let line_limit = |rows: &Vec<(Vec<Token>, bool)>| if rows.is_empty() { full - spec.first_line } else { full };
     loop {
+        let limit = line_limit(&rows);
         // One unbreakable group: tokens up to and including a break point.
         pending.clear();
         while let Some(token) = all.next() {
@@ -186,8 +196,8 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
             x = px(0.);
         }
         for mut token in pending.drain(..) {
-            while x + token.fit > limit && token.end - token.start > 1 && token.line.x_for_index(1) < token.fit {
-                let room = limit - x;
+            while x + token.fit > line_limit(&rows) && token.end - token.start > 1 && token.line.x_for_index(1) < token.fit {
+                let room = line_limit(&rows) - x;
                 if room <= px(0.) && !row.is_empty() {
                     rows.push((std::mem::take(&mut row), false));
                     x = px(0.);
@@ -220,7 +230,8 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
     let mut lines = Vec::new();
     let mut top = px(0.);
     let mut cursor = 0;
-    for (row, last) in rows {
+    for (number, (row, last)) in rows.into_iter().enumerate() {
+        let indent = if number == 0 { spec.first_line } else { px(0.) };
         let mut above = strut_above;
         let mut below = strut_below;
         for t in &row {
@@ -229,8 +240,8 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
             below = below.max(half + t.line.descent);
         }
         let content = row.iter().rev().skip(1).map(|t| t.width).fold(px(0.), |a, b| a + b) + row.last().map_or(px(0.), |t| t.fit);
-        let free = (width - content).max(px(0.));
-        let (mut x, gap) = match spec.align {
+        let free = (width - indent - content).max(px(0.));
+        let (x, gap) = match spec.align {
             FlowAlign::Left => (px(0.), px(0.)),
             FlowAlign::Center => (free / 2.0, px(0.)),
             FlowAlign::Right => (free, px(0.)),
@@ -239,6 +250,7 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
                 if last || gaps == 0 { (px(0.), px(0.)) } else { (px(0.), free / gaps as f32) }
             }
         };
+        let mut x = x + indent;
         let start = row.first().map_or(cursor, |t| t.start);
         let end = row.last().map_or(cursor, |t| t.end);
         let empty_x = x;
@@ -248,7 +260,7 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
             .enumerate()
             .map(|(n, t)| {
                 let half = (t.line_height - (t.line.ascent + t.line.descent)) / 2.0;
-                let piece = Piece { start: t.start, end: t.end, x, top: above - (half + t.line.ascent), line_height: t.line_height, line: t.line };
+                let piece = Piece { start: t.start, end: t.end, x, top: above - (half + t.line.ascent), line_height: t.line_height, rise: t.rise, line: t.line };
                 x += t.width;
                 if n + 1 < count && t.breakable {
                     x += gap;
@@ -345,8 +357,16 @@ pub struct FlowText {
 
 impl FlowText {
     pub fn new(text: impl Into<SharedString>, runs: Vec<FlowRun>, align: FlowAlign, multiple: f32, strut: TextRun, strut_size: Pixels) -> Self {
-        let spec = Spec { text: text.into(), runs, align, multiple, strut, strut_size };
+        let spec = Spec { text: text.into(), runs, align, multiple, strut, strut_size, first_line: px(0.) };
         Self { spec: Rc::new(spec), layout: FlowLayout::default() }
+    }
+
+    /// Start the first line further in (positive) or further out (negative, a hanging indent).
+    pub fn first_line(mut self, offset: Pixels) -> Self {
+        if let Some(spec) = Rc::get_mut(&mut self.spec) {
+            spec.first_line = offset;
+        }
+        self
     }
 
     pub fn layout(&self) -> &FlowLayout {
@@ -411,7 +431,7 @@ impl Element for FlowText {
         for background in [true, false] {
             for line in &laid.lines {
                 for p in &line.pieces {
-                    let origin = point(laid.origin.x + p.x, laid.origin.y + line.top + p.top);
+                    let origin = point(laid.origin.x + p.x, laid.origin.y + line.top + p.top - p.rise);
                     let _ = if background {
                         p.line.paint_background(origin, p.line_height, TextAlign::Left, None, window, cx)
                     } else {

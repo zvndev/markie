@@ -14,7 +14,7 @@ use markie_office::rich_document::open_rich_document;
 use markie_office::zip::{ZipEntry, write_zip};
 
 use crate::editor::WordEditor;
-use crate::view::WordView;
+use crate::view::{ViewMode, WordView};
 
 /// The benchmark fixture of `scripts/bench/gen-fixtures.py`, any length: per
 /// page a heading, six paragraphs of four sentences, a 4 by 3 table on every
@@ -220,11 +220,125 @@ fn zoom_cost() {
     });
     draw(&mut app, &window);
     draw(&mut app, &window);
+    // The test app draws a frame of its own when an update notifies the
+    // view, which `draw` does not time: a change is timed by the clock from
+    // before the update to after the first frame `draw` runs, with the most
+    // blocks any frame on the way laid out.
+    let total = window.read(|v, _| v.sheet.slots.len());
+    let change = |app: &mut TestApp, window: &mut TestAppWindow<WordView>, f: &mut dyn FnMut(&mut WordView, &mut Window, &mut Context<WordView>)| {
+        let start = Instant::now();
+        window.update(|v, window, cx| {
+            v.most_drawn = 0;
+            f(v, window, cx);
+        });
+        let update = start.elapsed();
+        let own = draw(app, window);
+        let first = ms(start.elapsed());
+        let laid = window.read(|v, _| v.most_drawn);
+        let next = ms(draw(app, window));
+        let third = ms(draw(app, window));
+        format!(
+            "first frame {first:.1} ms ({laid} of {total} blocks laid out; the update {:.1} ms, draw's own frame {:.1} ms), then {next:.1} ms, {third:.1} ms",
+            ms(update),
+            ms(own)
+        )
+    };
     for zoom in [1.25, 1.0, 1.25, 0.9, 1.0] {
-        window.update(|view, _, _| view.set_zoom(zoom));
-        let first = ms(draw(&mut app, &window));
-        let next = ms(draw(&mut app, &window));
-        let third = ms(draw(&mut app, &window));
-        println!("zoom {zoom}: first frame {first:.1} ms, then {next:.1} ms, {third:.1} ms");
+        let line = change(&mut app, &mut window, &mut |view, _, _| view.set_zoom(zoom));
+        println!("zoom {zoom}: {line}");
+    }
+    // Changes whose estimates are not scaled heights lay out every block
+    // for one frame, wherever the view is: a mode switch, and in a column
+    // narrower than its cap, a panel opening beside it.
+    for (label, at_end) in [("at the end", true), ("at the start", false)] {
+        window.update(|v, window, cx| {
+            v.editor.move_to_document_edge(at_end, false);
+            v.edited(window, cx);
+        });
+        for _ in 0..3 {
+            draw(&mut app, &window);
+        }
+        for mode in [ViewMode::Continuous, ViewMode::Page] {
+            let line = change(&mut app, &mut window, &mut |v, _, cx| {
+                v.mode = mode;
+                cx.notify();
+            });
+            println!("{label}, switch to {mode:?}: {line}");
+        }
+    }
+    window.update(|v, _, cx| {
+        v.mode = ViewMode::Continuous;
+        cx.notify();
+    });
+    for _ in 0..3 {
+        draw(&mut app, &window);
+    }
+    // 1180 px less the tool panel leaves the column narrower than 960 px.
+    for open in [true, false] {
+        let line = change(&mut app, &mut window, &mut |v, window, cx| {
+            if open { v.open_tool(crate::editor::Tool::Find, window, cx) } else { v.tool = None }
+            cx.notify();
+        });
+        println!("at the start, continuous, tool panel {}: {line}", if open { "opened" } else { "closed" });
+    }
+}
+
+/// One typed character in the middle of a long document, through the input
+/// handler as a key typed on the Mac or the iPad arrives: the edit, the
+/// sheet's fingerprints over every block, and the frame it paints.
+#[::core::prelude::v1::test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn type_cost() {
+    for pages in [50usize, 500] {
+        // The fixture's tables open read-only, so the same text without them:
+        // per page a heading line and six paragraphs of four sentences.
+        let mut seed = 50u64;
+        let mut word = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ["markdown", "editor", "document", "paragraph", "heading", "table", "render", "native", "window", "scroll", "layout", "pixel"][((seed >> 33) as usize) % 12]
+        };
+        let mut lines = Vec::new();
+        for p in 0..pages {
+            lines.push(format!("Page {}", p + 1));
+            for _ in 0..6 {
+                lines.push((0..4).map(|_| format!("{}.", (0..12).map(|_| word()).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(" "));
+            }
+        }
+        let doc = markie_office::rich_document::create_rich_document(Format::Docx, &lines.join("\n")).unwrap();
+        let mut app = test_app();
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))))), ..Default::default() };
+        let mut window = app.open_window_with_options(options, move |window, cx| WordView::new(WordEditor::new(doc.clone()), window, cx));
+        for _ in 0..300 {
+            draw(&mut app, &window);
+        }
+        let editable = window.read(|v, _| v.editor.can_mutate());
+        assert!(editable, "the fixture opens editable");
+        // The caret in the middle paragraph, revealed.
+        window.update(|v, window, cx| {
+            let middle = v.editor.rich().paragraphs[v.editor.rich().paragraphs.len() / 2].id.clone();
+            v.editor.set_caret(markie_office::model::TextPosition { paragraph_id: middle, offset: 0 }, false);
+            v.edited(window, cx);
+        });
+        draw(&mut app, &window);
+        draw(&mut app, &window);
+        let mut typed = Vec::new();
+        let mut edit = Vec::new();
+        let mut sheet = Vec::new();
+        for c in "markie types here".chars() {
+            let start = Instant::now();
+            window.update(|v, window, cx| v.replace_text_in_range(None, &c.to_string(), window, cx));
+            edit.push(ms(start.elapsed()));
+            draw(&mut app, &window);
+            typed.push(ms(start.elapsed()));
+            // The sheet's share: its rebuild over every block, timed alone.
+            sheet.push(window.update(|v, window, _| {
+                let keys = (v.editor.generation(), v.editor.rich().paragraphs.as_ptr() as usize, v.editor.original_view);
+                let look = v.sheet.look.unwrap();
+                let start = Instant::now();
+                v.rebuild_sheet(keys, look, window);
+                ms(start.elapsed())
+            }));
+        }
+        println!("{pages} pages: typed character {}: the edit {}, the sheet's rebuild {}", summary(typed), summary(edit), summary(sheet));
     }
 }

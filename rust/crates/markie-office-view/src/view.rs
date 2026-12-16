@@ -116,8 +116,10 @@ struct Painted {
 /// The document a sheet's blocks were read from: its generation, where its
 /// paragraphs live, and the Original view.
 type DocKey = (u64, usize, bool);
-/// What every block height depends on outside the document: zoom and mode.
-type LookKey = (u32, ViewMode);
+/// What every block height depends on outside the document: zoom, mode,
+/// and in Page view the page's width and side margins, which a paper or
+/// orientation change moves without touching any block.
+type LookKey = (u32, ViewMode, [u64; 3]);
 
 /// What the view knows of each block of the sheet (sheet.rs), kept from
 /// frame to frame.
@@ -136,14 +138,19 @@ struct SheetState {
     block_of: HashMap<String, usize>,
     /// The pictures on each paragraph, as indices into the document's, in order.
     pictures: HashMap<String, Vec<usize>>,
-    /// The first block in view last frame, and where it started.
-    anchor: Option<(usize, f32)>,
+    /// This frame's caret block, and the first block of the text laid out
+    /// around it when it is far from the view and about to be revealed.
+    caret: Option<usize>,
+    cover: Option<usize>,
     /// The blocks last frame measured out of the flow, and the size each counted as.
     floated: Vec<(usize, f32)>,
     /// What the continuous column's width follows besides the zoom: the
     /// window's width, the outline, the tool panel and the scrollbar.
-    frame: Option<(u32, bool, bool, bool)>,
+    frame: Option<Frame>,
 }
+
+/// The window's width, the outline, the tool panel and the scrollbar.
+type Frame = (u32, bool, bool, bool);
 
 /// The heights a frame's blocks were laid out at: (block, width, height),
 /// with the keys the frame was drawn under.
@@ -243,6 +250,12 @@ pub struct WordView {
     thumb_hover: Rc<Cell<bool>>,
     goal_x: Option<Pixels>,
     reveal: Rc<Cell<bool>>,
+    /// The reveal's own state across frames (sheet.rs): how far around a far
+    /// caret to lay out, where that text started this frame, and the block a
+    /// reveal last scrolled to.
+    reveal_reach: Rc<Cell<f32>>,
+    reveal_cover: Rc<Cell<Option<f32>>>,
+    revealed: Rc<Cell<Option<usize>>>,
     images: HashMap<String, Arc<Image>>,
     /// The toolbar's width last frame, for moving groups into More.
     toolbar_width: Rc<Cell<f32>>,
@@ -262,6 +275,9 @@ pub struct WordView {
     /// Tests compare the sheet against every block drawn.
     #[cfg(test)]
     pub(crate) draw_all: bool,
+    /// The most blocks a frame has drawn since a test last reset it.
+    #[cfg(test)]
+    pub(crate) most_drawn: usize,
 }
 
 impl EventEmitter<WordViewEvent> for WordView {}
@@ -397,6 +413,9 @@ impl WordView {
             thumb_hover: Rc::new(Cell::new(false)),
             goal_x: None,
             reveal: Rc::new(Cell::new(false)),
+            reveal_reach: Rc::new(Cell::new(1.0)),
+            reveal_cover: Rc::new(Cell::new(None)),
+            revealed: Rc::new(Cell::new(None)),
             images: HashMap::new(),
             toolbar_width: Rc::new(Cell::new(0.0)),
             overflow_open: false,
@@ -409,6 +428,8 @@ impl WordView {
             images_key: None,
             #[cfg(test)]
             draw_all: false,
+            #[cfg(test)]
+            most_drawn: 0,
         }
     }
 
@@ -1326,7 +1347,12 @@ impl WordView {
     /// their measured height (sheet.rs). Each drawn block reports its height
     /// for the next frame.
     fn render_sheet(&mut self, colors: &PageColors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.reveal_cover.set(None);
         let plan = self.plan_sheet(window);
+        #[cfg(test)]
+        {
+            self.most_drawn = self.most_drawn.max(plan.iter().filter(|p| matches!(p, Piece::Draw(_))).count());
+        }
         let doc = self.editor.rich();
         let zoom = self.zoom;
         let scale = PX_PER_POINT * zoom;
@@ -1349,8 +1375,21 @@ impl WordView {
             let (element, _) = self.block_element(block, hint, collapse, colors, window, cx);
             self.measuring.set(false);
             let measured = self.measured.clone();
+            let laid_at = self.sheet.width;
+            let cover = (self.sheet.cover == Some(i)).then(|| self.reveal_cover.clone());
             let report = canvas(
-                move |bounds, _, _| measured.borrow_mut().blocks.push((i, f32::from(bounds.size.width), f32::from(bounds.size.height))),
+                move |bounds, window, _| {
+                    let width = f32::from(bounds.size.width);
+                    measured.borrow_mut().blocks.push((i, width, f32::from(bounds.size.height)));
+                    if let Some(cover) = &cover {
+                        cover.set(Some(f32::from(bounds.top())));
+                    }
+                    // The sheet changed width under its blocks, by a change this
+                    // frame did not plan for: the next frame lays it out again.
+                    if laid_at.is_some_and(|w| (w - width).abs() > 0.01) {
+                        window.request_animation_frame();
+                    }
+                },
                 |_, _, _, _| {},
             );
             let block = div().relative().w_full().child(element).child(report.absolute().top_0().left_0().size_full());
@@ -1392,6 +1431,22 @@ impl WordView {
             ViewMode::Page => 30. + 1. + self.editor.rich().page_layout.margin_top_points as f32 * PX_PER_POINT * self.zoom,
             ViewMode::Continuous => 30. + 32. * self.zoom,
         }
+    }
+
+    /// The room the continuous column will have in a frame laid out beside
+    /// `new` (the window's width, the outline, the tool panel, the
+    /// scrollbar): the surface as last frame laid it out beside `old`, less
+    /// its 30 px padding either side, give or take what changed beside it.
+    /// The column is 960 px at most; while there is room for that, its width
+    /// does not change.
+    fn room(&self, old: Option<Frame>, new: Frame) -> f32 {
+        let beside = |(width, outline, tool, scrollbar): Frame| {
+            f32::from_bits(width)
+                - if outline { OUTLINE_WIDTH } else { 0.0 }
+                - if tool { crate::tools::TOOL_WIDTH } else { 0.0 }
+                - if scrollbar { layout::SCROLLBAR_PX } else { 0.0 }
+        };
+        f32::from(self.scroll.bounds().size.width) + old.map_or(0.0, |old| beside(new) - beside(old)) - 60.0
     }
 
     /// What a block counts as before it is first drawn: its lines at about
@@ -1443,14 +1498,13 @@ impl WordView {
     /// height when that is unchanged.
     fn rebuild_sheet(&mut self, doc_key: DocKey, look_key: LookKey, window: &Window) {
         let look_changed = self.sheet.look != Some(look_key);
-        let old_zoom = self.sheet.look.map(|(z, _)| f32::from_bits(z));
-        let same_mode = self.sheet.look.is_some_and(|(_, m)| m == look_key.1);
+        let old_zoom = self.sheet.look.map(|(z, _, _)| f32::from_bits(z));
+        let same_mode = self.sheet.look.is_some_and(|(_, m, _)| m == look_key.1);
         let old: HashMap<String, Slot> = std::mem::take(&mut self.sheet.slots).into_iter().map(|s| (s.id.clone(), s)).collect();
         self.sheet.doc = Some(doc_key);
         self.sheet.look = Some(look_key);
         if look_changed {
             self.sheet.width = None;
-            self.sheet.anchor = None;
         }
         let scale = window.scale_factor();
         let doc: &RichDocument = self.editor.rich();
@@ -1547,14 +1601,29 @@ impl WordView {
     /// Bring the sheet up to date and pick this frame's blocks.
     fn plan_sheet(&mut self, window: &mut Window) -> Vec<Piece> {
         let doc_key = (self.editor.generation(), self.editor.rich().paragraphs.as_ptr() as usize, self.editor.original_view);
-        let look_key = (self.zoom.to_bits(), self.mode);
+        let page = match self.mode {
+            ViewMode::Page => {
+                let l = self.editor.rich().page_layout;
+                [l.width_points.to_bits(), l.margin_left_points.to_bits(), l.margin_right_points.to_bits()]
+            }
+            ViewMode::Continuous => [0; 3],
+        };
+        let look_key = (self.zoom.to_bits(), self.mode, page);
         let keys = (doc_key, look_key);
         let look_changed = self.sheet.look != Some(look_key);
         let changed = self.sheet.doc != Some(doc_key) || look_changed;
-        // The column may be about to change width: its blocks are laid out again.
         let frame = (f32::from(window.viewport_size().width).to_bits(), self.outline, self.tool.is_some(), self.scroll.max_offset().y > px(0.5));
-        let reframed = self.mode == ViewMode::Continuous && self.sheet.frame.is_some_and(|f| f != frame);
-        self.sheet.frame = Some(frame);
+        let old_frame = self.sheet.frame.replace(frame);
+        // A zoom step scales every height by the zoom where the text's width
+        // scales with it: in Page view on the same page, and in a continuous
+        // column held at its 960 px cap before and after.
+        let old_look = self.sheet.look;
+        let capped = |zoom: f32, width: Option<f32>| width.is_some_and(|w| (w - (960.0 - 64.0) * zoom).abs() < 0.5);
+        let scaled = old_look.is_some_and(|(zoom, mode, page_was)| {
+            mode == self.mode
+                && page_was == page
+                && (mode == ViewMode::Page || (capped(f32::from_bits(zoom), self.sheet.width) && self.room(old_frame, frame) >= 960.0 * self.zoom + 8.0))
+        });
         if changed {
             self.rebuild_sheet(doc_key, look_key, window);
         }
@@ -1580,18 +1649,42 @@ impl WordView {
             }
         }
         self.measured.borrow_mut().keys = Some(keys);
-        // Hold the view still while estimates above it become heights.
+        // The continuous column may be about to change width: its blocks are laid out again.
+        let reframed = self.mode == ViewMode::Continuous
+            && old_frame.is_some_and(|old| old != frame && !(capped(self.zoom, self.sheet.width) && self.room(Some(old), frame) >= 960.0 * self.zoom + 8.0));
+        // Hold the view still while estimates above it become heights. What
+        // holds is the caret's block after a reveal, which scrolled to it as
+        // last frame laid it out, and otherwise the block at the view's top
+        // as last frame laid it out, wherever the scroll has moved since.
         let floated = std::mem::take(&mut self.sheet.floated);
-        if !changed
-            && !resized
-            && let Some((anchor, _)) = self.sheet.anchor
-        {
+        let revealed = self.revealed.take();
+        if !changed && !resized {
+            let top = -f32::from(self.scroll.offset().y) - self.content_top();
+            let anchor = revealed.unwrap_or_else(|| sheet::anchor_at(&self.sheet.slots, &floated, top));
             let shift = sheet::settled_shift(&floated, &self.sheet.slots, anchor);
             if shift != 0.0 {
                 let mut offset = self.scroll.offset();
                 offset.y -= px(shift);
                 self.scroll.set_offset(offset);
             }
+        }
+        self.sheet.caret = self.sheet.block_of.get(self.editor.focus.paragraph_id.as_str()).copied();
+        self.sheet.cover = None;
+        // After a zoom, a view-mode, a page or a width change every height is
+        // an estimate, and the frame lays blocks out again in the flow so the
+        // view lands where it did when every block was drawn. A zoom step's
+        // estimates are its old heights scaled, exact enough that the blocks
+        // above the view suffice. Any other change leaves estimates that may
+        // be far off (a wider column's lines are fewer), so which blocks the
+        // view will show is not known before layout: every block is laid out
+        // again, as every frame did before (ENG-9512).
+        let estimated = (look_changed && old_look.is_some() && !scaled) || reframed || (resized && self.sheet.slots.iter().any(|s| s.height.is_none()));
+        // The first frame has nothing above the view to lay out.
+        let above = look_changed && !estimated;
+        if estimated {
+            // Their heights take the estimates' place next frame.
+            window.request_animation_frame();
+            return (0..self.sheet.slots.len()).map(Piece::Draw).collect();
         }
         #[cfg(test)]
         if self.draw_all {
@@ -1604,12 +1697,12 @@ impl WordView {
             .into_iter()
             .filter_map(|id| self.sheet.block_of.get(id.as_str()).copied())
             .collect();
-        // After a zoom, a view-mode or a width change every height is an
-        // estimate: the blocks above the view are laid out again in the flow
-        // so the view lands where it did when every block was drawn.
-        let above = look_changed || resized || reframed;
-        let plan = sheet::plan_from(&self.sheet.slots, top..top + height, (height * 0.5).max(200.0), &near, sheet::MEASURE_PER_FRAME, above);
-        self.sheet.anchor = plan.anchor;
+        // A caret about to be revealed far from the view has a screen laid
+        // out either way of it (more, if the reveal found that too little),
+        // so the text the reveal scrolls to is laid out as the reveal sees it.
+        let far = if self.reveal.get() { height * self.reveal_reach.get() } else { 0.0 };
+        let plan = sheet::plan_from(&self.sheet.slots, top..top + height, (height * 0.5).max(200.0), &near, far, sheet::MEASURE_PER_FRAME, above);
+        self.sheet.cover = plan.cover;
         self.sheet.floated = sheet::floated(&plan.pieces, &self.sheet.slots);
         if plan.more {
             window.request_animation_frame();
@@ -2307,6 +2400,7 @@ impl WordView {
         // Caret and IME, painted after every paragraph has been prepainted.
         let painted = self.painted.clone();
         let reveal = self.reveal.clone();
+        let (reach, cover, revealed, caret_block) = (self.reveal_reach.clone(), self.reveal_cover.clone(), self.revealed.clone(), self.sheet.caret);
         let scroll = self.scroll.clone();
         let viewport = self.scroll.clone();
         let entity = cx.entity();
@@ -2329,7 +2423,7 @@ impl WordView {
                 let ready = std::mem::take(&mut *built.borrow_mut());
                 *painted.borrow_mut() = ready;
                 let caret = painted.borrow().get(&caret_paragraph).map(|p| p.layout.caret(caret_index));
-                if reveal.replace(false)
+                if reveal.get()
                     && let Some((point, line_height)) = caret
                 {
                     let view = scroll.bounds();
@@ -2342,10 +2436,27 @@ impl WordView {
                     }
                     let max = scroll.max_offset();
                     offset.y = offset.y.min(px(0.)).max(-max.y.max(px(0.)));
-                    if offset != scroll.offset() {
-                        scroll.set_offset(offset);
+                    // The text that will sit at the view's top, where it is now.
+                    let shown_top = f32::from(view.top() - (offset.y - scroll.offset().y));
+                    // Around a far caret, only the text this frame laid out is
+                    // where it will be next frame (sheet.rs). When estimates
+                    // left the top of the coming view unlaid, lay out twice as
+                    // far and reveal next frame instead.
+                    if cover.get().is_some_and(|top| top > shown_top + 0.5) && reach.get() < 8.0 {
+                        reach.set(reach.get() * 2.0);
                         window.request_animation_frame();
+                    } else {
+                        reveal.set(false);
+                        reach.set(1.0);
+                        if offset != scroll.offset() {
+                            scroll.set_offset(offset);
+                            revealed.set(caret_block);
+                            window.request_animation_frame();
+                        }
                     }
+                } else if reveal.replace(false) {
+                    // No caret to show: the reveal lapses, as it always has.
+                    reach.set(1.0);
                 }
                 caret
             },

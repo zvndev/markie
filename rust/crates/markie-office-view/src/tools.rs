@@ -23,6 +23,9 @@ fn trim(value: f64) -> String {
     if rounded == rounded.trunc() { format!("{}", rounded as i64) } else { format!("{rounded}") }
 }
 
+/// The tool panel's width, beside the page.
+pub(crate) const TOOL_WIDTH: f32 = 300.;
+
 impl WordView {
     pub(crate) fn open_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         self.tool = Some(tool);
@@ -129,7 +132,7 @@ impl WordView {
         }
         v_flex()
             .id("word-tool")
-            .w(px(300.))
+            .w(px(TOOL_WIDTH))
             .h_full()
             .flex_none()
             .overflow_y_scroll()

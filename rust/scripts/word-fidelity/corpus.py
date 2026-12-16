@@ -801,6 +801,7 @@ class Doc:
         self.parts = {}
         self.numbering = None
         self.footnotes = []
+        self.endnotes = []
         self.settings_extra = ""
         self.even_and_odd = False
         self.page_color = None
@@ -839,6 +840,11 @@ class Doc:
         self.footnotes.append(text)
         return (f'<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="{n}"/></w:r>')
 
+    def endnote(self, text):
+        n = len(self.endnotes) + 1
+        self.endnotes.append(text)
+        return (f'<w:r><w:rPr><w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteReference w:id="{n}"/></w:r>')
+
     def save(self, path):
         from docx.opc.constants import CONTENT_TYPE as CT
         self.add(self.final_sect)
@@ -859,6 +865,20 @@ class Doc:
             part = Part(PackURI("/word/footnotes.xml"), CT.WML_FOOTNOTES, xml.encode(), self.doc.part.package)
             self.doc.part.relate_to(part, RT.FOOTNOTES)
             self.settings_extra += '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>'
+        if self.endnotes:
+            notes = [
+                '<w:endnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:endnote>',
+                '<w:endnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:endnote>',
+            ]
+            for n, text in enumerate(self.endnotes, start=1):
+                notes.append(
+                    f'<w:endnote w:id="{n}"><w:p><w:pPr><w:pStyle w:val="EndnoteText"/></w:pPr>'
+                    f'<w:r><w:rPr><w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteRef/></w:r>{r(" " + text)}</w:p></w:endnote>'
+                )
+            xml = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:endnotes {DECL}>{"".join(notes)}</w:endnotes>'
+            part = Part(PackURI("/word/endnotes.xml"), CT.WML_ENDNOTES, xml.encode(), self.doc.part.package)
+            self.doc.part.relate_to(part, RT.ENDNOTES)
+            self.settings_extra += '<w:endnotePr><w:endnote w:id="-1"/><w:endnote w:id="0"/></w:endnotePr>'
         buffer = io.BytesIO()
         self.doc.save(buffer)
         write_clean(buffer.getvalue(), path, self)
@@ -1534,6 +1554,7 @@ def build(out):
         d.add(p(prose(4, k)))
     d.set_section(sect(refs=header, page_borders=box))
     files["43-watermark-border-color.docx"] = d
+    build_phase2(files)
 
     for name, d in sorted(files.items()):
         extra = getattr(d, "extra_styles", None)
@@ -1541,6 +1562,131 @@ def build(out):
         if extra:
             add_styles(out / name, extra)
     return sorted(files)
+
+
+def build_phase2(files):
+    """Word fidelity phase 2, lane R (ENG-9524): one file per text and font look."""
+    # 31: character spacing, kerning and scale.
+    d = Doc(styles="2013")
+    kern = '<w:kern w:val="28"/>'
+    d.add(label("31: character spacing, kerning and scale. Word kerns only where w:kern asks, at that size and above."),
+          p(r("AVATAR WAVE Tokyo: kerned at 14 pt and up", size(28), kern)),
+          p(r("AVATAR WAVE Tokyo: not kerned", size(28))),
+          p(r("AVATAR WAVE Tokyo: kern asks for 14 pt, text is 11", kern)),
+          p([r("Expanded 1 pt", '<w:spacing w:val="20"/>'), r(", expanded 3 pt", '<w:spacing w:val="60"/>'), r(", normal, "),
+             r("condensed 0.5 pt", '<w:spacing w:val="-10"/>'), r(", condensed 1.5 pt", '<w:spacing w:val="-30"/>'), r(".")]),
+          p([r("Scaled 50%", '<w:w w:val="50"/>'), r(" | "), r("scaled 80%", '<w:w w:val="80"/>'), r(" | normal | "),
+             r("scaled 150%", '<w:w w:val="150"/>'), r(" | "), r("scaled 200%", '<w:w w:val="200"/>')]),
+          p([r("A heading set wide", size(18), B, color("1F3864"), '<w:spacing w:val="100"/>')]),
+          p("A Title style tightens by half a point and kerns", style="Title"),
+          p([r("Spacing and scale together: "), r("wide and squeezed", '<w:spacing w:val="40"/>', '<w:w w:val="80"/>'),
+             r(" then plain text that wraps after it. " + prose(2))]))
+    files["31-character-spacing.docx"] = d
+
+    # 32: underline styles and text effects.
+    d = Doc(styles="2013")
+    lines = ["single", "double", "thick", "dotted", "dottedHeavy", "dash", "dashedHeavy", "dashLong", "dotDash", "dotDotDash",
+             "wave", "wavyDouble", "wavyHeavy", "words"]
+    runs = [r("Underlines: ")]
+    for k, kind in enumerate(lines):
+        runs.append(r(f"{kind} style", f'<w:u w:val="{kind}"/>'))
+        runs.append(r(", " if k < len(lines) - 1 else "."))
+    d.add(label("32: underline styles, underline colors and text effects."),
+          p(runs),
+          p([r("Colored underlines: "), r("red single", '<w:u w:val="single" w:color="FF0000"/>'), r(", "),
+             r("accent 1 double", '<w:u w:val="double" w:color="4472C4" w:themeColor="accent1"/>'), r(", "),
+             r("green wave under blue text", color("1F4E79"), '<w:u w:val="wave" w:color="00B050"/>'), r(".")]),
+          p([r("Effects at 20 pt: ", size(20)), r("Outline", "<w:outline/>", size(20)), r(" ", size(20)), r("Shadow", "<w:shadow/>", size(20)),
+             r(" ", size(20)), r("Both", "<w:outline/>", "<w:shadow/>", size(20)), r(" ", size(20)), r("Emboss", "<w:emboss/>", size(20)),
+             r(" ", size(20)), r("Engrave", "<w:imprint/>", size(20))]),
+          p([r("Effects in body text: a sentence with an "), r("outlined", "<w:outline/>"), r(" word, a "), r("shadowed", "<w:shadow/>"),
+             r(" one, an "), r("embossed", "<w:emboss/>"), r(" one and an "), r("engraved", "<w:imprint/>"), r(" one. " + prose(1))]),
+          p([r("A colored outline: "), r("Spring Market", "<w:outline/>", color("C00000"), size(24), B)]),
+          p(prose(2)))
+    files["32-underlines-effects.docx"] = d
+
+    # 33: nested tables.
+    d = Doc(styles="2013")
+    inner = lambda rows, w: table([[cell(v, width=w) for v in row] for row in rows], [w] * len(rows[0]), style="TableGrid")
+    d.add(label("33: nested tables. A form with a table in a cell, two levels deep, and a styled inner table."),
+          table([[cell(p(r("Stall application", B)), width=9360, span=2, shading="DEEAF6")],
+                 [cell("Applicant", width=2340),
+                  cell(p("Contact details:") + inner([["Name", "Jordan Reyes"], ["Phone", "555-0142"]], 2160) + p(""), width=7020)],
+                 [cell("Stalls", width=2340),
+                  cell(p("Requested stalls by day:")
+                       + table([[cell("Saturday", width=2000), cell(p("Lanes:") + inner([["North", "2"], ["Harbor", "1"]], 900) + p(""), width=3000)],
+                                [cell("Sunday", width=2000), cell("Closed", width=3000)]], [2000, 3000], style="TableGrid")
+                       + p("Two levels deep, as a form would nest them."), width=7020)]],
+                [2340, 7020], style="TableGrid", width=9360),
+          p(""),
+          table([[cell("Left column text beside a styled inner table.", width=3600),
+                  cell(table([[cell(v, width=1800) for v in row] for row in [["Lane", "Lights"], ["North", "6"], ["Gate", "3"]]],
+                             [1800, 1800], style="GridTable4-Accent1", look=look()) + p(""), width=5760)]],
+                [3600, 5760], width=9360),
+          p(prose(2)))
+    files["33-nested-tables.docx"] = d
+
+    # 34: footnotes and endnotes together.
+    d = Doc(styles="2013")
+    d.add(label("34: notes. Footnotes number 1, 2, 3; endnotes number i, ii. Without pages both sit at the end."),
+          p([r("The awnings arrive in March"), d.footnote("The supplier confirmed the date by letter."),
+             r(" and the lights a week later"), d.endnote("Lights come from the market fund, not the grant."), r(". " + prose(1))]),
+          p([r(prose(2, 3)), d.footnote("Volunteers sign up at the town office."), r(" More text after the second mark.")]),
+          p([r("A last claim with an endnote"), d.endnote("See the autumn minutes for the full figures."),
+             r(" and a footnote"), d.footnote("The committee meets again in May."), r(".")]),
+          p(prose(2, 6)))
+    d.extra_styles = (
+        style("paragraph", "EndnoteText", "endnote text", based="Normal", ui=99,
+              ppr_xml=ppr(spacing(after=0, line=240, rule="auto")), rpr_xml=rpr(size(10)))
+        + style("character", "EndnoteReference", "endnote reference", based="DefaultParagraphFont", ui=99,
+                rpr_xml=rpr('<w:vertAlign w:val="superscript"/>')))
+    files["34-footnotes-endnotes.docx"] = d
+
+    # 35: small inline pictures on the baseline.
+    d = Doc(styles="2013")
+    d.add(label("35: small inline pictures sit on the text's baseline, with no frame or margin."),
+          p([r("A logo "), d.picture(LOGO, 0.2, 0.2, "A made-up logo"), r(" mid-sentence, then two in a row "),
+             d.picture(LOGO, 0.15, 0.15, "A made-up logo"), d.picture(LOGO, 0.15, 0.15, "A made-up logo"), r(" and the sentence goes on. " + prose(1))]),
+          p([d.picture(LOGO, 0.4, 0.4, "A made-up logo"), r(" A taller picture opens this line, so the line grows to hold it.")]),
+          p([r("Signed: "), d.picture(CHART, 1.5, 0.4, "A made-up signature"), r("  Jordan Reyes, 15 December 2026")]),
+          p([d.picture(PHOTO, 1.2, 0.8, "A made-up landscape"), r(" "), d.picture(PHOTO, 1.2, 0.8, "A made-up landscape")], jc("center")),
+          table([[cell(p([d.picture(LOGO, 0.25, 0.25, "A made-up logo"), r(" Harbor Lane Bakery")]), width=4680),
+                  cell(p([r("Rating "), d.picture(LOGO, 0.12, 0.12, "A star"), d.picture(LOGO, 0.12, 0.12, "A star"),
+                          d.picture(LOGO, 0.12, 0.12, "A star")]), width=4680)]],
+                [4680, 4680], style="TableGrid", width=9360),
+          p(prose(2)))
+    files["35-pictures-baseline.docx"] = d
+
+    # 36: drop caps.
+    d = Doc(styles="2013")
+    def drop(letter, lines, kind="drop", hspace=None, sz=None):
+        frame = f'<w:framePr w:dropCap="{kind}" w:lines="{lines}" w:wrap="around" w:vAnchor="text" w:hAnchor="text"{attrs(hSpace=hspace)}/>'
+        return p(r(letter, f'<w:position w:val="-{lines * 2}"/>', size(sz or lines * 12.5)), frame,
+                 spacing(after=0, line=lines * 269, rule="exact"))
+    d.add(label("36: drop caps. A three-line drop, a two-line drop with space after it, and a letter in the margin."),
+          drop("T", 3), p("he harbor committee met on a grey Tuesday to settle the plan for the spring market. " + prose(4, 1)),
+          drop("E", 2, hspace=144), p("very stall keeper had sent a short note about space, power and the hours they could staff. " + prose(3, 2)),
+          drop("M", 3, kind="margin"), p("ost of the notes asked for the same thing: a wider aisle near the fish counters and better light after dark. " + prose(3, 3)),
+          p(prose(2, 6)))
+    files["36-drop-caps.docx"] = d
+
+    # 37: bar tabs and right-to-left paragraphs.
+    d = Doc(styles="2013")
+    bar = lambda pos: f'<w:tab w:val="bar" w:pos="{pos}"/>'
+    bars = f'<w:tabs>{bar(2880)}<w:tab w:val="left" w:pos="3024"/>{bar(6480)}<w:tab w:val="left" w:pos="6624"/></w:tabs>'
+    rtl = lambda text, *props: r(text, "<w:rtl/>", *props)
+    d.add(label("37: bar tabs draw rules between columns; right-to-left paragraphs start at the right."),
+          p("Lane\tKeeper\tHours", bars),
+          p("North\tHarbor Lane Bakery\t8 to 2", bars),
+          p("Gate\tFish counter\t6 to noon", bars),
+          p([r("A bar tab at 1 inch in a plain paragraph: the rule shows though no tab character reaches it.")],
+            f'<w:tabs>{bar(1440)}</w:tabs>', ind(left=1800)),
+          p([rtl("שוק האביב נפתח בשבת בבוקר ליד השער הצפוני.")], "<w:bidi/>"),
+          p([rtl("سوق الربيع يفتح صباح السبت عند البوابة الشمالية، والمخبز يبقى في الزاوية.")], "<w:bidi/>", jc("left")),
+          p([rtl("עברית ו-English באותה שורה, עם מספר 2026.")], "<w:bidi/>", jc("center")),
+          p([r("A left-to-right paragraph with a Hebrew phrase "), rtl("שוק האביב"), r(" inside it, and more text after it.")]),
+          p(prose(2)))
+    files["37-bar-tabs-rtl.docx"] = d
 
 
 def add_styles(path, extra):

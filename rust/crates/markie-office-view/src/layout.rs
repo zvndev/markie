@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use markie_office::model::{Block, Borders, LineRule, ListKind, Paragraph, RichDocument, Run, TabStop, VerticalAlign};
+use markie_office::model::{Block, Borders, LineRule, ListKind, Paragraph, RichDocument, Run, TabStop, TextEffect, VerticalAlign};
 
 /// CSS pixels per point, as the Electron page uses (`points * 96 / 72`).
 pub const PX_PER_POINT: f32 = 96.0 / 72.0;
@@ -35,6 +35,18 @@ pub struct RunLook {
     pub caps: bool,
     pub small_caps: bool,
     pub hidden: bool,
+    /// `w:u`'s kind as the file names it ("single", "double", "dotted"...).
+    pub underline_kind: Option<String>,
+    /// The underline's own color, six hex digits.
+    pub underline_color: Option<String>,
+    /// Points added after each character.
+    pub spacing_points: f64,
+    /// The characters' width as a percentage.
+    pub scale_percent: f64,
+    /// Whether the letter pairs are kerned. Word kerns a run only at or above
+    /// its `w:kern` size; other documents keep the font's kerning.
+    pub kern: bool,
+    pub effect: Option<TextEffect>,
 }
 
 /// Word draws superscript and subscript at about two thirds of the size,
@@ -109,6 +121,12 @@ pub fn run_look(run: &Run, paragraph: &Paragraph) -> RunLook {
         caps: display.caps,
         small_caps: display.small_caps,
         hidden: display.hidden,
+        underline_kind: style.underline.clone().filter(|_| !plain),
+        underline_color: display.underline_color.clone(),
+        spacing_points: display.spacing_points,
+        scale_percent: display.scale_percent.unwrap_or(100.0),
+        kern: !paragraph.display.word_defaults || display.kern_points.is_some_and(|k| size >= k),
+        effect: display.effect,
     }
 }
 
@@ -297,17 +315,6 @@ impl BreakHint {
 pub const BREAK_MARKER_PX: f32 = 20.0;
 pub const BREAK_MARGIN_PX: f32 = 10.0;
 
-/// `.docs-workspace .docs-word-image`: a block button with 10 px vertical
-/// margins and the workspace buttons' 1 px border.
-pub const PICTURE_MARGIN_PX: f32 = 10.0;
-pub const PICTURE_BORDER_PX: f32 = 1.0;
-
-/// CSS margin collapsing between siblings: the gap is the larger margin, so
-/// a box whose neighbour already left `previous` adds only the excess.
-pub fn collapsed(margin: f32, previous: f32) -> f32 {
-    (margin - previous).max(0.0)
-}
-
 /// `.docs-word-table td`: 7 px padding, 1 px collapsed borders, 60 px min.
 pub const CELL_PADDING_PX: f32 = 7.0;
 pub const CELL_MIN_PX: f32 = 60.0;
@@ -445,6 +452,7 @@ mod tests {
             floats: vec![],
             hyperlinks: vec![],
             page_breaks: vec![],
+            notes: vec![],
             metadata: Default::default(),
             diagnostics: vec![],
             can_edit: true,
@@ -504,18 +512,6 @@ mod tests {
         // the break adds 62.4 px; without the empty line it sat 22.4 px high.
         assert!((opens.added_px(22.4) - 62.4).abs() < 0.001);
         assert_eq!(BreakHint::default().added_px(22.4), 0.0);
-    }
-
-    #[test]
-    fn picture_margins_collapse_with_the_paragraph_above() {
-        // 8 pt after the paragraph is 10.67 px, more than the picture's 10.
-        let after = DEFAULT_AFTER_POINTS as f32 * PX_PER_POINT;
-        assert_eq!(collapsed(PICTURE_MARGIN_PX, after), 0.0);
-        assert_eq!(collapsed(PICTURE_MARGIN_PX, 0.0), 10.0);
-        // The sample's 120 px picture with the list after it: 10.67 above,
-        // a 122 px button, 10 below; it was 4 + 120 + 4 below the paragraph.
-        let block = after + collapsed(PICTURE_MARGIN_PX, after) + 120.0 + 2.0 * PICTURE_BORDER_PX + PICTURE_MARGIN_PX;
-        assert!((block - 142.667).abs() < 0.01);
     }
 
     #[test]

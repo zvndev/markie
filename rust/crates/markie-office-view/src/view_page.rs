@@ -318,7 +318,7 @@ impl WordView {
                     break_after: hint.after,
                     ..Default::default()
                 };
-                Meta { flow, line: if Self::shows_text(p, pictures) { line } else { 0.0 }, rows: 0 }
+                Meta { flow, line: if self.shows_text(p) { line } else { 0.0 }, rows: 0 }
             }
             Block::Table(id) => {
                 let Some(table) = self.editor.rich().tables.iter().find(|t| &t.id == id) else { return Meta::default() };
@@ -525,8 +525,8 @@ impl WordView {
     /// Block `i` built for one page: `clip` is the slice's clip when it is
     /// split, and `report` attaches its height and breaks for the next frame.
     fn block_copy(&self, i: usize, clip: Option<Clip>, report: bool, colors: &PageColors, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let doc = self.editor.rich();
-        let Some(block) = doc.blocks.get(i) else { return div().into_any_element() };
+        // The sheet's blocks: the document's, then its notes' paragraphs (lane R).
+        let Some(block) = self.sheet.blocks.get(i) else { return div().into_any_element() };
         let probe = report.then(|| {
             Rc::new(Probe { paragraph: if let Block::Paragraph(id) = block { Some(id.clone()) } else { None }, ..Default::default() })
         });

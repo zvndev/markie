@@ -7,10 +7,10 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use markie_office::model::{Border, BorderStyle, Table, TableCell};
+use markie_office::model::{Block, Border, BorderStyle, Paragraph, Table, TableCell};
 
-use super::{PageColors, WordView, rgb_hsla};
-use crate::colors::{RunColor, display_run_color, parse_hex};
+use super::{MAX_TABLE_DEPTH, PageColors, WordView, rgb_hsla};
+use crate::colors::{RunColor, parse_hex};
 use crate::layout::{ParagraphLook, PX_PER_POINT};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,7 +36,7 @@ fn width(border: Option<&Border>, zoom: f32) -> Pixels {
 }
 
 fn border_color(border: &Border, colors: &PageColors) -> Hsla {
-    match border.color.as_deref().map(|hex| display_run_color(hex, colors.rgb)) {
+    match border.color.as_deref().map(|hex| colors.authored(hex)) {
         Some(Some(RunColor::Rgb(c))) => rgb_hsla(c),
         _ => colors.text,
     }
@@ -117,6 +117,11 @@ impl WordView {
     /// and shading. Each cell draws its top and left edges, resolved against
     /// the neighbor it shares them with; the last row and column close the box.
     pub(super) fn word_table(&self, table: &Table, colors: &PageColors) -> AnyElement {
+        self.word_table_at(table, colors, 0)
+    }
+
+    /// A Word table `depth` tables deep in table cells.
+    fn word_table_at(&self, table: &Table, colors: &PageColors, depth: usize) -> AnyElement {
         let zoom = self.zoom;
         let doc = self.editor.rich();
         // Page view: a header's cells are drawn from the header (view_page.rs), and rows report where pages may break.
@@ -171,16 +176,30 @@ impl WordView {
                     let cell_colors = fill.map(|f| colors.on(f));
                     let colors = cell_colors.as_ref().unwrap_or(colors);
                     let mut previous = px(0.);
-                    let paragraphs: Vec<AnyElement> = cell
-                        .paragraph_ids
-                        .iter()
-                        .filter_map(|id| doc.paragraph(id).or_else(|| story.as_ref().and_then(|s| s.get(id))))
-                        .map(|p| {
-                            let element = self.paragraph_element(p, colors, previous);
-                            previous = self.after_px(p);
-                            element
-                        })
-                        .collect();
+                    let mut paragraph = |p: &Paragraph| {
+                        let element = self.paragraph_element(p, colors, previous);
+                        previous = self.after_px(p);
+                        element
+                    };
+                    // A header's or footer's cells are in its story, not the document (view_page.rs).
+                    let find = |id: &String| doc.paragraph(id).or_else(|| story.as_ref().and_then(|s| s.get(id)));
+                    // A cell with a table in it lists its paragraphs and tables in order.
+                    let paragraphs: Vec<AnyElement> = if cell.blocks.is_empty() {
+                        cell.paragraph_ids.iter().filter_map(find).map(&mut paragraph).collect()
+                    } else {
+                        cell.blocks
+                            .iter()
+                            .filter_map(|block| match block {
+                                Block::Paragraph(id) => find(id).map(&mut paragraph),
+                                Block::Table(id) => doc
+                                    .tables
+                                    .iter()
+                                    .find(|t| &t.id == id)
+                                    .filter(|t| depth < MAX_TABLE_DEPTH && t.display.grid_points.iter().sum::<f64>() > 0.0)
+                                    .map(|t| self.word_table_at(t, colors, depth + 1)),
+                            })
+                            .collect()
+                    };
                     let mut cell_box = v_flex()
                         .flex_none()
                         .w(relative(fraction))

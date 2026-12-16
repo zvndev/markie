@@ -11,7 +11,7 @@
 use super::State;
 use super::edit::{is_word, own, val, word_child};
 use super::parts::{StyleResolver, ThemeResolver, docx_part_source, related_docx_part};
-use crate::model::{Border, BorderStyle, Borders, CellDisplay, Indent, LineRule, ListMarker, ParagraphDisplay, RunDisplay, TabAlign, TabLeader, TabStop, TableDisplay, VerticalAlign};
+use crate::model::{Border, BorderStyle, Borders, CellDisplay, DropCap, Indent, LineRule, ListMarker, ParagraphDisplay, RunDisplay, TabAlign, TabLeader, TabStop, TableDisplay, TextEffect, VerticalAlign};
 use crate::xml::{XmlElement, parse_xml};
 use std::collections::HashMap;
 
@@ -147,15 +147,20 @@ fn merge_borders(into: &mut Borders, node: Option<&XmlElement>, theme: &ThemeRes
 
 // ---- runs ----
 
-const TOGGLES: [&str; 5] = ["strike", "dstrike", "caps", "smallCaps", "vanish"];
+const TOGGLES: [&str; 9] = ["strike", "dstrike", "caps", "smallCaps", "vanish", "outline", "shadow", "emboss", "imprint"];
 
 #[derive(Default)]
 struct RunLayer {
-    toggles: [Option<bool>; 5],
+    toggles: [Option<bool>; 9],
     background: Option<Option<String>>,
     shading: Option<Option<String>>,
     vertical: Option<Option<VerticalAlign>>,
     raise: Option<f64>,
+    spacing: Option<f64>,
+    scale: Option<f64>,
+    kern: Option<f64>,
+    /// `w:u`'s own color; `Some(None)` is an underline in the text color.
+    underline_color: Option<Option<String>>,
 }
 
 fn run_layer(props: Option<&XmlElement>, theme: &ThemeResolver) -> RunLayer {
@@ -172,6 +177,13 @@ fn run_layer(props: Option<&XmlElement>, theme: &ThemeResolver) -> RunLayer {
         _ => None,
     });
     layer.raise = val(word_child(Some(props), "position")).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).map(|v| (v / 2.0).clamp(-200.0, 200.0));
+    // Twentieths of a point (ECMA-376 17.3.2.35), or a universal measure in Strict files.
+    layer.spacing = val(word_child(Some(props), "spacing")).and_then(twips_points).map(|v| v.clamp(-80.0, 80.0));
+    // A percentage, 1 to 600 (17.3.2.43); Strict files may write "150%".
+    layer.scale = val(word_child(Some(props), "w")).and_then(|v| v.trim_end_matches('%').parse::<f64>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(1.0, 600.0));
+    // Half-points: kern at this size and above (17.3.2.19); 0 turns kerning off.
+    layer.kern = val(word_child(Some(props), "kern")).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).map(|v| (v / 2.0).max(0.0));
+    layer.underline_color = word_child(Some(props), "u").map(|u| color_of(u, "color", "themeColor", theme));
     layer
 }
 
@@ -184,7 +196,7 @@ pub(crate) fn run_display(resolver: &StyleResolver, table: &[&XmlElement], parag
     let defaults = run_layer(defaults, theme);
     let groups: Vec<Vec<RunLayer>> = [table.to_vec(), paragraph_chain, character_chain].into_iter().map(|g| g.into_iter().map(|p| run_layer(Some(p), theme)).collect()).collect();
     let direct = run_layer(direct, theme);
-    let mut toggles = [false; 5];
+    let mut toggles = [false; 9];
     for (i, value) in toggles.iter_mut().enumerate() {
         *value = defaults.toggles[i].unwrap_or(false);
         for group in &groups {
@@ -214,6 +226,20 @@ pub(crate) fn run_display(resolver: &StyleResolver, table: &[&XmlElement], parag
         background: highlight.or(shade),
         vertical: layers.iter().rev().find_map(|l| l.vertical).flatten(),
         raise_points: layers.iter().rev().find_map(|l| l.raise).unwrap_or(0.0),
+        spacing_points: layers.iter().rev().find_map(|l| l.spacing).unwrap_or(0.0),
+        scale_percent: layers.iter().rev().find_map(|l| l.scale).filter(|v| (*v - 100.0).abs() > 0.01),
+        kern_points: layers.iter().rev().find_map(|l| l.kern).filter(|v| *v > 0.0),
+        underline_color: layers.iter().rev().find_map(|l| l.underline_color.clone()).flatten(),
+        // Word draws emboss and imprint in place of outline and shadow.
+        effect: match (toggles[5], toggles[6], toggles[7], toggles[8]) {
+            (_, _, true, _) => Some(TextEffect::Emboss),
+            (_, _, _, true) => Some(TextEffect::Imprint),
+            (true, true, _, _) => Some(TextEffect::OutlineShadow),
+            (true, false, _, _) => Some(TextEffect::Outline),
+            (false, true, _, _) => Some(TextEffect::Shadow),
+            _ => None,
+        },
+        note_mark: None,
     }
 }
 
@@ -227,6 +253,7 @@ pub(crate) fn paragraph_display(layers: &[&XmlElement], theme: &ThemeResolver) -
     let mut borders = Borders::default();
     // Stops by position in twentieths of a point; a later layer's `clear` removes an inherited stop.
     let mut tabs: std::collections::BTreeMap<i64, TabStop> = std::collections::BTreeMap::new();
+    let mut bars: std::collections::BTreeMap<i64, f64> = std::collections::BTreeMap::new();
     for layer in layers {
         if let Some(list) = word_child(Some(layer), "tabs") {
             for tab in list.children.iter().filter(|n| is_word(n, "tab")) {
@@ -235,13 +262,17 @@ pub(crate) fn paragraph_display(layers: &[&XmlElement], theme: &ThemeResolver) -
                 let align = match own(Some(tab), "val") {
                     Some("clear") | None => {
                         tabs.remove(&key);
+                        bars.remove(&key);
                         continue;
                     }
                     Some("center") => TabAlign::Center,
                     Some("right" | "end") => TabAlign::Right,
                     Some("decimal") => TabAlign::Decimal,
                     // A bar tab draws a rule and is no stop.
-                    Some("bar") => continue,
+                    Some("bar") => {
+                        bars.insert(key, position);
+                        continue;
+                    }
                     _ => TabAlign::Left,
                 };
                 let leader = match own(Some(tab), "leader") {
@@ -291,12 +322,26 @@ pub(crate) fn paragraph_display(layers: &[&XmlElement], theme: &ThemeResolver) -
             out.page_break_before = on(node);
         }
         keep_rules(&mut out, layer);
+        if let Some(node) = word_child(Some(layer), "bidi") {
+            out.right_to_left = on(node);
+        }
+        if let Some(frame) = word_child(Some(layer), "framePr") {
+            out.drop_cap = match own(Some(frame), "dropCap") {
+                Some(kind @ ("drop" | "margin")) => Some(DropCap {
+                    lines: own(Some(frame), "lines").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 10),
+                    in_margin: kind == "margin",
+                    gap_points: own(Some(frame), "hSpace").and_then(twips_points).unwrap_or(0.0).clamp(0.0, 200.0),
+                }),
+                _ => None,
+            };
+        }
     }
     if left.is_some() || right.is_some() || first.is_some() {
         out.indent = Some(Indent { left_points: left.unwrap_or(0.0), right_points: right.unwrap_or(0.0), first_line_points: first.unwrap_or(0.0) });
     }
     out.borders = borders;
     out.tabs = tabs.into_values().collect();
+    out.bar_tabs = bars.into_values().collect();
     out
 }
 
@@ -428,7 +473,7 @@ impl ListCounter {
         let level = levels.get(&ilvl)?;
         let counts = self.counts.entry(key.clone()).or_insert([None; 9]);
         let i = ilvl as usize;
-        counts[i] = Some(counts[i].map_or(level.start, |c| c + 1));
+        counts[i] = Some(counts[i].map_or(level.start, |c| c.saturating_add(1)));
         for (deeper, count) in counts.iter_mut().enumerate().skip(i + 1) {
             let restart = levels.get(&(deeper as u32)).and_then(|l| l.restart);
             if restart.is_none_or(|r| r > 0 && (r as usize) > i) {
@@ -529,15 +574,18 @@ fn roman(mut n: u32) -> String {
 }
 
 pub(crate) fn format_number(n: u32, format: &str) -> String {
+    // Letters and Roman numerals grow with the number: a file's huge number
+    // would build a mark megabytes long, so they stop at 32767.
+    let short = n.min(32767);
     match format {
         "lowerLetter" | "upperLetter" if n > 0 => {
             // a..z, then aa..zz: Word repeats the letter.
-            let letter = (b'a' + ((n - 1) % 26) as u8) as char;
-            let s: String = std::iter::repeat_n(letter, ((n - 1) / 26 + 1) as usize).collect();
+            let letter = (b'a' + ((short - 1) % 26) as u8) as char;
+            let s: String = std::iter::repeat_n(letter, ((short - 1) / 26 + 1) as usize).collect();
             if format == "upperLetter" { s.to_ascii_uppercase() } else { s }
         }
-        "lowerRoman" if n > 0 => roman(n),
-        "upperRoman" if n > 0 => roman(n).to_ascii_uppercase(),
+        "lowerRoman" if n > 0 => roman(short),
+        "upperRoman" if n > 0 => roman(short).to_ascii_uppercase(),
         "decimalZero" => format!("{n:02}"),
         "ordinal" => {
             let suffix = match (n % 10, n % 100) {

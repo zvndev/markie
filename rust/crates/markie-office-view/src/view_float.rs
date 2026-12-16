@@ -445,7 +445,9 @@ impl WordView {
                     }
                     found
                 };
-                own.or_else(under).map_or_else(|| colors.clone(), |rgb| colors.on(rgb))
+                // On a fill the file sets, its text keeps the colors it sets,
+                // as Word draws them, on every paper.
+                own.or_else(under).map_or_else(|| colors.clone(), |rgb| PageColors { color_rule: crate::colors::ColorRule::AsAuthored, ..colors.on(rgb) })
             });
             shapes.push(self.shape_element(shape, scale, text_colors.as_ref(), window, cx));
         }

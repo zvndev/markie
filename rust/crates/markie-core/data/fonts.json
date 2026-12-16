@@ -640,9 +640,9 @@
   {
    "id": "caladea",
    "family": "Caladea",
-   "license": "OFL-1.1",
+   "license": "Apache-2.0",
    "licenseFile": "caladea/LICENSE.txt",
-   "version": "1.001",
+   "version": "1.002",
    "kind": "serif",
    "group": "serif",
    "role": "substitute",
@@ -655,29 +655,29 @@
      "file": "caladea/Caladea-Regular.woff2",
      "style": "normal",
      "weight": "400",
-     "bytes": 17608,
-     "sha256": "aa67703d05b45ef3025f45592d33383c6357b38f9a3895ea9272e31a8af04e73"
+     "bytes": 15836,
+     "sha256": "90697f162a42c7e458e1844eff99af568781e9c49f291192c7af65c283832f47"
     },
     {
      "file": "caladea/Caladea-Italic.woff2",
      "style": "italic",
      "weight": "400",
-     "bytes": 18896,
-     "sha256": "d5a15cb15cdd2442c0fbb627b0eb9048f39eab269759fab921dd3402081b5726"
+     "bytes": 16372,
+     "sha256": "f21902612b342b9ce40bd0ed2e01f5a501b696a154dd36481aae1cfc6eb5b6d7"
     },
     {
      "file": "caladea/Caladea-Bold.woff2",
      "style": "normal",
      "weight": "700",
-     "bytes": 17336,
-     "sha256": "06438cf74ccd9c2507e99f4cea500fed5d52a5d34187682b8bd254183ccdd232"
+     "bytes": 15300,
+     "sha256": "a549244cba9f135ad39eaba6986b3582c32cf792498dcb8c6c93ca3b3f0ce70e"
     },
     {
      "file": "caladea/Caladea-BoldItalic.woff2",
      "style": "italic",
      "weight": "700",
-     "bytes": 18740,
-     "sha256": "40f390229553a057c7751f5478f0ed7897fcf35171d50ddc07de72939d609ce6"
+     "bytes": 16152,
+     "sha256": "9e30d5da81ab79ff216ac1c765ced1313a844eec06ec3a2878db3dceba194a85"
     }
    ]
   },

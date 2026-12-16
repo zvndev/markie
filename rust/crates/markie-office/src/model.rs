@@ -94,6 +94,33 @@ pub struct RunDisplay {
     /// A table of contents entry in the Hyperlink style. Word draws it in
     /// the entry's own look, not blue and underlined.
     pub plain_link: bool,
+    /// `w:spacing`: points added after each character (negative condenses).
+    pub spacing_points: f64,
+    /// `w:w`: the characters' width as a percentage; `None` is 100.
+    pub scale_percent: Option<f64>,
+    /// `w:kern`: Word kerns the run's letter pairs at this size and above;
+    /// `None` (or 0) means no kerning, Word's default.
+    pub kern_points: Option<f64>,
+    /// `w:u w:color`: the underline's own color, six hex digits.
+    pub underline_color: Option<String>,
+    /// Outline, shadow, emboss and imprint (`w:outline`, `w:shadow`,
+    /// `w:emboss`, `w:imprint`).
+    pub effect: Option<TextEffect>,
+    /// A footnote or endnote mark this run draws: the note's number in the
+    /// text (`w:footnoteReference`), or at the start of the note itself
+    /// (`w:footnoteRef`). It is not part of the paragraph's text.
+    pub note_mark: Option<String>,
+}
+
+/// Word's text effects that are not color or decoration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEffect {
+    Outline,
+    Shadow,
+    /// Outline with a shadow.
+    OutlineShadow,
+    Emboss,
+    Imprint,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +246,24 @@ pub struct ParagraphDisplay {
     /// `w:widowControl` turned off: one line may be left alone at the top or
     /// bottom of a page. Word's default keeps two.
     pub widows_allowed: bool,
+    /// Bar tabs (`w:tab w:val="bar"`): a vertical line at each position,
+    /// measured like a stop. They are not stops.
+    pub bar_tabs: Vec<f64>,
+    /// A drop cap (`w:framePr w:dropCap`): this paragraph is the large
+    /// letter, and the next paragraph's first lines wrap beside it.
+    pub drop_cap: Option<DropCap>,
+    /// `w:bidi`: a right-to-left paragraph. Its start is the right edge.
+    pub right_to_left: bool,
+}
+
+/// A drop cap frame: the letter spans `lines` lines of the next paragraph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropCap {
+    pub lines: u32,
+    /// `margin`: the letter sits in the margin, left of the text, which keeps its indent.
+    pub in_margin: bool,
+    /// `w:hSpace`: the gap between the letter and the text.
+    pub gap_points: f64,
 }
 
 /// How Word draws a table cell (DOCX only). Display only.
@@ -457,6 +502,10 @@ impl Story {
 pub struct TableCell {
     /// Ids into `RichDocument::paragraphs`.
     pub paragraph_ids: Vec<String>,
+    /// The cell's paragraphs and nested tables in order (DOCX); empty when
+    /// the cell holds paragraphs only, which `paragraph_ids` lists. A nested
+    /// table is in `RichDocument::tables` but in no list of body blocks.
+    pub blocks: Vec<Block>,
     /// Display-only looks (DOCX).
     pub display: CellDisplay,
 }
@@ -523,6 +572,26 @@ pub struct Picture {
     pub height_points: f64,
     pub alt_text: String,
     pub content_type: ImageType,
+    /// An inline picture's place in its paragraph's text, as a byte offset:
+    /// Word draws it there, on the baseline. `None` for a floating picture.
+    pub inline_offset: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NoteKind {
+    Footnote,
+    Endnote,
+}
+
+/// A footnote or endnote (DOCX). Display only: its paragraphs are in
+/// `RichDocument::paragraphs` but in no list of body blocks, and the file
+/// opens read-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub kind: NoteKind,
+    /// The number Word draws for it, in the note's own format.
+    pub mark: String,
+    pub paragraph_ids: Vec<String>,
 }
 
 /// A drawing's color: six hex digits and an opacity from 0 to 1 (DOCX only).
@@ -711,6 +780,8 @@ pub struct RichDocument {
     pub floats: Vec<FloatingObject>,
     pub hyperlinks: Vec<Hyperlink>,
     pub page_breaks: Vec<PageBreak>,
+    /// Footnotes, then endnotes, in the order their marks appear (DOCX).
+    pub notes: Vec<Note>,
     pub metadata: BTreeMap<String, String>,
     pub diagnostics: Vec<Diagnostic>,
     pub can_edit: bool,

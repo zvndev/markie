@@ -125,6 +125,8 @@ Medians of three runs, under a load average of 10 to 18, so lower than the table
 | iPad-sized | 50 pages | 37 | 0.72 | 1.32 | 41 |
 | iPad-sized | 500 pages | 179 | 0.77 | 1.65 | 406 |
 
+After merging lane Q's floating objects (#217), three more runs under a load average of 11 to 15 gave scroll frames of 0.84 to 1.26 ms and keys of 1.6 to 2.4 ms. The fixture has no objects, so the difference from the table is the merged code's per-frame checks, or load.
+
 The first build of real pages cost 5 to 7 ms a scroll frame, at 50 pages as at 500. The row that holds a page's columns had no set minimum width, so taffy asked every paragraph on a built page for its narrowest width, and `FlowText` laid each one out unwrapped and then wrapped again, every frame: about 120 layouts a frame where Continuous view does 16. Each column's minimum width is now its width (`view_page.rs` `page_element`). A run of pages off the view is one spacer, so a frame lays out a few elements however long the document is.
 
 ## Large documents (editors 7.9)

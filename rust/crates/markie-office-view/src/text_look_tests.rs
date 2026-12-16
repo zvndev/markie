@@ -67,7 +67,7 @@ fn opened(app: &mut TestApp, bytes: &[u8]) -> Window {
 #[::core::prelude::v1::test]
 fn word_kerns_only_runs_whose_file_asks_for_it() {
     let mut app = test_app();
-    let window = drawn(&mut app, "25-character-spacing.docx");
+    let window = drawn(&mut app, "31-character-spacing.docx");
     // "AVATAR WAVE Tokyo" at 14 pt: kerned by `w:kern` 14 pt, and not kerned.
     let kerned = span(&window, &paragraph(&window, "AVATAR WAVE Tokyo: kerned"), 0, 17);
     let plain = span(&window, &paragraph(&window, "AVATAR WAVE Tokyo: not kerned"), 0, 17);
@@ -77,7 +77,7 @@ fn word_kerns_only_runs_whose_file_asks_for_it() {
 #[::core::prelude::v1::test]
 fn character_spacing_is_added_after_every_character() {
     let mut app = test_app();
-    let window = drawn(&mut app, "25-character-spacing.docx");
+    let window = drawn(&mut app, "31-character-spacing.docx");
     let id = paragraph(&window, "Expanded 1 pt");
     // "Expanded 1 pt" at 1 pt a character and "expanded 3 pt" at 3 pt: 13 characters, 26 pt apart.
     let one = span(&window, &id, 0, 13);
@@ -89,7 +89,7 @@ fn character_spacing_is_added_after_every_character() {
 #[::core::prelude::v1::test]
 fn scaled_characters_are_as_wide_as_their_scale() {
     let mut app = test_app();
-    let window = drawn(&mut app, "25-character-spacing.docx");
+    let window = drawn(&mut app, "31-character-spacing.docx");
     let id = paragraph(&window, "Scaled 50%");
     let wide = span(&window, &id, 49, 60) / span(&window, &id, 35, 46);
     assert!((1.30..1.37).contains(&wide), "200% against 150%: {wide}");
@@ -100,7 +100,7 @@ fn scaled_characters_are_as_wide_as_their_scale() {
 #[::core::prelude::v1::test]
 fn inline_pictures_sit_in_the_line() {
     let mut app = test_app();
-    let window = drawn(&mut app, "29-pictures-baseline.docx");
+    let window = drawn(&mut app, "35-pictures-baseline.docx");
     let id = paragraph(&window, "A logo ");
     // The 0.2 inch logo sits between "A logo " and " mid-sentence".
     let logo = 0.2 * 72.0 * PX_PER_POINT;
@@ -120,7 +120,7 @@ fn inline_pictures_sit_in_the_line() {
 #[::core::prelude::v1::test]
 fn inline_pictures_shrink_to_their_line_and_wrap() {
     // Corpus file 29's parts and its logo, under a body of our own.
-    let mut entries = markie_office::zip::read_zip(&corpus("29-pictures-baseline.docx"), Default::default()).unwrap();
+    let mut entries = markie_office::zip::read_zip(&corpus("35-pictures-baseline.docx"), Default::default()).unwrap();
     let picture = |id: u32, cx: u64, cy: u64| {
         format!(
             r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="Picture {id}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{id}" name="Picture {id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId9"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
@@ -156,7 +156,7 @@ fn inline_pictures_shrink_to_their_line_and_wrap() {
 #[::core::prelude::v1::test]
 fn note_marks_are_drawn_in_the_text_and_notes_at_the_end() {
     let mut app = test_app();
-    let mut window = drawn(&mut app, "28-footnotes-endnotes.docx");
+    let mut window = drawn(&mut app, "34-footnotes-endnotes.docx");
     let body = paragraph(&window, "The awnings arrive in March");
     let marks = window.update(|v, _, cx| {
         let colors = v.page_colors(cx);
@@ -184,7 +184,7 @@ fn note_marks_are_drawn_in_the_text_and_notes_at_the_end() {
 #[::core::prelude::v1::test]
 fn tables_in_table_cells_are_drawn() {
     let mut app = test_app();
-    let window = drawn(&mut app, "27-nested-tables.docx");
+    let window = drawn(&mut app, "33-nested-tables.docx");
     let cells: Vec<String> = window.read(|v, _| v.editor.rich().tables.iter().flat_map(|t| t.rows.iter().flat_map(|r| r.cells.iter().flat_map(|c| c.paragraph_ids.clone()))).collect());
     let nested = window.read(|v, _| v.editor.rich().tables.len());
     assert_eq!(nested, 6);
@@ -196,7 +196,7 @@ fn tables_in_table_cells_are_drawn() {
 #[::core::prelude::v1::test]
 fn a_drop_cap_is_drawn_beside_the_first_lines_of_the_next_paragraph() {
     let mut app = test_app();
-    let window = drawn(&mut app, "30-drop-caps.docx");
+    let window = drawn(&mut app, "36-drop-caps.docx");
     let cap = window.read(|v, _| v.editor.rich().paragraphs.iter().find(|p| p.text == "T").map(|p| p.id.clone())).unwrap();
     let next = paragraph(&window, "he harbor committee");
     let left = f32::from(bounds(&window, &next).unwrap().left());
@@ -230,7 +230,7 @@ fn a_drop_cap_is_drawn_beside_the_first_lines_of_the_next_paragraph() {
 #[::core::prelude::v1::test]
 fn right_to_left_paragraphs_start_at_the_right() {
     let mut app = test_app();
-    let window = drawn(&mut app, "31-bar-tabs-rtl.docx");
+    let window = drawn(&mut app, "37-bar-tabs-rtl.docx");
     for starts in ["שוק האביב נפתח", "سوق الربيع"] {
         let id = paragraph(&window, starts);
         let b = bounds(&window, &id).unwrap();

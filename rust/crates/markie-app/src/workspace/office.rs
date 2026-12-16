@@ -608,6 +608,8 @@ fn status_strip(office: &OfficeDoc, untitled: bool, format: FormatKind, cx: &mut
     let theme = cx.theme().clone();
     let view = office.view.read(cx);
     let (label, detail) = file_status(untitled, view.editor.is_dirty());
+    let line = super::doc_toolbar::status_line(label, detail);
+    let detail = super::ui::device_words(detail);
     let summary = word_summary(&view.editor.rich().text, format);
     h_flex()
         .id("office-status")
@@ -626,8 +628,8 @@ fn status_strip(office: &OfficeDoc, untitled: bool, format: FormatKind, cx: &mut
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .child(label)
-                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(detail).build(window, cx)),
+                .child(line)
+                .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(window, cx)),
         )
         .child(div().flex_none().child(summary))
         .into_any_element()

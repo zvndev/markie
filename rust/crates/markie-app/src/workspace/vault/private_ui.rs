@@ -340,7 +340,7 @@ impl VaultPage {
                 .gap(px(10.))
                 .items_start()
                 .child(div().mt(px(7.)).size(px(5.)).flex_none().rounded_full().bg(p.muted))
-                .child(div().flex_1().min_w_0().text_size(px(13.5)).line_height(px(20.)).child(text.to_string()))
+                .child(div().flex_1().min_w_0().text_size(px(13.5)).line_height(px(20.)).child(super::super::ui::device_words(text.to_string())))
         };
         let mut body = v_flex()
             .gap(px(14.))
@@ -366,7 +366,7 @@ impl VaultPage {
                     .p(px(12.))
                     .bg(p.yellow.opacity(0.12))
                     .child(div().mt(px(1.)).text_color(p.yellow).child(Icon::new(IconName::Cloud).small()))
-                    .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(19.)).child(CLOUD_FACT)),
+                    .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(19.)).child(super::super::ui::device_words(CLOUD_FACT))),
             );
         }
         body = body.when_some(self.error_banner(&p), |el, b| el.child(b));

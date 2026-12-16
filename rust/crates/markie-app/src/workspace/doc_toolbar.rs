@@ -134,6 +134,18 @@ pub(super) fn save_status(has_file: bool, edited: bool) -> (&'static str, &'stat
     }
 }
 
+/// The footer's left side as it reads on the device. The Mac shows the
+/// status and keeps the detail for its hover tooltip. iPad has no tooltips
+/// (`pointer_tooltip`), so there the detail follows the status, in the
+/// iPad's words ("kept safe on this iPad").
+pub(super) fn status_line(status: &'static str, detail: &str) -> SharedString {
+    if cfg!(target_os = "ios") && detail != status {
+        format!("{status}. {}", super::ui::device_words(detail.to_string())).into()
+    } else {
+        status.into()
+    }
+}
+
 /// `wrap(before, after)`: the new text and the selection inside the marks.
 pub(super) fn wrap(text: &str, sel: Range<usize>, before: &str, after: &str) -> (String, Range<usize>) {
     let out = format!("{}{before}{}{after}{}", &text[..sel.start], &text[sel.clone()], &text[sel.end..]);
@@ -374,6 +386,8 @@ impl Workspace {
         let p = themes::palette(cx);
         let Some(doc) = &self.doc else { return div() };
         let (status, detail) = save_status(!self.is_untitled(), self.dirty);
+        let line = status_line(status, detail);
+        let detail = super::ui::device_words(detail);
         let words = status_words(&self.current_text(cx), &format_name(doc.format));
         h_row()
             .w_full()
@@ -391,8 +405,10 @@ impl Workspace {
                     .id("doc-status")
                     .flex_1()
                     .min_w_0()
-                    .child(status)
-                    .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(detail).build(window, cx)),
+                    // iPad: the longer line with the detail stays on one line.
+                    .when(cfg!(target_os = "ios"), |el| el.truncate())
+                    .child(line)
+                    .pointer_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(window, cx)),
             )
             .child(div().flex_none().child(words))
     }

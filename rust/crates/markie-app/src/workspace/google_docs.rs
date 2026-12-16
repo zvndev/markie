@@ -279,7 +279,7 @@ fn held_phrase(held: &[String]) -> String {
 /// A synced Doc's state in plain words, for its row in Settings.
 pub(crate) fn row_state(path: &Path, rec: &SyncRecord, live: Option<Live>, offline: bool, now: chrono::DateTime<chrono::Local>) -> (String, Tone) {
     if let Some(s) = rec.stopped {
-        return (stopped_line(s).to_string(), if s == Stopped::FileDeleted { Tone::Quiet } else { Tone::Warn });
+        return (super::ui::device_words(stopped_line(s)).to_string(), if s == Stopped::FileDeleted { Tone::Quiet } else { Tone::Warn });
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if !rec.two_way {
@@ -636,7 +636,7 @@ impl Workspace {
                 let g = self.google(cx);
                 g.connected = false;
                 g.account = None;
-                Notice { text: "Disconnected from Google. Your imported files stay on this Mac.".into(), warn: false }
+                Notice { text: super::ui::device_words("Disconnected from Google. Your imported files stay on this Mac.").to_string(), warn: false }
             }
             Done::Failed(GoogleError::Cancelled) => Notice { text: GoogleError::Cancelled.to_string(), warn: false },
             Done::Failed(e) => {
@@ -971,7 +971,8 @@ impl Workspace {
                         _ => "Not connected".to_string(),
                     }))
                     .child(muted(
-                        "Import Google Docs as Markdown files on this Mac. Markie sees only the Docs you pick, and nothing passes through Markie Cloud.".into(),
+                        super::ui::device_words("Import Google Docs as Markdown files on this Mac. Markie sees only the Docs you pick, and nothing passes through Markie Cloud.")
+                            .into(),
                     )),
             )
             .child(

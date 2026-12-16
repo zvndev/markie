@@ -32,14 +32,23 @@ Each fix is gated on iOS. The Mac build compiles and the Mac tests pass. Each ha
 | Shared documents open into Documents/Downloads, which Files shows as On My iPad › Markie RS › Downloads. They used to land in the container's hidden Downloads. | 10.1.6 | I2 | `I-08-shared-document-opened.png` |
 | The sign-in form, the account slot, the Cloud page and the share gate say "this iPad". | 21.1.2 | I2 | `I-07-sign-in-this-ipad.png` |
 
+### Fixed later by lane K
+
+Lane K ([ENG-9510](https://gocircular.dev/s/vyc3dus)) fixed two gaps this lane left: the keyboard and the last "this Mac" wording. Each change is gated on iOS. Tests are in `rust/ios/UITests/Tests/IpadKKeyboardTests.swift`.
+
+| Fix | Rows | Test | Screenshot |
+|---|---|---|---|
+| Opening a document no longer raises the on-screen keyboard, the welcome document included. A tap in the text raises it. With a hardware keyboard, the document still takes focus on open and typing goes in at once. A new blank document still takes the keyboard. | none of these audits | K1, K2, K7, K9 | `K-1-open-no-keyboard.png` |
+| The window lays out above the docked keyboard, so the rail's Account, Agents and Keys buttons stay hittable. A floating or split keyboard takes no room. | none of these audits | K3 | `K-2-rail-above-keyboard.png` |
+| The caret stays above the keyboard while typing at the foot of a long document. | none of these audits | K4 | `K-3-caret-above-keyboard.png` |
+| "this Mac" now reads "this iPad" in the document footer, the Word status strip, the Agents switch, the vault, the Google Docs notices, the empty rail and Browse. | 28.A1, 28.A2 and others | K5 | `K-4-footer-this-ipad.png` |
+
 ### Gaps left
 
 | Gap | Rows | Estimate (agent time) |
 |---|---|---|
 | An empty Projects folder cannot be lifted by finger: it offers no files, and gpui_ios lifts only rows that do. Its long-press menu has Move to…. A fix lets gpui_ios start an in-window drag with no files, which touches lane B's and G's drag code. | 4.P3 | About 1 day, with tests |
 | Google Docs import is hidden on iPad, as on any build without a Google client id. It needs an iOS sign-in for Google (ASWebAuthenticationSession and an iOS OAuth client) before the rest can be tried. | 28.G1 to 28.G13, 28.B6 | 1 to 2 days, then a real iPad and a Google account |
-| The on-screen keyboard covers the foot of the rail (account, agents and keys buttons) and the lower half of each page while an editor has focus. Opening any document focuses its editor, so the keyboard comes up, the welcome document included. Seen in every lane; the editors are lane H's and the touch fit lane F's. | none of these audits | Half a day to stop focusing on open; about 1 day to lay out above the keyboard |
-| "this Mac" is left in files other lanes own: the document footer "Kept safe on this Mac" (`doc_toolbar.rs`, `office.rs`), the Agents switch (`agents_setting.rs`), the vault (`vault/ui.rs`, `vault/private_ui.rs`) and the Google Docs notices. `device_words` already rewrites it. | 28.A1 and others | 30 minutes, once each owner agrees |
 
 ### Needs a real iPad
 
@@ -203,8 +212,8 @@ Rows of `docs/rust-port/AUDIT-LIBRARY-SETTINGS.md`. Mac is that audit's score.
 | 28.G11 | Lifecycle: trashed or unshared Docs stop and keep the file; a file deleted here unlinks and never touches D… | IMPROVEMENT | Needs a real iPad | Waits on 28.G1, then needs a real iPad and a Google account. |
 | 28.G12 | Suggestion mode: "Send my edits as suggestions", on by default for Docs this account doesn't own, written w… | IMPROVEMENT | Needs a real iPad | Waits on 28.G1, then needs a real iPad and a Google account. |
 | 28.G13 | The UI: the import choice "Keep these Docs in sync both ways", each Doc's state in plain words with Sync bo… | IMPROVEMENT | Needs a real iPad | Waits on 28.G1, then needs a real iPad and a Google account. |
-| 28.A1 | Settings › Agents, between Files and Advanced: "Show Skills & agent files in the sidebar" (off), Projects'… | IMPROVEMENT | Not on iPad by design | No agent folders exist on an iPad; the local agent bridge is hidden (lane E). The switch still says this Mac (agents_setting.rs, lane J). |
-| 28.A2 | The rail's Skills button (sparkle) hidden unless 28.A1 turns it on; while off, the palette's entry reads "T… | IMPROVEMENT | Not on iPad by design | No agent folders exist on an iPad; the local agent bridge is hidden (lane E). The switch still says this Mac (agents_setting.rs, lane J). |
+| 28.A1 | Settings › Agents, between Files and Advanced: "Show Skills & agent files in the sidebar" (off), Projects'… | IMPROVEMENT | Not on iPad by design | No agent folders exist on an iPad; the local agent bridge is hidden (lane E). The switch says this iPad since lane K. |
+| 28.A2 | The rail's Skills button (sparkle) hidden unless 28.A1 turns it on; while off, the palette's entry reads "T… | IMPROVEMENT | Not on iPad by design | No agent folders exist on an iPad; the local agent bridge is hidden (lane E). The switch says this iPad since lane K. |
 | 1.P1 | Recent, Cloud and Browse share one centred column at most 1200 pt wide: header, toolbar, bulk bar, group la… | IMPROVEMENT | Works |  |
 | 1.P2 | Created date: "Created Nov 3" as a line on each card and a column in list view, on Recent and Cloud; "Date… | IMPROVEMENT | Works |  |
 | 29.P1 | The title bar fits a narrow window: below 900 pt the wordmark steps aside, the file name truncates, and Sha… | IMPROVEMENT | Works (shared code) | Split View and Stage Manager widths were not driven. |

@@ -35,11 +35,12 @@ rows, or pieces of a row that the Mac audit did not score.
 | 4 | iPad words where the Mac's were wrong: "iPadOS didn't let Markie look inside", no "macOS will ask first", "Moving from another device?", "This iPad" in vault messages and Settings › Account, Remote agents intro without "agents on this computer". | 31.476, 22.375, 15.15 | `AuditJTests` K09, K14, K15, K16; J-4-1, J-4-2, J-4-3 |
 | 5 | Links in web views (Darkmown preview, video player) did nothing on iPad: they were handed to `/usr/bin/open`, and iPadOS runs no child processes. They now go to `UIApplication openURL`. | 18.5, 18.7, 18.9, 31.483 | `AuditJTests` K19: the web link opens Safari; J-5-1, J-5-2 |
 
+Lane K ([ENG-9510](https://gocircular.dev/s/vyc3dus)) later fixed the keyboard gap this lane listed: the window lays out above the docked keyboard, so Agents and Account stay hittable, and opening a document no longer raises the keyboard. See `IpadKKeyboardTests` K1 to K4 and `K-2-rail-above-keyboard.png`.
+
 ### Gaps left, with estimates (agent time)
 
 | Gap | Where | Estimate |
 |---|---|---|
-| The soft keyboard covers the rail's lowest icons (Agents, Account) while a document has focus. A hardware keyboard or hiding the keyboard brings them back. The window does not shrink for the keyboard. | lane F area, `gpui-pre-ios` window insets | 2 to 3 h |
 | Local agents on iPad. See "Agents on iPad" below. | new work | 3 to 5 days |
 | Fixed by lane L ([ENG-9511](https://gocircular.dev/s/g85j63t)). Now and then a launch showed a black window that never drew: 4 times in about 80 test launches, failing K13, K16 and J2 in full runs. The cause was not a leftover scene. After a kill, iPadOS reports the killed scene session discarded and connects the next launch's scene under the same identifier. When the report came after the connect, gpui_ios closed the new launch window. A connected session is now never closed by a discard, the launch window opens only in a scene on screen, and an extra scene no window claims is destroyed. With the late discard forced: 10 of 10 launches black before, 0 of 10 after, and 0 of 100 in LaunchLTests' L2. See `docs/rust-port/IPAD-SPIKE.md`, "Testing". | scene sessions in `gpui-pre-ios` | Done |
 

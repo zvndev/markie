@@ -358,9 +358,9 @@ impl Workspace {
                 }
                 let read_only = snapshot.meta.role == Role::Viewer;
                 let format = markie_core::formats::classify(&snapshot.meta.name);
-                let (body, sub) = match super::office::engine_format(format)
-                    .and_then(|engine| markie_office::rich_document::open_rich_document(engine, &snapshot.bytes).ok())
-                {
+                let (body, sub) = match super::office::engine_format(format).and_then(|engine| {
+                    super::office::read_document(format, engine, &snapshot.bytes).inspect_err(super::office::log_reader_crash).ok()
+                }) {
                     Some(document) => {
                         let mut editor = markie_office_view::editor::WordEditor::new(document);
                         editor.host_read_only = read_only;

@@ -7,8 +7,14 @@
 //! trusts this exact text; any edit revokes trust. Reset state rebuilds the
 //! frame from authored defaults. Errors keep the source editable and offer a
 //! retry. The frame itself is a wry island (`markie_web::island`).
+//!
+//! Trust and Reset state belong to the text, not the window: on iPad, where
+//! there can be several windows, Trust in one holds in every window showing
+//! the same text, and Revoke trust and Reset state reach them all
+//! (`SharedTrust`). The Mac has one window, so nothing changes there.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -39,11 +45,75 @@ fn nightly() -> bool {
     std::env::var("MARKIE_RS_NIGHTLY").is_ok_and(|v| v == "1")
 }
 
+/// Trust and Reset state for each text a window shows, shared by every
+/// window and kept in memory only, as trust always was. Each window holds
+/// the entry for the text it shows; an entry no window holds any more is
+/// dropped. So an edit, or leaving the document, ends trust once no other
+/// window shows that exact text, as an edit or leaving ended it before.
+#[derive(Clone, Default)]
+struct SharedTrust(Rc<RefCell<SharedTexts>>);
+
+impl Global for SharedTrust {}
+
+#[derive(Default)]
+struct SharedText {
+    trusted: bool,
+    /// Bumped by Reset state (and Retry preview) in any window.
+    reset: u64,
+    /// The workspaces (one a window) showing this text.
+    holders: Vec<AnyWeakEntity>,
+}
+
+type SharedTexts = HashMap<u64, SharedText>;
+
+/// `holder` lets go of the text it held and holds `h` instead (None:
+/// nothing), and every entry no live holder holds any more is dropped.
+/// Returns the entry for `h`: (trusted, reset count).
+fn hold(texts: &mut SharedTexts, held: &mut Option<u64>, h: Option<u64>, holder: AnyWeakEntity) -> (bool, u64) {
+    // A closed window's workspace is gone: it holds nothing, and a text
+    // only it held must not pass its trust to the next window to show it.
+    texts.retain(|_, text| {
+        text.holders.retain(|w| w.upgrade().is_some());
+        !text.holders.is_empty()
+    });
+    if *held != h {
+        if let Some(old) = *held
+            && let Some(text) = texts.get_mut(&old)
+        {
+            text.holders.retain(|w| w.entity_id() != holder.entity_id());
+            if text.holders.is_empty() {
+                texts.remove(&old);
+            }
+        }
+        if let Some(h) = h {
+            texts.entry(h).or_default().holders.push(holder);
+        }
+        *held = h;
+    }
+    h.and_then(|h| texts.get(&h)).map_or((false, 0), |t| (t.trusted, t.reset))
+}
+
+fn shared_trust(cx: &mut App) -> Rc<RefCell<SharedTexts>> {
+    if let Some(shared) = cx.try_global::<SharedTrust>() {
+        return shared.0.clone();
+    }
+    let shared = SharedTrust::default();
+    cx.set_global(shared.clone());
+    shared.0
+}
+
+/// Whether the text `h` is trusted: it is when some window trusted it and a
+/// window still shows it.
+fn text_trusted(h: u64, cx: &App) -> bool {
+    cx.try_global::<SharedTrust>().is_some_and(|s| s.0.borrow().get(&h).is_some_and(|t| t.trusted))
+}
+
 pub(super) struct DarkmownState {
     pub mode: Mode,
-    /// The text hash the person trusted.
-    grant: Option<u64>,
-    reset: u64,
+    /// The text whose shared entry this window holds (`SharedTrust`).
+    held: Option<u64>,
+    /// The entry's Reset state count this window has acted on.
+    reset_seen: u64,
     frame: Option<Rc<DarkmownFrame>>,
     compiler: Option<(Compiler, Instant, u64)>,
     compiled: Option<(u64, Result<Compiled, String>)>,
@@ -62,8 +132,8 @@ impl Default for DarkmownState {
     fn default() -> Self {
         Self {
             mode: Mode::Split,
-            grant: None,
-            reset: 0,
+            held: None,
+            reset_seen: 0,
             frame: None,
             compiler: None,
             compiled: None,
@@ -114,7 +184,9 @@ impl Workspace {
                 let _ = frame.set_visible(false);
             }
             if !self.is_darkmown_doc() && self.darkmown.active {
-                // Leaving the document drops its runtime state and its trust.
+                // Leaving the document drops its runtime state, and its
+                // trust unless another window shows the same text.
+                self.darkmown_hold(None, cx);
                 self.darkmown = DarkmownState::default();
             }
             return;
@@ -122,10 +194,15 @@ impl Workspace {
         self.darkmown.active = true;
         let text = self.current_text(cx);
         let h = hash(&text);
-        if self.darkmown.grant.is_some_and(|g| g != h) {
-            self.darkmown.grant = None;
+        // An edit lets go of the old text's trust and starts untrusted.
+        let (trusted, reset) = self.darkmown_hold(Some(h), cx);
+        if reset != self.darkmown.reset_seen {
+            self.darkmown.reset_seen = reset;
+            // A retry, here or in another window, recompiles too.
+            if self.darkmown.compiled.as_ref().is_some_and(|(_, r)| r.is_err()) {
+                self.darkmown.compiled = None;
+            }
         }
-        let trusted = self.darkmown.grant == Some(h);
         let dark = themes::palette(cx).dark;
 
         // Compile the current text, once per text.
@@ -162,7 +239,7 @@ impl Workspace {
         let picture_base = if nightly() { self.doc.as_ref().and_then(|d| d.path.parent()).and_then(|dir| self.darkmown.scopes.scope_for(dir)) } else { None };
         match self.darkmown.compiled.as_ref().filter(|(k, _)| *k == h).map(|(_, r)| r.clone()) {
             Some(Ok(compiled)) => {
-                let key = (h, trusted, self.darkmown.reset, if trusted { false } else { dark }, picture_base.clone());
+                let key = (h, trusted, reset, if trusted { false } else { dark }, picture_base.clone());
                 if self.darkmown.shown.as_ref() != Some(&key) {
                     let options = PreviewOptions { color_scheme: Some(if dark { ColorScheme::Dark } else { ColorScheme::Light }), links, picture_base };
                     match build_preview(&compiled, trusted, &options) {
@@ -275,23 +352,38 @@ impl Workspace {
         ]
     }
 
+    /// Hold the shared entry for the text `h` (None: hold nothing), letting
+    /// go of the one held before, and read it: (trusted, reset count).
+    /// Entries no live window holds are dropped on the way.
+    fn darkmown_hold(&mut self, h: Option<u64>, cx: &mut Context<Self>) -> (bool, u64) {
+        let shared = shared_trust(cx);
+        let me = cx.weak_entity().into();
+        hold(&mut shared.borrow_mut(), &mut self.darkmown.held, h, me)
+    }
+
+    /// Change the shared entry of the text this window shows, then redraw
+    /// every window, so each one shows the change.
+    fn darkmown_change(&mut self, change: impl FnOnce(&mut SharedText), cx: &mut Context<Self>) {
+        let h = hash(&self.current_text(cx));
+        self.darkmown_hold(Some(h), cx);
+        if let Some(text) = shared_trust(cx).borrow_mut().get_mut(&h) {
+            change(text);
+        }
+        cx.refresh_windows();
+    }
+
     fn darkmown_trust(&mut self, cx: &mut Context<Self>) {
-        self.darkmown.grant = Some(hash(&self.current_text(cx)));
-        cx.notify();
+        self.darkmown_change(|t| t.trusted = true, cx);
     }
 
     fn darkmown_revoke(&mut self, cx: &mut Context<Self>) {
-        self.darkmown.grant = None;
-        cx.notify();
+        self.darkmown_change(|t| t.trusted = false, cx);
     }
 
+    /// Reset state, and Retry preview: every window showing this text
+    /// rebuilds its frame, and recompiles after an error (`sync_darkmown`).
     fn darkmown_reset(&mut self, cx: &mut Context<Self>) {
-        self.darkmown.reset += 1;
-        // A retry recompiles too.
-        if self.darkmown.compiled.as_ref().is_some_and(|(_, r)| r.is_err()) {
-            self.darkmown.compiled = None;
-        }
-        cx.notify();
+        self.darkmown_change(|t| t.reset += 1, cx);
     }
 
     /// The panes: the source editor and the preview, side by side in Split.
@@ -299,7 +391,7 @@ impl Workspace {
         let p = themes::palette(cx);
         let state = &self.darkmown;
         let text_hash = hash(&self.current_text(cx));
-        let trusted = state.grant == Some(text_hash);
+        let trusted = state.held == Some(text_hash) && text_trusted(text_hash, cx);
         // `.docs-darkmown-source .docs-textarea`: 24 px of padding, the
         // toolbar's font and size, 1.85 line height, no line numbers.
         let theme_font = cx.theme().font_family.clone();
@@ -453,3 +545,51 @@ impl Workspace {
     }
 }
 
+/// Trust and Reset state shared between windows: two stand-in workspaces in
+/// a headless GPUI app (no window, no web view).
+#[cfg(test)]
+mod tests {
+    use super::{SharedTexts, hold};
+    use gpui_kit::{AnyWeakEntity, AppContext as _};
+    use gpui_scene::TestAppContext;
+
+    struct StandIn;
+
+    #[gpui_scene::test]
+    fn trust_reset_and_revoke_reach_every_window_showing_the_text(cx: &mut TestAppContext) {
+        let a = cx.update(|cx| cx.new(|_| StandIn));
+        let b = cx.update(|cx| cx.new(|_| StandIn));
+        let weak = |e: &gpui_kit::Entity<StandIn>| -> AnyWeakEntity { e.downgrade().into() };
+        let mut texts = SharedTexts::default();
+        let (mut held_a, mut held_b) = (None, None);
+        // Both windows show text 1; Trust in A holds in B.
+        assert_eq!(hold(&mut texts, &mut held_a, Some(1), weak(&a)), (false, 0));
+        hold(&mut texts, &mut held_b, Some(1), weak(&b));
+        texts.get_mut(&1).unwrap().trusted = true;
+        assert_eq!(hold(&mut texts, &mut held_b, Some(1), weak(&b)), (true, 0));
+        // Reset state in B reaches A.
+        texts.get_mut(&1).unwrap().reset += 1;
+        assert_eq!(hold(&mut texts, &mut held_a, Some(1), weak(&a)), (true, 1));
+        // An edit in A: A's new text starts untrusted, B's text keeps trust.
+        assert_eq!(hold(&mut texts, &mut held_a, Some(2), weak(&a)), (false, 0));
+        assert_eq!(hold(&mut texts, &mut held_b, Some(1), weak(&b)), (true, 1));
+        // Revoke in B, for every window showing text 1: A undoing back sees it untrusted.
+        texts.get_mut(&1).unwrap().trusted = false;
+        assert_eq!(hold(&mut texts, &mut held_a, Some(1), weak(&a)), (false, 1));
+        // Trust again, then both windows leave: the trust ends with them,
+        // and the text opens untrusted again, as one window always did.
+        texts.get_mut(&1).unwrap().trusted = true;
+        hold(&mut texts, &mut held_a, None, weak(&a));
+        assert_eq!(hold(&mut texts, &mut held_b, Some(1), weak(&b)), (true, 1), "B still shows it");
+        hold(&mut texts, &mut held_b, None, weak(&b));
+        assert!(texts.is_empty());
+        assert_eq!(hold(&mut texts, &mut held_a, Some(1), weak(&a)), (false, 0));
+        // A closed window holds nothing: its trust goes with it.
+        texts.get_mut(&1).unwrap().trusted = true;
+        let gone = weak(&a);
+        drop(a);
+        cx.run_until_parked();
+        assert!(gone.upgrade().is_none());
+        assert_eq!(hold(&mut texts, &mut held_b, Some(1), weak(&b)), (false, 0));
+    }
+}

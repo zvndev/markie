@@ -1,0 +1,204 @@
+//! The Word view's frame cost, headless: GPUI's test platform with the real
+//! CoreText text system, so no window reaches the screen (ENG-9512).
+//!
+//! `frame_cost` is the benchmark. It is ignored by default; run it with
+//! `cargo test -p markie-office-view --release --lib frame_cost -- --ignored --nocapture`.
+//! A child of `view`, so it reaches the view's own state.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::*;
+use markie_office::model::Format;
+use markie_office::rich_document::open_rich_document;
+use markie_office::zip::{ZipEntry, write_zip};
+
+use crate::editor::WordEditor;
+use crate::view::WordView;
+
+/// The benchmark fixture of `scripts/bench/gen-fixtures.py`, any length: per
+/// page a heading, six paragraphs of four sentences, a 4 by 3 table on every
+/// fifth page and a hard page break.
+pub(crate) fn fixture(pages: usize) -> Vec<u8> {
+    const WORDS: [&str; 24] = [
+        "markdown", "editor", "document", "paragraph", "heading", "table", "render", "native", "window", "scroll", "layout", "pixel",
+        "frame", "cursor", "select", "search", "folder", "library", "export", "theme", "glyph", "shader", "buffer", "anchor",
+    ];
+    let mut seed = 50u64;
+    let mut next = move |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as usize) % n
+    };
+    let mut sentence = || {
+        let len = 8 + next(10);
+        let mut words: Vec<String> = (0..len).map(|_| WORDS[next(WORDS.len())].to_string()).collect();
+        words[0][..1].make_ascii_uppercase();
+        format!("{}.", words.join(" "))
+    };
+    let mut body = String::new();
+    for p in 0..pages {
+        body.push_str(&format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Page {}: {}</w:t></w:r></w:p>"#, p + 1, WORDS[p % WORDS.len()]));
+        for _ in 0..6 {
+            let text = (0..4).map(|_| sentence()).collect::<Vec<_>>().join(" ");
+            body.push_str(&format!(r#"<w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#));
+        }
+        if p % 5 == 2 {
+            let cells: String = (0..3).map(|c| format!("<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>", WORDS[(p + c) % WORDS.len()])).collect();
+            body.push_str(r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>"#);
+            for _ in 0..4 {
+                body.push_str(&format!("<w:tr>{cells}</w:tr>"));
+            }
+            body.push_str("</w:tbl>");
+        }
+        if p + 1 < pages {
+            body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+        }
+    }
+    let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {w}><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+    );
+    let styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles {w}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style></w:styles>"#
+    );
+    let types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+    let entries = [
+        ZipEntry::new("[Content_Types].xml", types),
+        ZipEntry::new("_rels/.rels", rels),
+        ZipEntry::new("word/document.xml", document),
+        ZipEntry::new("word/styles.xml", styles),
+        ZipEntry::new("word/_rels/document.xml.rels", doc_rels),
+    ];
+    write_zip(&entries, Default::default()).unwrap()
+}
+
+pub(crate) fn test_app() -> TestApp {
+    let mut app = TestApp::with_text_system(Arc::new(gpui_apple::AppleTextSystem::new()));
+    app.update(gpui_kit::init);
+    app
+}
+
+pub(crate) fn open_view(app: &mut TestApp, bytes: &[u8], size: Size<Pixels>) -> TestAppWindow<WordView> {
+    let doc = open_rich_document(Format::Docx, bytes).unwrap();
+    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size))), ..Default::default() };
+    app.open_window_with_options(options, move |window, cx| WordView::new(WordEditor::new(doc), window, cx))
+}
+
+/// One frame: render, layout, prepaint and paint, as the platform's frame
+/// callback runs them. Returns how long it took.
+pub(crate) fn draw(app: &mut TestApp, window: &TestAppWindow<WordView>) -> Duration {
+    let handle: AnyWindowHandle = window.handle().into();
+    app.update(|cx| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                let start = Instant::now();
+                window.draw(cx).clear(cx);
+                start.elapsed()
+            })
+            .unwrap()
+    })
+}
+
+/// Scroll the page so `y` pixels of it are above the viewport.
+pub(crate) fn scroll_to(window: &mut TestAppWindow<WordView>, y: f32) {
+    window.update(|view, _, _| view.scroll.set_offset(point(px(0.), px(-y))));
+}
+
+pub(crate) fn content_height(window: &mut TestAppWindow<WordView>) -> f32 {
+    window.update(|view, _, _| f32::from(view.scroll.max_offset().y + view.scroll.bounds().size.height))
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn summary(mut values: Vec<f64>) -> String {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = values[values.len() / 2];
+    format!("median {median:.2} ms, worst {:.2} ms (n={})", values.last().unwrap(), values.len())
+}
+
+/// One key press: the editor's work and the frame it paints, as the iPad
+/// perf test's `key` event times it.
+fn key(app: &mut TestApp, window: &mut TestAppWindow<WordView>, f: impl FnOnce(&mut WordView, &mut Window, &mut Context<WordView>)) -> f64 {
+    let start = Instant::now();
+    window.update(f);
+    draw(app, window);
+    ms(start.elapsed())
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn frame_cost() {
+    // The parity audit's iPad simulator window, in points, and a Mac window.
+    for (label, size) in [("iPad 1180x820", size(px(1180.), px(820.))), ("Mac 1440x900", size(px(1440.), px(900.)))] {
+        for pages in [50usize, 500] {
+            let bytes = fixture(pages);
+            let mut app = test_app();
+            let started = Instant::now();
+            let mut window = open_view(&mut app, &bytes, size);
+            let first = draw(&mut app, &window);
+            let open = started.elapsed();
+            // Frames until the sheet stops changing height: the new view
+            // measures the document a batch a frame after opening.
+            let mut settling = Vec::new();
+            let mut height = content_height(&mut window);
+            let mut still = 0;
+            while still < 3 && settling.len() < 400 {
+                settling.push(ms(draw(&mut app, &window)));
+                let now = content_height(&mut window);
+                still = if now == height { still + 1 } else { 0 };
+                height = now;
+            }
+            // A fast swipe: 60 frames of 40 px each, from the top, the middle and near the end.
+            let mut frames = Vec::new();
+            for start in [0.0, height / 2.0, (height - 4000.0).max(0.0)] {
+                for i in 0..60 {
+                    scroll_to(&mut window, start + i as f32 * 40.0);
+                    frames.push(ms(draw(&mut app, &window)));
+                }
+            }
+            // testHPerf's keys, from the top: shift-down ten times, select
+            // all, left, then command-down to the end.
+            scroll_to(&mut window, 0.0);
+            draw(&mut app, &window);
+            let mut keys = Vec::new();
+            for _ in 0..10 {
+                keys.push(key(&mut app, &mut window, |v, window, cx| {
+                    v.move_vertical(true, true);
+                    v.edited(window, cx);
+                }));
+            }
+            keys.push(key(&mut app, &mut window, |v, window, cx| {
+                v.editor.select_all();
+                v.changed(window, cx);
+            }));
+            keys.push(key(&mut app, &mut window, |v, window, cx| {
+                v.editor.move_horizontal(false, false);
+                v.edited(window, cx);
+            }));
+            keys.push(key(&mut app, &mut window, |v, window, cx| {
+                v.editor.move_to_document_edge(true, false);
+                v.edited(window, cx);
+            }));
+            // The caret's reveal scrolls in the next frame.
+            keys.push(ms(draw(&mut app, &window)));
+            // A zoom step, as a pinch makes: the first frame after it.
+            window.update(|view, _, _| view.set_zoom(1.25));
+            let zoomed = ms(draw(&mut app, &window));
+            println!(
+                "{label}, {pages} pages: open {:.1} ms (first frame {:.1} ms), {} frames to settle ({}), content {:.0} px, scroll frame {}, key {}, first frame after zoom {zoomed:.1} ms",
+                ms(open),
+                ms(first),
+                settling.len(),
+                summary(settling),
+                height,
+                summary(frames),
+                summary(keys)
+            );
+        }
+    }
+}

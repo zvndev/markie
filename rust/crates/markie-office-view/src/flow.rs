@@ -5,7 +5,9 @@
 //! GPUI's `StyledText` shapes a whole element at one size and has no
 //! justified alignment, so the page view paints paragraphs with this instead.
 //! Runs of one size are shaped once through the text system's line cache and
-//! split at break points, so no glyph is shaped twice in a frame.
+//! split at break points, so no glyph is shaped twice in a frame. A paragraph
+//! drawn again with the same text, runs and width keeps the last frame's
+//! lines (`FlowText::keep`), so scrolling shapes only what comes into view.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,7 +23,7 @@ pub enum FlowAlign {
 }
 
 /// One styled run and the size it is shaped at.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct FlowRun {
     pub run: TextRun,
     pub size: Pixels,
@@ -49,6 +51,8 @@ struct Line {
 }
 
 struct Laid {
+    /// What these lines were built from.
+    spec: Rc<Spec>,
     wrap: Option<Pixels>,
     lines: Vec<Line>,
     origin: Point<Pixels>,
@@ -73,6 +77,7 @@ struct Token {
     line_height: Pixels,
 }
 
+#[derive(PartialEq)]
 struct Spec {
     text: SharedString,
     runs: Vec<FlowRun>,
@@ -153,7 +158,7 @@ fn split_token(token: Token, room: Pixels, text: &str) -> (Token, Token) {
     )
 }
 
-fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
+fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
     let text = spec.text.as_ref();
     let strut = window.text_system().shape_line(" ".into(), spec.strut_size, &[TextRun { len: 1, ..spec.strut.clone() }], None);
     let strut_height = spec.strut_size * spec.multiple;
@@ -261,7 +266,7 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
         top += height;
         cursor = end;
     }
-    Laid { wrap, lines, origin: Point::default(), size: size(width, top), text: spec.text.clone() }
+    Laid { spec: spec.clone(), wrap, lines, origin: Point::default(), size: size(width, top), text: spec.text.clone() }
 }
 
 impl FlowLayout {
@@ -375,6 +380,18 @@ impl FlowText {
 
     pub fn layout(&self) -> &FlowLayout {
         &self.layout
+    }
+
+    /// Take over `previous`, the layout this paragraph had last frame, when
+    /// it was built from the same text, runs and look: its lines are reused
+    /// as long as the width is the same too.
+    pub fn keep(mut self, previous: Option<&FlowLayout>) -> Self {
+        if let Some(previous) = previous
+            && previous.0.borrow().as_ref().is_some_and(|laid| Rc::ptr_eq(&laid.spec, &self.spec) || *laid.spec == *self.spec)
+        {
+            self.layout = previous.clone();
+        }
+        self
     }
 }
 

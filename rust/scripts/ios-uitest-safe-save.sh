@@ -18,14 +18,6 @@ for meta in "$GROUPS_DIR"/*/.com.apple.mobile_container_manager.metadata.plist; 
   fi
 done
 [[ -n "$LOCAL" ]] || { echo "the Files app's local storage was not found" >&2; exit 1; }
-mkdir -p "$LOCAL/Lane J"
-ORIGINAL="$LOCAL/Lane J/.safe-save-original.md"
-{
-  printf '# Saved from outside Markie\n\nThis file lives in On My iPad, outside the app.\n\n'
-  for i in $(seq 1 3000); do
-    printf 'Paragraph %d of made-up text, long enough that writing it takes a moment.\n\n' "$i"
-  done
-  printf 'The last line of the outside file.\n'
-} > "$ORIGINAL"
+ORIGINAL="$(scripts/ios-seed-safe-save.sh "$LOCAL")"
 OUTSIDE_DOC="$LOCAL/Lane J/safe-save.md" OUTSIDE_ORIGINAL="$ORIGINAL" \
   MARKIE_UITEST_CLASS=SafeSaveJTests scripts/ios-uitest.sh "$1" ${2:+"$2"}

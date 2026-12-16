@@ -248,3 +248,87 @@ scripts/ios-uitest.sh <out-dir>             # the XCUITest steps, one screenshot
 ```
 
 `ios-uitest.sh` needs `xcodegen`. On Xcode 27, idb can only send touches and keys if it finds SimulatorKit, which moved to `Contents/SharedFrameworks`. The XCUITest runner needs nothing extra.
+
+## Testing
+
+The whole iPad UI suite runs with one command. It seeds every lane's files on the simulator, then runs every test class in one xcodebuild run.
+
+```sh
+cd rust
+export MARKIE_SIM_DEVICE="Markie iPad X"   # a headless simulator of your own
+scripts/ios-sim.sh run                     # build, create and boot the simulator if needed, install
+scripts/ios-uitest-all.sh <out-dir>        # every lane's tests
+```
+
+The out dir gets `summary.txt`, with one line per test and the totals, beside `xcodebuild.log`, the screenshots and each lane's log. The script exits non-zero when a test fails or the export check finds no PDF in On My iPad. It sets the simulator to light appearance first, since LaunchLTests counts a launch as drawn by the screen's brightness.
+
+Six tests skip by design:
+
+- I2, the Cloud sign-in, unless `I_CLOUD`, `I_EMAIL` and `I_PASSWORD` name a scratch server and a made-up account on it. `ios-uitest-library-cloud.sh` says how to start one.
+- Lane H's large-file perf test. Only `scripts/ios-perf-large.sh` runs it.
+- Lane H's two manual probes, which run only with `H_PROBE` set.
+- Lane O's Word fidelity shots, `WordFidelityOTests`. Only `scripts/ios-word-fidelity.sh` runs them, with its list of Word files.
+- Lane M's Word view pixel shots, `testMWordPixels`. Only `scripts/ios-word-pixels.sh` runs them, with the Word file it names.
+
+Each lane's own script still runs that lane's tests alone, seeded the same way:
+
+| Script | Tests |
+|---|---|
+| `ios-uitest.sh <out-dir> [Class/test]` | The spike's steps, or any one test |
+| `ios-uitest-files.sh` | Lane B, `LaneBFilesTests` |
+| `ios-uitest-selection.sh` | Lane G, G1 to G9 |
+| `ios-uitest-editors.sh` | Lane H, H1 to H7 and the editor walks; lane N's `testNTypeAfterOutsideChange` when named |
+| `ios-uitest-library-cloud.sh` | Lane I, `IpadILibraryCloudTests` |
+| `ios-uitest-audit.sh` | Lane J, `AuditJTests` |
+| `ios-uitest-safe-save.sh` | Lane J, `SafeSaveJTests` |
+| `MARKIE_UITEST_CLASS=IpadKKeyboardTests ios-uitest.sh <out-dir>` | Lane K, `IpadKKeyboardTests`; K17 needs `ios-uitest-selection.sh`'s files seeded first |
+| `ios-perf-large.sh <out-dir> <fixture>...` | Lane H's perf test |
+| `ios-word-fidelity.sh <list> <out-dir>` | Lane O, `WordFidelityOTests` |
+| `ios-word-pixels.sh <out-dir> <fixture.docx>` | Lane M, `testMWordPixels` |
+
+`L_LAUNCHES=<n>` makes LaunchLTests' L2 relaunch Markie n times instead of 4. Lane L ([ENG-9511](https://gocircular.dev/s/g85j63t)) ran it with 100.
+
+### The black launch
+
+Now and then a launch used to show a black window that never drew. It made different tests fail in each full run: B4, G4, G5, K13, K16 and J2 among them, each passing alone.
+
+The cause was in `gpui-pre-ios`'s scene handling. When XCUITest or the system kills Markie, iPadOS reports the killed scene session discarded at the next launch, and connects that launch's scene under the same identifier. When the report arrived after the connect, gpui_ios matched it by identifier and closed the window that had just opened. Nothing was left to draw the scene. Lane L fixed it, with the rest of the scene rules, in `vendor/gpui-pre-ios/src/scene_support.rs` and `src/ios/application.rs`; `rust/vendor/README.md` lists each change.
+
+`LaunchLTests` proves it. `GPUI_IOS_TEST_LATE_DISCARD` makes gpui_ios deliver that late discard on purpose, so the bad order happens every time. L1 launches with it once. L2 relaunches Markie over and over: odd launches follow a background kill (Home, then the kill, which leaves every scene session over) and get the late discard, even launches follow a plain kill, and every fifth launch opens a second window.
+
+| Launches | Old rule | Fixed |
+|---|---|---|
+| Relaunches by `simctl` with the late discard forced | 10 of 10 black | 0 of 10 black |
+| L2, 100 launches, the committed test | not run | 0 of 100 black |
+| L2, 100 launches, an earlier version with plain kills only | not run | 0 of 100 black |
+
+In the committed L2's 100 launches, every launch window opened in the scene on screen. 12 launches began with another window's session left over, which iPadOS kept and did not hand the launch. Each launch drew 5.7 s after it started on average, 9.6 s at most, on a Mac busy with other lanes' builds. With the old rule, the failures were rarer without the forced discard: about 4 in 80 launches in lane J's full runs, and 0 in a 30-launch XCUITest loop by lane L.
+
+### Runs
+
+Lane L's runs of `ios-uitest-all.sh`. The pass bar was two full runs in a row on a simulator just created, and one on a simulator with hundreds of launches behind it. "Stall waits" counts XCTest's 60-second waits described under "Idle stalls" below.
+
+| Code | Simulator | Result | Time | Stall waits |
+|---|---|---|---|---|
+| Before merging the latest `rust/ipad` | "Markie iPad L2", just created | 83 passed, 0 failed, 4 skipped | 80 min | 39 |
+| `31c1662a`, with `rust/ipad` at `85755b00` | "Markie iPad L7", just created | 85 passed, 0 failed, 6 skipped | 44 min | 0 |
+| The same | "Markie iPad L7", straight after | 85 passed, 0 failed, 6 skipped | 94 min | 51, all in A1 |
+| The same | "Markie iPad L", 431 XCUITest launches before | 85 passed, 0 failed, 6 skipped | 90 min | 47, all in HSourceKeys |
+| `b697030f`, after the review fix and lane K's merge | "Markie iPad L8", just created | 102 passed, 0 failed, 6 skipped | 49 min | 0 |
+
+Every run's L2 drew all its launches, with none black and none out of sight. The export check found a PDF in On My iPad each time.
+
+Lane K's keyboard work (#218) and lane Q's Word floats (#219) merged into `rust/ipad` after the first four runs. They change keyboard, focus and Word view code, not scene sessions or launch. On that merge, `8628f10a`, H5, HSourceKeys and L1 passed on "Markie iPad L4" with no stall waits.
+
+The review of #215 then found one more launch gap. iPadOS can restore a scene out of sight before the launch, and that scene stayed free until it came on screen, so the next new window could open in it, out of sight. `b697030f` fills such a scene right after the launch. The last run is on that commit, with lane K's 17 `IpadKKeyboardTests` in the suite for the first time. All 17 passed. Its K10 and K12 skip when XCUITest does not deliver their shortcut to the app; neither did here.
+
+### Idle stalls
+
+Now and then XCTest waits 60 seconds at every step of a test for app animations that never finish, and logs "App animations complete notification not received". The test still passes, but one stalled test can take 52 minutes. The stall ends when the next test relaunches Markie.
+
+- In the stuck app, XCTest's count of running animations stays at 1 or 2, yet no UIView animation is alive. A UIKit animation reported its start and was freed without reporting its stop.
+- The only animations left are the keyboard's own glass element in `UIRemoteKeyboardWindow`, which never report to XCTest.
+- In the pass-bar runs, both stalls began with a key pressed within 3 seconds of a tap into the text, while the keyboard came up: ⌘2 in HSourceKeys, and typing in A1. Earlier runs had it after ⌥⌘G in H5, and lane K saw it after ⌥⌘T.
+- It never happened with lldb attached, with a test alone, or in a scratch loop of HSourceKeys' opening run five times under heavy load.
+
+It is still open. The animation is UIKit's, and no change in Markie has been shown to cause or avoid it.

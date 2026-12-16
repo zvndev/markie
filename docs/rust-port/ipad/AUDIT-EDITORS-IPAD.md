@@ -200,10 +200,13 @@ Both were found by lane H and left open, then fixed in [ENG-9513](https://gocirc
 
 ## How to run it
 
+Lane H's tests also run with every other lane's in one go, `scripts/ios-uitest-all.sh <out-dir>`, which seeds the editors fixtures too. The two probes and the perf test run only from the commands below. The whole suite's run counts and times are in `docs/rust-port/IPAD-SPIKE.md`, under "Testing".
+
 ```sh
 cd rust
 MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-sim.sh build
 xcrun simctl install <udid> target/ipad-spike/MarkieRS.app
+MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-uitest-all.sh <out-dir>               # every lane's tests, H1 to H7 among them
 MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-uitest-editors.sh <out-dir>            # H1 to H7
 MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-uitest-editors.sh <out-dir> testHSourceKeys testHRichWalk testHCsvWalk testHSaveWalk
 MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-uitest-editors.sh <out-dir> testNTypeAfterOutsideChange   # ENG-9513, about 4 min

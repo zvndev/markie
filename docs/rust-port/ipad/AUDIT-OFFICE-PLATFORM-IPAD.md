@@ -42,7 +42,7 @@ Lane K ([ENG-9510](https://gocircular.dev/s/vyc3dus)) later fixed the keyboard g
 | Gap | Where | Estimate |
 |---|---|---|
 | Local agents on iPad. See "Agents on iPad" below. | new work | 3 to 5 days |
-| Now and then a launch shows a black window and never draws, while the main run loop stays idle and answers. It happened 4 times in about 80 test launches, always after earlier tests had opened a second window (the "2 Hidden Windows" pill). The likely cause: iPadOS restores a leftover scene session that Markie gives no GPUI window. It makes K13, K16 and J2 fail when they land on such a launch. Each passes alone. | lane A area, scene sessions in `gpui-pre-ios` | 2 to 4 h |
+| Fixed by lane L ([ENG-9511](https://gocircular.dev/s/g85j63t)). Now and then a launch showed a black window that never drew: 4 times in about 80 test launches, failing K13, K16 and J2 in full runs. The cause was not a leftover scene. After a kill, iPadOS reports the killed scene session discarded and connects the next launch's scene under the same identifier. When the report came after the connect, gpui_ios closed the new launch window. A connected session is now never closed by a discard, the launch window opens only in a scene on screen, and an extra scene no window claims is destroyed. With the late discard forced: 10 of 10 launches black before, 0 of 10 after, and 0 of 100 in LaunchLTests' L2. See `docs/rust-port/IPAD-SPIKE.md`, "Testing". | scene sessions in `gpui-pre-ios` | Done |
 
 Fixed since, in [ENG-9513](https://gocircular.dev/s/vgbdje6):
 
@@ -348,4 +348,5 @@ Scores: **W** works, **F** fixed by lane J, **G** gap, **D** not on iPad by desi
 - iOS: `cargo check` for `aarch64-apple-ios-sim`, then `scripts/ios-sim.sh run` on "Markie iPad J".
 - UI tests: `scripts/ios-uitest-safe-save.sh` (SafeSaveJTests J0 to J2) and `scripts/ios-uitest-audit.sh` (AuditJTests K01 to K19). Each test passes alone. In the last full runs, 18 of 19 K tests and 2 of 3 J tests passed; K16 and J2 landed on the black-window launch described in the gaps.
 - Every lane's suite in one run (`scripts/ios-uitest-all.sh`, lane I's) on the rebased branch: 45 passed, 22 skipped (lane J's suites skip there unless their own scripts run them, as lane I's Cloud test does), 4 failed. All four (B4, G4, G5, I2) pass or skip as designed when rerun alone on the same build. Their one-run failures were order effects on a simulator that had run hundreds of launches; the black-window launch is one of them.
+- Since lane L ([ENG-9511](https://gocircular.dev/s/g85j63t)): lane J's suites run in `scripts/ios-uitest-all.sh` too, seeded by the same scripts as their own (`ios-seed-audit.sh`, `ios-seed-safe-save.sh`), and the black-window launch is fixed. `ios-uitest-audit.sh` and `ios-uitest-safe-save.sh` still run them alone. Current counts and times are in `docs/rust-port/IPAD-SPIKE.md`, under "Testing".
 - Screenshots: `docs/rust-port/ipad/J-*.png`.

@@ -4,14 +4,19 @@
 //! `MARKIE_IOS_TRACE` set in the app's environment (an XCUITest sets it with
 //! `launchEnvironment`), lines are appended to `gpui-ios-trace.log` in the
 //! app's temporary folder, where `xcrun simctl get_app_container` finds them.
-//! Without it, nothing is written and the cost is one cached check.
+//! A file named `gpui-ios-trace.on` in that folder turns it on for every
+//! launch, for a script that cannot set the environment of each launch.
+//! Without either, nothing is written and the cost is one cached check.
 
 use std::io::Write;
 use std::sync::OnceLock;
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MARKIE_IOS_TRACE").is_some())
+    *ON.get_or_init(|| {
+        std::env::var_os("MARKIE_IOS_TRACE").is_some()
+            || std::env::temp_dir().join("gpui-ios-trace.on").exists()
+    })
 }
 
 pub(crate) fn write(line: std::fmt::Arguments<'_>) {

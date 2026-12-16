@@ -75,7 +75,7 @@ The leftover from lane F, that dragging files between folders inside the app sti
 
 ### The UI suite in one run
 
-The whole iPad UI suite (49 tests: lanes A, B, C, D, E, F, G, I and the spike) now runs in one xcodebuild run with `rust/scripts/ios-uitest-all.sh`, which seeds every lane's files first.
+The whole iPad UI suite (49 tests: lanes A, B, C, D, E, F, G, I and the spike) now runs in one xcodebuild run with `rust/scripts/ios-uitest-all.sh`, which seeds every lane's files first. Since then it has taken in lane H's editor tests, lane J's audit and safe-save suites and lane L's launch tests ([ENG-9511](https://gocircular.dev/s/g85j63t)). The current count, times and how to run it are in `docs/rust-port/IPAD-SPIKE.md`, under "Testing".
 
 The test that failed in one run is G8, dragging selected text out of Markie into another app's drop target (the stand-in for Files). It runs straight after G7, which types "CHARLIE" over "charlie" in `selection.md`. Markie saves that edit, so G8 opened a file that no longer had "charlie" and the drop target received "CHARLIE". Lane G's own script copies the fixtures fresh before each test, which hid it. The fix: `open()` in `SelectionTests.swift` now copies a clean fixture over the old one before each launch, from `tmp/selection-fixtures`, which `ios-uitest-all.sh` seeds. Lane C's and G's own scripts work as before.
 
@@ -318,7 +318,7 @@ Rows of `docs/rust-port/AUDIT-CLOUD.md`.
 - Mac: `cargo build -p markie-app` and `cargo test -p markie-core -p markie-app` pass (markie-rs 403, markie-core 236 and the rest). The only warnings are ones the Mac build already had, plus one more unused UI-test function in the same iOS-only file. Nothing in the Mac build changed: every change is behind `cfg(target_os = "ios")` or `cfg!(target_os = "ios")`, in the iOS-only `gpui_ios` backend, or in the iOS UI tests and scripts.
 - gpui_ios host tests: `cargo test --manifest-path vendor/gpui-pre-ios/Cargo.toml --lib`, 16 passed.
 - iOS: `rust/scripts/ios-sim.sh build` for the simulator, installed on "Markie iPad I".
-- UI tests: the whole suite in one run, `rust/scripts/ios-uitest-all.sh`: 49 passed, 0 failed, 0 skipped, in about 21 minutes, with the exported PDF found in On My iPad (the run before the fixture fix: 48 passed, G8 failed). Lane I's tests alone: `rust/scripts/ios-uitest-library-cloud.sh`.
+- UI tests: the whole suite in one run, `rust/scripts/ios-uitest-all.sh`: 49 passed, 0 failed, 0 skipped, in about 21 minutes, with the exported PDF found in On My iPad (the run before the fixture fix: 48 passed, G8 failed). Lane I's tests alone: `rust/scripts/ios-uitest-library-cloud.sh`. The one-run suite now runs every lane's tests; see `docs/rust-port/IPAD-SPIKE.md`, "Testing", for the current numbers.
 - Cloud: a scratch Markie Cloud server from `server/` on localhost port 19461, with made-up accounts (Alice, Bob, Carol) whose mail goes to `success@simulator.amazonses.com` addresses. A second one on 19465 stood ready, but adding a second server was not driven. No production server and no real account was used.
 
 ## Running lane I's tests
@@ -329,4 +329,4 @@ I_CLOUD=http://localhost:19461 I_EMAIL=<a made-up account> I_PASSWORD=<its passw
   MARKIE_SIM_DEVICE="Markie iPad I" scripts/ios-uitest-library-cloud.sh ../.autoloop/runs/ipad-i/lane-i
 ```
 
-Without `I_CLOUD`, I2 (Cloud sign-in and a shared document) is skipped and the rest run. GPUI draws everything itself, so it has no accessibility tree; the tests assert on Markie's registry database instead (folders, folder items, roots and bookmarks), and on files in the app's container.
+Without `I_CLOUD`, I2 (Cloud sign-in and a shared document) is skipped and the rest run. The same variables work on `scripts/ios-uitest-all.sh`, which runs lane I's tests with every other lane's. GPUI draws everything itself, so it has no accessibility tree; the tests assert on Markie's registry database instead (folders, folder items, roots and bookmarks), and on files in the app's container.

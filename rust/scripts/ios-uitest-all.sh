@@ -4,9 +4,15 @@
 # Screenshots and logs land in $1.
 #   scripts/ios-uitest-all.sh <out-dir>
 # Install the app first (scripts/ios-sim.sh run). Lane H's perf test runs only
-# from scripts/ios-perf-large.sh. Lane I's Cloud test runs
+# from scripts/ios-perf-large.sh, and its two probes only with H_PROBE set
+# (ios-uitest-editors.sh). Lane I's Cloud test runs
 # when I_CLOUD, I_EMAIL and I_PASSWORD name a scratch server and a made-up
 # account on it (see ios-uitest-library-cloud.sh); otherwise it is skipped.
+# Lane J's suites (AuditJTests, SafeSaveJTests) run here too, seeded by the
+# same scripts as ios-uitest-audit.sh and ios-uitest-safe-save.sh. Lane L's
+# LaunchLTests checks every launch draws; L_LAUNCHES sets how many relaunches.
+# Lane O's WordFidelityOTests and lane M's testMWordPixels skip here: only
+# ios-word-fidelity.sh and ios-word-pixels.sh run them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="$1"
@@ -24,6 +30,9 @@ for meta in "$GROUPS_DIR"/*/.com.apple.mobile_container_manager.metadata.plist; 
 done
 [[ -n "$LOCAL" ]] || { echo "the Files app's local storage was not found" >&2; exit 1; }
 DATA="$(xcrun simctl get_app_container "$UDID" com.zvn.markie.rs.ipadspike data)"
+# The tests read the screen in light appearance: LaunchLTests counts a launch
+# as drawn once its screenshot is bright (as ios-word-fidelity.sh also sets).
+xcrun simctl ui "$UDID" appearance light
 
 # The spike's and lane E's documents.
 mkdir -p "$DATA/Documents/Markie" "$DATA/tmp" "$LOCAL/Field notes"
@@ -44,6 +53,11 @@ printf '# Paste an image\n\nThe image goes below this line.\n' > "$DATA/Document
 # Lane I: a folder in On My iPad for Add Folder.
 printf '# Trail log\n\nMade-up notes from a walk, for the Add Folder test.\n' > "$LOCAL/Field notes/Trail log.md"
 printf '# Gear list\n\n- Boots\n- Water\n' > "$LOCAL/Field notes/Gear list.md"
+# Lane J: the audit fixtures, and a large file in On My iPad saved from outside.
+scripts/ios-seed-audit.sh "$DATA"
+OUTSIDE_ORIGINAL="$(scripts/ios-seed-safe-save.sh "$LOCAL")"
+export TEST_RUNNER_J_AUDIT=1 OUTSIDE_DOC="$LOCAL/Lane J/safe-save.md" OUTSIDE_ORIGINAL
+[[ -z "${L_LAUNCHES:-}" ]] || export TEST_RUNNER_L_LAUNCHES="$L_LAUNCHES"
 # Paste from other apps: Allow, for Markie and the test runner (lanes B, C, G).
 for client in com.zvn.markie.rs.ipadspike com.zvn.markie.spike.SpikeUITests.xctrunner; do
   sqlite3 "$SIM/Library/TCC/TCC.db" \

@@ -249,7 +249,9 @@ def paper_crop(shot):
     a = np.asarray(shot.convert("RGB")).astype(np.int16)
     h, w, _ = a.shape
     white = (a == 255).all(axis=2)
-    band = white[h // 3: 2 * h // 3]
+    # The rows the paper covers: a landscape page may end above the screen's middle.
+    top, bottom = longest_run(white.mean(axis=1) > 0.25)
+    band = white[top:bottom] if bottom - top > h // 10 else white[h // 3: 2 * h // 3]
     cols = band.mean(axis=0) > 0.6
     left, right = longest_run(cols)
     if right - left < w // 4:

@@ -321,3 +321,180 @@ fn the_view_holds_still_while_the_rest_of_the_document_is_measured() {
     draw(&mut app, &lazy);
     assert_eq!(on_screen(&lazy), first);
 }
+
+fn open_view_in(app: &mut TestApp, bytes: &[u8], mode: ViewMode) -> Window {
+    let doc = markie_office::rich_document::open_rich_document(Format::Docx, bytes).unwrap();
+    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1180.), px(820.))))), ..Default::default() };
+    app.open_window_with_options(options, move |window, cx| {
+        let mut view = WordView::new(WordEditor::new(doc), window, cx);
+        view.mode = mode;
+        view
+    })
+}
+
+/// What the caret and the paragraphs on screen look like, in window
+/// coordinates, from one view compared with the other.
+fn same_view(all: &Window, lazy: &Window, when: &str) {
+    let caret = |w: &Window| w.read(|v, _| v.caret_window_point());
+    assert_eq!(caret(lazy), caret(all), "the caret, {when}");
+    let view = all.read(|v, _| v.scroll.bounds());
+    let some = painted(lazy);
+    let every: Vec<_> = painted(all).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect();
+    assert!(every.len() > 3, "{when}");
+    for (id, bounds) in every {
+        assert_eq!(some.iter().find(|(i, _)| *i == id).map(|(_, b)| *b), Some(bounds), "{id} {when}");
+    }
+}
+
+/// Far jumps a few frames after opening, while most of the document is
+/// still to be measured: ⌘↓ (and PageDown, which does the same), a heading
+/// in the middle as an Outline click or a Find match puts the caret there,
+/// and ⌘↑. The frame after each reveal, and every frame of measuring after
+/// it, shows the caret and the text where drawing every block does.
+#[::core::prelude::v1::test]
+fn a_far_jump_while_measuring_lands_where_drawing_every_block_does() {
+    // Long enough that four jumps, four frames each, still find most of it unmeasured.
+    let bytes = fixture(200);
+    for mode in [ViewMode::Page, ViewMode::Continuous] {
+        let mut app = test_app();
+        // Opened in the mode: a switch lays out every block (and so measures them all).
+        let mut all = open_view_in(&mut app, &bytes, mode);
+        let mut lazy = open_view_in(&mut app, &bytes, mode);
+        all.update(|v, _, _| v.draw_all = true);
+        draw(&mut app, &all);
+        draw(&mut app, &lazy);
+        let unmeasured = |w: &Window| w.read(|v, _| v.sheet.slots.iter().filter(|s| s.height.is_none()).count());
+        let heading = lazy.read(|v, _| {
+            let headings: Vec<String> = v.editor.rich().paragraphs.iter().filter(|p| crate::layout::is_heading(p)).map(|p| p.id.clone()).collect();
+            headings[headings.len() / 2].clone()
+        });
+        for jump in ["end", "heading", "start", "end"] {
+            assert!(unmeasured(&lazy) > 2 * crate::sheet::MEASURE_PER_FRAME, "{mode:?}: the jump to the {jump} comes while measuring ({} left)", unmeasured(&lazy));
+            for window in [&mut all, &mut lazy] {
+                let heading = heading.clone();
+                window.update(|v, window, cx| {
+                    match jump {
+                        "end" => v.editor.move_to_document_edge(true, false),
+                        "start" => v.editor.move_to_document_edge(false, false),
+                        _ => v.editor.set_caret(TextPosition { paragraph_id: heading, offset: 0 }, false),
+                    }
+                    v.edited(window, cx);
+                });
+                // The frame that reveals the caret, then the one that shows it.
+                draw(&mut app, window);
+                draw(&mut app, window);
+            }
+            same_view(&all, &lazy, &format!("{mode:?}: the frame after the jump to the {jump}"));
+            for frame in 0..2 {
+                draw(&mut app, &all);
+                draw(&mut app, &lazy);
+                same_view(&all, &lazy, &format!("{mode:?}: frame {frame} after the jump to the {jump}"));
+            }
+        }
+        settle(&mut app, &mut all);
+        settle(&mut app, &mut lazy);
+        same_view(&all, &lazy, &format!("{mode:?}: settled"));
+        // The scroll took a shift a frame while measuring: at 130,000 px an
+        // f32 step is 0.008 px, so it may differ by that, below a pixel.
+        let ((max, offset), (all_max, all_offset)) = (extent(&lazy), extent(&all));
+        assert_eq!(max, all_max, "{mode:?}: settled, the sheet is as tall");
+        assert!((offset.y - all_offset.y).abs() < px(0.05), "{mode:?}: settled at {offset:?}, {all_offset:?}");
+    }
+}
+
+/// A paper or orientation change in Page view, with the view in the middle
+/// of a long document: the very next frame lays the sheet out at the new
+/// width, and every frame of measuring after it matches drawing every block.
+#[::core::prelude::v1::test]
+fn a_paper_change_lands_where_drawing_every_block_does() {
+    let mut app = test_app();
+    let mut all = editable(&mut app, 400);
+    let mut lazy = editable(&mut app, 400);
+    all.update(|v, _, _| v.draw_all = true);
+    settle(&mut app, &mut all);
+    settle(&mut app, &mut lazy);
+    let max = f32::from(extent(&all).0);
+    for window in [&mut all, &mut lazy] {
+        scroll(&mut app, window, max * 0.5);
+        // The caret on screen, as after a click in the text.
+        window.update(|v, _, _| {
+            let view = v.scroll.bounds();
+            let at = point(view.left() + view.size.width * 0.5, view.top() + view.size.height * 0.4);
+            let hit = v.hit(at).expect("text under the click");
+            v.editor.set_caret(hit, false);
+        });
+        draw(&mut app, window);
+    }
+    same_view(&all, &lazy, "before the change");
+    for command in ["layout-landscape", "layout-legal", "layout-portrait", "layout-a4"] {
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| v.command(command, window, cx));
+            draw(&mut app, window);
+        }
+        same_view(&all, &lazy, &format!("the frame after {command}"));
+        for frame in 0..3 {
+            draw(&mut app, &all);
+            draw(&mut app, &lazy);
+            same_view(&all, &lazy, &format!("frame {frame} after {command}"));
+        }
+    }
+    settle(&mut app, &mut all);
+    settle(&mut app, &mut lazy);
+    same_view(&all, &lazy, "settled");
+    assert_eq!(extent(&lazy), extent(&all), "settled");
+}
+
+
+/// In Continuous view the column is 960 px at most. Opening the tool panel
+/// or the outline beside a column at that cap moves nothing, so the frame
+/// lays out only what is near the view; in a narrower window, where the
+/// column does narrow, the frame lays out everything above the view again.
+/// Either way the view shows what drawing every block shows.
+#[::core::prelude::v1::test]
+fn a_panel_beside_the_continuous_column_relays_out_only_when_the_column_narrows() {
+    let bytes = fixture(40);
+    for (width, narrows) in [(1600.0, false), (1180.0, true)] {
+        let mut app = test_app();
+        let mut all = open_view(&mut app, &bytes, size(px(width), px(820.)));
+        let mut lazy = open_view(&mut app, &bytes, size(px(width), px(820.)));
+        for (window, every) in [(&mut all, true), (&mut lazy, false)] {
+            window.update(|v, _, _| {
+                v.draw_all = every;
+                v.mode = ViewMode::Continuous;
+            });
+        }
+        settle(&mut app, &mut all);
+        settle(&mut app, &mut lazy);
+        let max = f32::from(extent(&all).0);
+        scroll(&mut app, &mut all, max * 0.9);
+        scroll(&mut app, &mut lazy, max * 0.9);
+        let total = lazy.read(|v, _| v.sheet.slots.len());
+        for (what, panel) in [("the tool panel", 0), ("the outline", 1), ("both closed", 2)] {
+            for window in [&mut all, &mut lazy] {
+                window.update(|v, window, cx| {
+                    v.most_drawn = 0;
+                    match panel {
+                        0 => v.open_tool(crate::editor::Tool::Find, window, cx),
+                        1 => v.outline = true,
+                        _ => {
+                            v.tool = None;
+                            v.outline = false;
+                        }
+                    }
+                    cx.notify();
+                });
+                draw(&mut app, window);
+            }
+            same_view(&all, &lazy, &format!("{width} px wide, the frame after {what}"));
+            let drawn = lazy.read(|v, _| v.most_drawn);
+            if narrows {
+                assert_eq!(drawn, total, "{width} px: {what} changes the column's width, so every block is laid out again");
+            } else {
+                assert!(drawn * 4 < total, "{width} px: {what} leaves the column at its cap: {drawn} of {total} blocks laid out");
+            }
+            draw(&mut app, &all);
+            draw(&mut app, &lazy);
+            same_view(&all, &lazy, &format!("{width} px wide, the next frame after {what}"));
+        }
+    }
+}

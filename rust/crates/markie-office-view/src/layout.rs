@@ -443,6 +443,7 @@ mod tests {
             images: vec![],
             hyperlinks: vec![],
             page_breaks: vec![],
+            notes: vec![],
             metadata: Default::default(),
             diagnostics: vec![],
             can_edit: true,

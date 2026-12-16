@@ -119,6 +119,9 @@ impl WordView {
     pub(super) fn word_table(&self, table: &Table, colors: &PageColors) -> AnyElement {
         let zoom = self.zoom;
         let doc = self.editor.rich();
+        // Page view: a header's cells are drawn from the header (view_page.rs), and rows report where pages may break.
+        let story = self.story.borrow().clone();
+        let probe = self.take_row_probe();
         let display = &table.display;
         let grid = &display.grid_points;
         let total: f64 = grid.iter().sum();
@@ -154,7 +157,7 @@ impl WordView {
             })
             .children(rows.iter().enumerate().map(|(r, row)| {
                 let row_end = row.last().map_or(0, |(s, n, _)| s + n);
-                h_flex().w_full().items_stretch().children(row.iter().map(|&(start, span, cell)| {
+                h_flex().w_full().items_stretch().relative().children(probe.as_ref().map(super::page::row_probe)).children(row.iter().map(|&(start, span, cell)| {
                     let own = &cell.display;
                     let fraction = (grid[start..(start + span).min(grid.len())].iter().sum::<f64>() / total) as f32;
                     let above = r.checked_sub(1).and_then(|a| cell_at(a, start)).and_then(|c| c.display.borders.bottom.as_ref());
@@ -171,7 +174,7 @@ impl WordView {
                     let paragraphs: Vec<AnyElement> = cell
                         .paragraph_ids
                         .iter()
-                        .filter_map(|id| doc.paragraph(id))
+                        .filter_map(|id| doc.paragraph(id).or_else(|| story.as_ref().and_then(|s| s.get(id))))
                         .map(|p| {
                             let element = self.paragraph_element(p, colors, previous);
                             previous = self.after_px(p);

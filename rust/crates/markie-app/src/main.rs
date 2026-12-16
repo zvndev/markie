@@ -407,13 +407,7 @@ fn main() {
             // The nightly only: the launch check, the one every few hours
             // and App › Check for Updates…. A no-op in every other build.
             updates::start(window_handle, cx);
-            cx.on_action(move |_: &logs::RevealCrashLog, cx| {
-                let _ = window_handle.update(cx, |_, window, cx| logs::reveal_crash_log(window, cx));
-            });
-            #[cfg(target_os = "macos")]
-            cx.on_action(move |_: &logs::RevealNativeCrashReport, cx| {
-                let _ = window_handle.update(cx, |_, window, cx| logs::reveal_native_crash_report(window, cx));
-            });
+            logs::bind_reveal_actions(window_handle, cx);
             workspace::account::handle_open_urls(open_urls::hand_back_links(&launch_links), cx);
             for link in open_urls::deep_links(&launch_links) {
                 deeplinks::deliver(link, window_handle, workspace.clone(), cx);

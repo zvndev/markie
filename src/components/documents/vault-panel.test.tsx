@@ -340,7 +340,9 @@ describe("vault page with environment keys", () => {
     expect(await screen.findByRole("heading", { name: "Vault" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Close vault" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Lock vault" })).toBeNull();
-    fireEvent.change(screen.getByLabelText("Vault passphrase"), { target: { value: secret } });
+    // The heading is drawn while storage is still being checked; the form to
+    // create a vault comes a render later, once that check is back.
+    fireEvent.change(await screen.findByLabelText("Vault passphrase"), { target: { value: secret } });
     fireEvent.change(screen.getByLabelText("Confirm passphrase"), { target: { value: secret } });
     fireEvent.click(screen.getByRole("button", { name: "Create encrypted vault" }));
     await screen.findByRole("button", { name: "New environment keys" });

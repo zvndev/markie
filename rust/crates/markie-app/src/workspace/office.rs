@@ -3,6 +3,11 @@
 //!
 //! Save writes the engine's export, which is the original file's bytes when
 //! nothing changed. Read-only documents are never written.
+//!
+//! Every read of a file's bytes goes through `read_guarded`: a damaged file
+//! that makes a reader panic shows "Markie couldn’t open this file" in its
+//! place (`render_open_failure`), the panic goes to the crash log, and every
+//! other document and window carries on (ENG-9541).
 
 use markie_editor::touch::TouchFit;
 use std::path::{Path, PathBuf};
@@ -12,9 +17,10 @@ use gpui_kit::component::{ActiveTheme, Sizable as _, WindowExt as _, h_flex, v_f
 use gpui_kit::*;
 
 use markie_core::formats::FormatKind;
+use markie_office::error::{ErrorKind, OfficeError};
 use markie_office::legacy_doc::{DocImportOptions, extract_legacy_doc_text_off_thread};
 use markie_office::model::Format;
-use markie_office::rich_document::{create_rich_document, open_rich_document};
+use markie_office::rich_document::{OfficeDocument, create_rich_document, open_rich_document};
 use markie_office_view::editor::WordEditor;
 use markie_office_view::{WordView, WordViewEvent};
 
@@ -98,15 +104,21 @@ impl Workspace {
 
     fn resume_untitled_office(&mut self, key: PathBuf, format: FormatKind, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = engine_format(format) else { return };
-        let document = match open_rich_document(engine, bytes) {
-            Ok(document) => document,
-            Err(error) => return window.push_notification(error.message, cx),
+        // Fonts the reader cannot take out leave the document to open without
+        // them, as `open` does.
+        let read = read_document(format, engine, bytes).map(|document| (document, read_fonts_or_none(format, bytes)));
+        let (document, fonts) = match read {
+            Ok(read) => read,
+            Err(failure) => {
+                log_reader_crash(&failure);
+                return window.push_notification(failure.notice(), cx);
+            }
         };
         self.invalidate_import();
         self.settle(window, cx);
         self.leave_page_for_document();
         self.document_failure = None;
-        let embedded = load_embedded_fonts(format, bytes, cx);
+        let embedded = load_embedded_fonts(fonts, cx);
         let (view, subscription) = view_for(WordEditor::new(document), window, cx);
         view.update(cx, |v, _| v.embedded_fonts = embedded);
         let office = OfficeDoc { view, source: Source::Rich, _subscription: subscription };
@@ -210,12 +222,7 @@ fn doc_text(raw: &str) -> String {
 /// written to disk. Saving keeps them in the file exactly as they arrived.
 /// Returns the family names the document's runs use, lower case, with the
 /// private name of each.
-fn load_embedded_fonts(format: FormatKind, bytes: &[u8], cx: &App) -> std::collections::HashMap<String, String> {
-    if format != FormatKind::Docx {
-        return Default::default();
-    }
-    let fonts = markie_office::docx::fonts::docx_embedded_fonts(bytes);
-    let (data, names) = markie_office::docx::fonts::aliased_embedded_fonts(&fonts);
+fn load_embedded_fonts((data, names): EmbeddedFonts, cx: &App) -> std::collections::HashMap<String, String> {
     if data.is_empty() {
         return Default::default();
     }
@@ -225,6 +232,193 @@ fn load_embedded_fonts(format: FormatKind, bytes: &[u8], cx: &App) -> std::colle
         return Default::default();
     }
     names.into_iter().map(|(family, alias)| (family.trim().to_lowercase(), alias)).collect()
+}
+
+/// A Word file's embedded font files under their private names, and the
+/// family each name stands for.
+type EmbeddedFonts = (Vec<Vec<u8>>, Vec<(String, String)>);
+
+/// The embedded fonts a DOCX carries, taken out behind the reader guard.
+/// Other formats carry none.
+fn read_fonts(format: FormatKind, bytes: &[u8]) -> Result<EmbeddedFonts, OpenFailure> {
+    if format != FormatKind::Docx {
+        return Ok(Default::default());
+    }
+    read_guarded(format, || {
+        let fonts = markie_office::docx::fonts::docx_embedded_fonts(bytes);
+        Ok(markie_office::docx::fonts::aliased_embedded_fonts(&fonts))
+    })
+}
+
+/// The embedded fonts, or none when the reader fails on them: a font table
+/// it cannot read must not keep a readable document from opening. A panic
+/// still goes to the crash log.
+fn read_fonts_or_none(format: FormatKind, bytes: &[u8]) -> EmbeddedFonts {
+    read_fonts(format, bytes).inspect_err(log_reader_crash).unwrap_or_default()
+}
+
+/// Why an Office file did not open. Its page says so in place of the
+/// document (`render_open_failure`), and Markie stays up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OpenFailure {
+    /// A plain sentence: what went wrong.
+    pub reason: String,
+    /// The reader's own words when it turned the file down, shown smaller
+    /// under the reason.
+    pub detail: Option<String>,
+    /// The reader panicked: what the crash log keeps (message, place and
+    /// backtrace). None when the reader turned the file down by itself.
+    pub crash: Option<String>,
+}
+
+/// The crash log's kind for a reader that panicked on a file.
+const READER_CRASH: &str = "office-reader";
+
+/// "a Word document", for the sentences below.
+fn kind_name(format: FormatKind) -> &'static str {
+    match format {
+        FormatKind::Docx => "a Word document",
+        FormatKind::Doc => "a Word 97 document",
+        FormatKind::Rtf => "an RTF document",
+        FormatKind::Odt => "an OpenDocument text file",
+        _ => "an Office document",
+    }
+}
+
+impl OpenFailure {
+    fn unreadable(error: &std::io::Error) -> Self {
+        Self { reason: "Markie could not read the file from the disk.".into(), detail: Some(error.to_string()), crash: None }
+    }
+
+    fn unsupported() -> Self {
+        Self { reason: "This format is not handled by the Office engine.".into(), detail: None, crash: None }
+    }
+
+    /// The reader turned the file down with an error of its own.
+    fn refused(format: FormatKind, error: &OfficeError) -> Self {
+        let reason = if error.code.ends_with("-limit") {
+            "The file is larger or more complex than Markie can open.".to_string()
+        } else if matches!(error.kind, ErrorKind::Zip | ErrorKind::Xml) {
+            format!("The file looks damaged, or it is not really {}.", kind_name(format))
+        } else {
+            "Markie could not make sense of what is inside the file.".to_string()
+        };
+        Self { reason, detail: Some(error.message.clone()), crash: None }
+    }
+
+    /// The reader panicked. `report` is the guard's: the panic's message,
+    /// then its place and backtrace when the app's panic hook is in.
+    fn panicked(format: FormatKind, report: String) -> Self {
+        Self {
+            reason: "Markie ran into a problem while reading this file. It may be damaged.".into(),
+            detail: None,
+            crash: Some(format!("{} reader panicked: {report}", format.label())),
+        }
+    }
+
+    /// One line for a notification, where there is no page to show it on:
+    /// the reader's words as before, or the reason.
+    pub fn notice(&self) -> String {
+        match (&self.crash, &self.detail) {
+            (Some(_), _) => format!("{} The details were saved to Markie’s crash log.", self.reason),
+            (None, Some(detail)) => detail.clone(),
+            (None, None) => self.reason.clone(),
+        }
+    }
+}
+
+/// Run an Office reader so that a panic inside it, on a damaged or hostile
+/// file, comes back as an `OpenFailure` instead of ending Markie and every
+/// window with it. The reader only reads bytes: nothing of GPUI's is held
+/// while it runs, so nothing is left half-changed when it stops.
+pub(super) fn read_guarded<T>(format: FormatKind, read: impl FnOnce() -> Result<T, OfficeError>) -> Result<T, OpenFailure> {
+    match markie_core::render_boundary::project(read) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(OpenFailure::refused(format, &error)),
+        Err(report) => Err(OpenFailure::panicked(format, report)),
+    }
+}
+
+/// A DOCX, RTF or ODT file's document, read behind the guard.
+pub(super) fn read_document(format: FormatKind, engine: Format, bytes: &[u8]) -> Result<OfficeDocument, OpenFailure> {
+    read_guarded(format, || {
+        reader_probe();
+        open_rich_document(engine, bytes)
+    })
+}
+
+/// A reader that panicked goes to the crash log (Help › Reveal Crash Log)
+/// and becomes a report unless reports are off. A file the reader turned
+/// down by itself is not a crash.
+pub(super) fn log_reader_crash(failure: &OpenFailure) {
+    if let Some(report) = &failure.crash {
+        crate::logs::log_crash(READER_CRASH, report);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: reads on this thread panic inside the reader while it is set.
+    static TEST_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Debug and scene builds only: with a scratch `MARKIE_RS_DATA_DIR`,
+/// `MARKIE_RS_OFFICE_READER_PROBE` makes the reader panic on every Word, RTF
+/// or ODT file, to see the guard at work in the real app.
+fn reader_probe() {
+    #[cfg(test)]
+    if TEST_PROBE.with(std::cell::Cell::get) {
+        panic!("Office reader probe");
+    }
+    #[cfg(any(debug_assertions, feature = "scene"))]
+    if std::env::var_os("MARKIE_RS_DATA_DIR").is_some() && std::env::var_os("MARKIE_RS_OFFICE_READER_PROBE").is_some() {
+        panic!("Office reader probe");
+    }
+}
+
+/// The page of an Office file Markie could not open: what happened, to
+/// which file and why, in place of the document. The file is never written.
+pub(super) fn render_open_failure(path: &Path, failure: &OpenFailure, cx: &mut Context<Workspace>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let muted = theme.muted_foreground;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (retry, system) = (path.to_path_buf(), path.to_path_buf());
+    v_flex()
+        .id("office-open-failure")
+        .size_full()
+        .justify_center()
+        .items_center()
+        .p_8()
+        .bg(theme.background)
+        .child(
+            v_flex()
+                .w_full()
+                .max_w(px(560.))
+                .gap_3()
+                .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("Markie couldn’t open this file"))
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(name))
+                .child(div().text_sm().child(failure.reason.clone()))
+                .children(failure.detail.clone().map(|detail| div().text_xs().text_color(muted).child(detail)))
+                .child(div().text_sm().text_color(muted).child("Nothing in the file was changed."))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .pt_1()
+                        .child(Button::new("open-failure-retry").outline().small().label("Try again").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                // As Reload after a render failure: the place
+                                // being left is this page, not a document.
+                                this.doc = None;
+                                this.open_path(&retry, window, cx);
+                            },
+                        )))
+                        .child(Button::new("open-system").outline().small().label("Open in default app").on_click(move |_, _, cx| cx.open_with_system(&system))),
+                )
+                .when(failure.crash.is_some(), |page| {
+                    page.child(div().text_xs().text_color(muted).child("The details were saved to Markie’s local crash log (Help → Reveal Crash Log)."))
+                }),
+        )
+        .into_any_element()
 }
 
 fn view_for(editor: WordEditor, window: &mut Window, cx: &mut Context<Workspace>) -> (Entity<WordView>, Subscription) {
@@ -252,20 +446,23 @@ fn view_for(editor: WordEditor, window: &mut Window, cx: &mut Context<Workspace>
     (view, subscription)
 }
 
-/// Open an Office file. An error leaves the caller's placeholder in place.
-pub(super) fn open(path: &Path, format: FormatKind, window: &mut Window, cx: &mut Context<Workspace>) -> Result<OfficeDoc, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Markie could not read this file: {e}"))?;
+/// Open an Office file. A failure, a reader panic included, comes back for
+/// the caller to show in the document's place; a panic is already in the
+/// crash log.
+pub(super) fn open(path: &Path, format: FormatKind, window: &mut Window, cx: &mut Context<Workspace>) -> Result<OfficeDoc, OpenFailure> {
+    let bytes = std::fs::read(path).map_err(|e| OpenFailure::unreadable(&e))?;
     if let Some(engine) = engine_format(format) {
-        let document = open_rich_document(engine, &bytes).map_err(|e| format!("This document could not be opened. {}", e.message))?;
-        let embedded = load_embedded_fonts(format, &bytes, cx);
+        let document = read_document(format, engine, &bytes).inspect_err(log_reader_crash)?;
+        let fonts = read_fonts_or_none(format, &bytes);
+        let embedded = load_embedded_fonts(fonts, cx);
         let (view, subscription) = view_for(WordEditor::new(document), window, cx);
         view.update(cx, |v, _| v.embedded_fonts = embedded);
         return Ok(OfficeDoc { view, source: Source::Rich, _subscription: subscription });
     }
     if format != FormatKind::Doc {
-        return Err("This format is not handled by the Office engine.".into());
+        return Err(OpenFailure::unsupported());
     }
-    let placeholder = create_rich_document(Format::Docx, "Reading the Word 97 document…").map_err(|e| e.message)?;
+    let placeholder = create_rich_document(Format::Docx, "Reading the Word 97 document…").map_err(|e| OpenFailure::refused(format, &e))?;
     let mut editor = WordEditor::new(placeholder);
     editor.host_read_only = true;
     let (view, subscription) = view_for(editor, window, cx);
@@ -448,7 +645,15 @@ impl Workspace {
     /// The words of an office revision, for the read-only preview.
     pub(super) fn office_version_text(&self, path: &Path, format: FormatKind, stamp: &str) -> Option<String> {
         let bytes = self.recovery.read(path, stamp.parse().ok()?)?;
-        Some(markie_core::doc_text::text_from_bytes(&bytes, format).unwrap_or_default())
+        // The same guard as opening: the first revision is the opened file's
+        // own bytes, and this simpler reader must not take Markie down on them.
+        match markie_core::render_boundary::project(|| markie_core::doc_text::text_from_bytes(&bytes, format)) {
+            Ok(text) => Some(text.unwrap_or_default()),
+            Err(report) => {
+                log_reader_crash(&OpenFailure::panicked(format, report));
+                None
+            }
+        }
     }
 
     /// Restore a recovery revision, as Electron does: it becomes the newest
@@ -463,9 +668,12 @@ impl Workspace {
             Err(e) => return window.push_notification(e.to_string(), cx),
         };
         let Some(engine) = engine_format(format) else { return };
-        let document = match open_rich_document(engine, &bytes) {
+        let document = match read_document(format, engine, &bytes) {
             Ok(d) => d,
-            Err(e) => return window.push_notification(format!("This revision could not be opened. {}", e.message), cx),
+            Err(failure) => {
+                log_reader_crash(&failure);
+                return window.push_notification(format!("This revision could not be opened. {}", failure.notice()), cx);
+            }
         };
         if let Some(OpenDoc { kind: DocKind::Office(office), .. }) = &self.doc {
             office.view.update(cx, |view, cx| {
@@ -666,6 +874,212 @@ pub(super) fn render(office: &OfficeDoc, untitled: bool, format: FormatKind, zoo
     v_flex().size_full().children(banner).child(div().flex_1().min_h_0().child(office.view.clone())).children(status).into_any_element()
 }
 
+/// Damaged Office files fail safely (ENG-9541). Every file here is made up
+/// in the test from synthetic words, never taken from a real document.
+#[cfg(test)]
+mod open_failure_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use markie_office::rich_document::export_rich_document;
+    use markie_office::zip::{DEFAULT_ZIP_LIMITS, ZipEntry, read_zip, write_zip};
+
+    const WORDS: &str = "Synthetic heading\nA made-up paragraph about nothing in particular.\nA third line, 42.";
+
+    fn good(format: Format) -> Vec<u8> {
+        export_rich_document(&create_rich_document(format, WORDS).unwrap()).unwrap()
+    }
+
+    fn package(parts: &[(&str, &str)]) -> Vec<u8> {
+        let entries: Vec<ZipEntry> = parts.iter().map(|(name, data)| ZipEntry::new(*name, data.as_bytes())).collect();
+        write_zip(&entries, DEFAULT_ZIP_LIMITS).unwrap()
+    }
+
+    /// The same package with one part's bytes swapped, its checksums right.
+    fn with_part(package: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
+        let mut entries = read_zip(package, DEFAULT_ZIP_LIMITS).unwrap();
+        entries.iter_mut().find(|e| e.name == name).unwrap_or_else(|| panic!("no {name}")).data = data.to_vec();
+        write_zip(&entries, DEFAULT_ZIP_LIMITS).unwrap()
+    }
+
+    fn read(format: FormatKind, bytes: &[u8]) -> Result<OfficeDocument, OpenFailure> {
+        read_document(format, engine_format(format).unwrap(), bytes)
+    }
+
+    fn probed<T>(work: impl FnOnce() -> T) -> T {
+        TEST_PROBE.with(|p| p.set(true));
+        let out = work();
+        TEST_PROBE.with(|p| p.set(false));
+        out
+    }
+
+    #[test]
+    fn damaged_word_rtf_and_odt_files_say_why_instead_of_opening() {
+        let docx = good(Format::Docx);
+        let odt = good(Format::Odt);
+        let cases: Vec<(&str, FormatKind, Vec<u8>)> = vec![
+            ("an empty .docx", FormatKind::Docx, Vec::new()),
+            ("words in a .docx", FormatKind::Docx, b"Synthetic words, not a Word package.".to_vec()),
+            ("a .docx cut in half", FormatKind::Docx, docx[..docx.len() / 2].to_vec()),
+            ("a .docx with broken XML", FormatKind::Docx, with_part(&docx, "word/document.xml", b"<w:document><w:body><w:p>")),
+            ("a PowerPoint package named .docx", FormatKind::Docx, package(&[("[Content_Types].xml", "<Types/>"), ("ppt/presentation.xml", "<p:presentation/>")])),
+            ("an Excel package named .docx", FormatKind::Docx, package(&[("[Content_Types].xml", "<Types/>"), ("xl/workbook.xml", "<workbook/>")])),
+            ("an unclosed .rtf", FormatKind::Rtf, b"{\\rtf1\\ansi Synthetic words never closed".to_vec()),
+            ("words in a .rtf", FormatKind::Rtf, b"Synthetic words, not RTF.".to_vec()),
+            ("an .odt cut in half", FormatKind::Odt, odt[..odt.len() / 2].to_vec()),
+            ("words in an .odt", FormatKind::Odt, b"Synthetic words, not an OpenDocument package.".to_vec()),
+        ];
+        for (what, format, bytes) in cases {
+            let failure = read(format, &bytes).expect_err(what);
+            assert!(failure.crash.is_none(), "{what}: the reader turned it down, it did not crash: {failure:?}");
+            assert!(!failure.reason.is_empty(), "{what}");
+            let detail = failure.detail.clone().unwrap_or_else(|| panic!("{what}: the reader's own words are kept"));
+            // A notification, where there is no page, says what it said before.
+            assert_eq!(failure.notice(), detail, "{what}");
+        }
+        let broken = read(FormatKind::Docx, b"Synthetic words").unwrap_err();
+        assert_eq!(broken.reason, "The file looks damaged, or it is not really a Word document.");
+    }
+
+    #[test]
+    fn a_panic_inside_the_reader_becomes_the_failure_page_and_markie_carries_on() {
+        let docx = good(Format::Docx);
+        let failure = probed(|| read(FormatKind::Docx, &docx)).expect_err("the reader panicked");
+        assert_eq!(failure.reason, "Markie ran into a problem while reading this file. It may be damaged.");
+        assert_eq!(failure.detail, None);
+        let report = failure.crash.clone().expect("the panic is kept for the crash log");
+        assert!(report.starts_with("Word reader panicked: Office reader probe"), "{report}");
+        assert!(failure.notice().ends_with("The details were saved to Markie’s crash log."), "{}", failure.notice());
+        // RTF and ODT are behind the same guard.
+        for format in [FormatKind::Rtf, FormatKind::Odt] {
+            let bytes = good(engine_format(format).unwrap());
+            let failure = probed(|| read(format, &bytes)).expect_err("the reader panicked");
+            assert!(failure.crash.unwrap().starts_with(&format!("{} reader panicked", format.label())));
+        }
+        // The next file opens as if nothing happened.
+        let reopened = read(FormatKind::Docx, &docx).expect("a good file still opens");
+        assert!(reopened.text.contains("made-up paragraph"));
+    }
+
+    #[test]
+    fn a_reader_panic_is_written_to_the_crash_log() {
+        let docx = good(Format::Docx);
+        let failure = probed(|| read(FormatKind::Docx, &docx)).unwrap_err();
+        // `log_reader_crash` writes to Markie's own crash log; a scratch one
+        // here, so the test never touches the real data folder.
+        let dir = tempfile::tempdir().unwrap();
+        let log = crate::logs::CrashLog::new(dir.path());
+        assert!(log.log(READER_CRASH, failure.crash.as_deref().unwrap()));
+        let written = log.read();
+        assert!(written.contains("] office-reader Word reader panicked: Office reader probe"), "{written}");
+        // A file the reader turned down is not a crash: nothing to log.
+        assert!(read(FormatKind::Docx, b"Synthetic words").unwrap_err().crash.is_none());
+    }
+
+    #[test]
+    fn a_panic_of_any_kind_is_caught_not_only_the_probe() {
+        let failure = read_guarded(FormatKind::Odt, || -> Result<(), OfficeError> {
+            let parts: Vec<u8> = Vec::new();
+            // What a reader bug looks like: an index past the end.
+            let _ = parts[parts.len() + 1];
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(failure.crash.unwrap().starts_with("OpenDocument reader panicked: index out of bounds"));
+    }
+
+    #[test]
+    fn excel_and_powerpoint_files_never_reach_a_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = package(&[("[Content_Types].xml", "<Types/>"), ("xl/workbook.xml", "<workbook><never-closed>")]);
+        for name in ["Synthetic budget.xlsx", "Synthetic deck.pptx", "Synthetic sheet.xls", "Synthetic slides.ppt", "Synthetic sheet.ods", "Synthetic slides.odp"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &zip[..zip.len() / 2]).unwrap();
+            let format = markie_core::formats::classify(name);
+            assert_eq!(format, FormatKind::Unsupported, "{name}");
+            assert!(engine_format(format).is_none(), "{name}");
+            assert!(matches!(markie_core::document::open(&path), Err(markie_core::document::OpenError::Unsupported)), "{name}");
+        }
+    }
+
+    #[test]
+    fn good_files_open_exactly_as_before() {
+        for format in [Format::Docx, Format::Rtf, Format::Odt] {
+            let bytes = good(format);
+            let kind = match format {
+                Format::Docx => FormatKind::Docx,
+                Format::Rtf => FormatKind::Rtf,
+                Format::Odt => FormatKind::Odt,
+            };
+            let guarded = read(kind, &bytes).expect("a good file opens");
+            let direct = open_rich_document(format, &bytes).unwrap();
+            assert_eq!(guarded.text, direct.text);
+            assert_eq!(export_rich_document(&guarded).unwrap(), export_rich_document(&direct).unwrap());
+            assert_eq!(read_fonts(kind, &bytes).unwrap(), EmbeddedFonts::default());
+        }
+    }
+
+    /// Thousands of damaged copies of good files, made from a fixed seed:
+    /// whatever a reader does with them, the guard hands back a document or
+    /// a failure. Nothing unwinds past it.
+    #[test]
+    fn damaged_copies_never_take_markie_down() {
+        let mut seed = 0x9541_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let docx = good(Format::Docx);
+        let odt = good(Format::Odt);
+        let rtf = good(Format::Rtf);
+        let part = |package: &[u8], name: &str| read_zip(package, DEFAULT_ZIP_LIMITS).unwrap().into_iter().find(|e| e.name == name).unwrap().data;
+        let targets = [
+            (FormatKind::Docx, Some("word/document.xml"), docx.clone(), part(&docx, "word/document.xml")),
+            (FormatKind::Docx, None, docx.clone(), docx.clone()),
+            (FormatKind::Odt, Some("content.xml"), odt.clone(), part(&odt, "content.xml")),
+            (FormatKind::Rtf, None, rtf.clone(), rtf.clone()),
+        ];
+        let (mut opened, mut refused, mut crashed) = (0, 0, 0);
+        for (format, inner, package, original) in &targets {
+            for _ in 0..1000 {
+                let mut bytes = original.clone();
+                match next() % 4 {
+                    0 => {
+                        for _ in 0..1 + next() % 8 {
+                            let at = (next() as usize) % bytes.len();
+                            bytes[at] = next() as u8;
+                        }
+                    }
+                    1 => bytes.truncate((next() as usize) % bytes.len()),
+                    2 => {
+                        let at = (next() as usize) % bytes.len();
+                        let len = ((next() as usize) % 64).min(bytes.len() - at);
+                        bytes.drain(at..at + len);
+                    }
+                    _ => {
+                        let at = (next() as usize) % bytes.len();
+                        const NOISE: &[u8] = b"<>/=\"{}\\ :w0x";
+                        let insert: Vec<u8> = (0..1 + next() % 16).map(|_| NOISE[(next() as usize) % NOISE.len()]).collect();
+                        bytes.splice(at..at, insert);
+                    }
+                }
+                let file = match inner {
+                    Some(name) => with_part(package, name, &bytes),
+                    None => bytes,
+                };
+                match read(*format, &file) {
+                    Ok(_) => opened += 1,
+                    Err(OpenFailure { crash: None, .. }) => refused += 1,
+                    Err(OpenFailure { crash: Some(_), .. }) => crashed += 1,
+                }
+            }
+        }
+        eprintln!("damaged copies: {opened} opened, {refused} turned down, {crashed} reader panics caught");
+        assert_eq!(opened + refused + crashed, 4000);
+    }
+}
+
 #[cfg(test)]
 mod status_tests {
     use super::*;
@@ -687,6 +1101,13 @@ mod status_tests {
         assert_eq!(word_summary("a\tb c", FormatKind::Odt), "3 words · ODT");
         let long = "x".repeat(1024 * 1024 + 1);
         assert_eq!(word_summary(&long, FormatKind::Docx), "1 words · DOCX · First 1M characters searchable");
+    }
+
+    #[test]
+    fn unreadable_fonts_leave_the_document_to_open_without_them() {
+        for bytes in [&b"not a zip"[..], &b"PK\x03\x04 truncated"[..], &[][..]] {
+            assert_eq!(read_fonts_or_none(FormatKind::Docx, bytes), EmbeddedFonts::default());
+        }
     }
 }
 

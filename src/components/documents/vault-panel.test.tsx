@@ -60,6 +60,15 @@ async function unlock() {
   await screen.findByRole("button", { name: "New private note" });
 }
 
+// "Encrypted saved copy" shows the moment the bytes are stored, while the save
+// is still running: the item list has not been read back yet and every control
+// in the panel is still disabled. A test that goes on to use the list or a
+// button waits for the save to finish, or its click lands on nothing.
+async function saved() {
+  await screen.findByText("Encrypted saved copy");
+  await waitFor(() => expect(screen.getByRole("button", { name: "New private note" })).toBeEnabled());
+}
+
 describe("usable isolated encrypted vault panel", () => {
   it("creates, edits, durably saves, locks, reopens and searches without plaintext storage", async () => {
     const storage = new TestStorage();
@@ -331,7 +340,9 @@ describe("vault page with environment keys", () => {
     expect(await screen.findByRole("heading", { name: "Vault" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Close vault" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Lock vault" })).toBeNull();
-    fireEvent.change(screen.getByLabelText("Vault passphrase"), { target: { value: secret } });
+    // The heading is drawn while storage is still being checked; the form to
+    // create a vault comes a render later, once that check is back.
+    fireEvent.change(await screen.findByLabelText("Vault passphrase"), { target: { value: secret } });
     fireEvent.change(screen.getByLabelText("Confirm passphrase"), { target: { value: secret } });
     fireEvent.click(screen.getByRole("button", { name: "Create encrypted vault" }));
     await screen.findByRole("button", { name: "New environment keys" });
@@ -530,7 +541,7 @@ describe("Touch ID unlock", () => {
     fireEvent.click(screen.getByRole("button", { name: "New private note" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Private text" }), { target: { value: "Touch ID body" } });
     fireEvent.click(screen.getByRole("button", { name: "Save encrypted changes" }));
-    await screen.findByText("Encrypted saved copy");
+    await saved();
     await turnOnTouchId();
     expect(storage.value?.deviceSlot).toBeTypeOf("string");
     expect(touch.keychain.size).toBe(1);
@@ -599,7 +610,7 @@ describe("Touch ID per item", () => {
     fireEvent.click(screen.getByRole("button", { name: "New private note" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Private text" }), { target: { value: body } });
     fireEvent.click(screen.getByRole("button", { name: "Save encrypted changes" }));
-    await screen.findByText("Encrypted saved copy");
+    await saved();
   }
 
   async function saveEnv(text: string) {
@@ -607,7 +618,7 @@ describe("Touch ID per item", () => {
     fireEvent.click(screen.getByRole("button", { name: "Raw" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Environment file text" }), { target: { value: text } });
     fireEvent.click(screen.getByRole("button", { name: "Save encrypted changes" }));
-    await screen.findByText("Encrypted saved copy");
+    await saved();
   }
 
   it("asks Touch ID, naming the item, before a note opens; cancelling keeps it closed", async () => {
@@ -740,7 +751,9 @@ describe("Touch ID per item", () => {
 describe("vault backup and restore", () => {
   async function backupBytes(storage: TestStorage) {
     if (!screen.queryByRole("region", { name: "Vault settings" })) fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Back up vault…" }));
+    const backUp = await screen.findByRole("button", { name: "Back up vault…" });
+    await waitFor(() => expect(backUp).toBeEnabled());
+    fireEvent.click(backUp);
     await waitFor(() => expect(picker.download).toHaveBeenCalled());
     const saved = picker.download.mock.calls[0][0] as { name: string; bytes: Uint8Array };
     expect(saved.name).toBe("Markie Vault.markievault");
@@ -756,7 +769,7 @@ describe("vault backup and restore", () => {
     fireEvent.click(screen.getByRole("button", { name: "New private note" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Private text" }), { target: { value: "Backed up body" } });
     fireEvent.click(screen.getByRole("button", { name: "Save encrypted changes" }));
-    await screen.findByText("Encrypted saved copy");
+    await saved();
     await turnOnTouchId();
     const bytes = await backupBytes(storage);
     expect(new TextDecoder().decode(bytes)).not.toContain("device-slot");
@@ -795,7 +808,7 @@ describe("vault backup and restore", () => {
     fireEvent.click(screen.getByRole("button", { name: "New private note" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Private text" }), { target: { value: "Backed up body" } });
     fireEvent.click(screen.getByRole("button", { name: "Save encrypted changes" }));
-    await screen.findByText("Encrypted saved copy");
+    await saved();
     const bytes = await backupBytes(source);
     first.unmount();
 

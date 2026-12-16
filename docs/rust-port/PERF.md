@@ -4,14 +4,16 @@ Date: 2026-11-22. Goal set by Kirby on 2026-11-21: Markie RS must be much faster
 
 ## Word documents (ENG-9512)
 
-Date: 2026-12-15, branch `rs/word-view-speed`. The Word view used to clone the document and build every block of it on every frame, so a frame cost grew with the document. It now builds only the blocks near the screen.
+Date: 2026-12-15, updated 2026-12-16 after review of #212, branch `rs/word-view-speed`. The Word view used to clone the document and build every block of it on every frame, so a frame cost grew with the document. It now builds only the blocks near the screen.
 
 ### Summary
 
 - **A scroll frame costs 1.2 to 1.5 ms at 50 pages and at 500**, in a Mac window and in an iPad-sized one. Before, it cost 42 ms at 50 pages and 460 ms at 500 in the Mac window.
 - **A key costs 2 to 3 ms**, down from 82 ms at 50 pages and 957 ms at 500.
 - **Opening is faster**: 44 ms instead of 112 ms at 50 pages, and 331 ms instead of 1,261 ms at 500. Most of what is left is reading the .docx.
-- **What stays as slow as before**: the first frame after a zoom step or a switch between Page and Continuous view. To land on the same text as before, it lays out every block above the view again. At the end of the 500-page document that one frame costs 371 to 462 ms, about what every frame cost before. The frame after it costs 34 to 56 ms, then 2 to 8 ms.
+- **A typed character costs 18.6 ms at 50 pages and 181 ms at 500**, over the 16 ms budget at both lengths. The view's part is small: 0.4 and 4.3 ms to rebuild its list of blocks, and a frame of 1.5 to 2 ms. The rest is the edit itself in `markie-office`, whose `replace_docx_text` parses all of document.xml again on every edit. That is outside the view and is left for a decision. Before, the frame after an edit cost what any frame did, 42 and 457 ms.
+- **What stays as slow as before**: the first frame after a zoom step, a switch between Page and Continuous view, a change of paper, orientation or margins, or a change in the width of the Continuous column. A zoom step in Page view, or in a column held at its 960 px cap, lays out every block above the view again so the view lands on the same text. At the end of the 500-page document that one frame costs 371 to 462 ms, about what every frame cost before. The frame after it costs 34 to 56 ms, then 2 to 8 ms.
+- The other changes lay out every block once, wherever the view is, because a block's old height says little about its new one. That frame lays out as much as a zoom step at the end of the document and costs about as much, at the start of the document too, where a zoom step is cheap. The frame after it is back to 2 to 3 ms. Opening a panel beside a column held at its cap lays out nothing again. RTF and ODT files open in Continuous view: in a window narrower than about 1,030 px the column narrows as the scrollbar appears, so opening one pays that frame once. At 40 pages that frame lays out 327 of 327 blocks in a 1,000 px window, against 19 at 1,180 px.
 - **What is new**: after opening, the view measures the rest of the document 48 blocks a frame, at 5 to 6 ms a frame. That takes 11 frames at 50 pages and 88 at 500, about 1.5 s. The view holds still meanwhile, but the scrollbar's thumb settles as estimates become heights.
 
 ### Results
@@ -45,18 +47,40 @@ The zoom step, from its own test (`zoom_cost`): five steps at the end of the 500
 
 Under heavier load, single first frames after a zoom reached 1.2 to 3.4 s in the new view. The new view's runs are short, so one load spike moves them more.
 
+The changes that lay out every block, from `zoom_cost` at 500 pages in the iPad-sized window, with the zoom steps of the same run for scale. This run was under a load average of 700 to 990, so every number is several times a calm run's: compare the rows, not the values. The test app draws the frame after a mode switch or a panel change inside the update that makes it, so each change is timed by the clock, from the update to the end of the first frame `draw` runs. A zoom step's heavy frame is the one `draw` times, so the zoom table above stands.
+
+| Change | Blocks laid out, of 4,099 | First frame | The next frame |
+|---|---|---|---|
+| A zoom step at the end | 3,257 to 4,099 | 2,800 to 3,869 | 180 to 348 |
+| Page to Continuous, or back, at the end | 4,099 | 4,102 to 4,429 | 2.3 |
+| Page to Continuous, or back, at the start | 4,099 | 3,558 to 4,060 | 1.7 to 2.8 |
+| The tool panel opened or closed beside a column below its cap, at the start | 4,099 | 3,919 to 4,278 | 2.4 to 2.7 |
+
+A typed character, from its own test (`type_cost`): 17 characters typed one at a time into the middle of an editable document of the same shape, made in code with `create_rich_document`, in the Mac window. Medians under a load average of about 60.
+
+| Document | A typed character, with its frame | The edit in `markie-office` | Rebuilding the view's list of blocks |
+|---|---|---|---|
+| 50 pages | 18.6 | 17.0 | 0.39 |
+| 500 pages | 181 | 179 | 4.25 |
+
+The review fixes cost scrolling and keys nothing visible. In two runs of the fixed view under a load average of 800 to 960, scroll frames took 1.7 to 2.1 ms and keys 2.2 to 5.6 ms, against 1.6 to 3.3 and 2.3 to 14.5 ms for four runs of the view before the fixes under 215 to 350.
+
+In those two runs, the typing test gave 44 and 51 ms at 50 pages and 264 and 499 ms at 500. The edit was all but 0.4 ms of it at 50 pages, and all but 4 to 11 ms at 500.
+
 ### What changed
 
 | Change | Where | Effect |
 |---|---|---|
 | The view lends the document to each block instead of cloning it every frame | `view.rs` `render_sheet` | One copy of the document a frame fewer |
 | Only blocks on screen, half a screen either way, the caret's and the selection anchor's are built. The rest are spacers as tall as the blocks were when last drawn | `sheet.rs` `plan`, `view.rs` | A frame builds about one screen, at any length |
-| Each drawn block reports its laid-out height. A height holds until the block's content, the zoom, the view mode or the sheet's width changes. A block's content is fingerprinted from its text, runs, style, spacing, list, pictures and page breaks, and from the Word looks it carries whole (borders, shading, indents, tab stops, line rules, run effects, a table's grid) | `sheet.rs` `hash_paragraph`, `view.rs` `rebuild_sheet` | Spacers are exact, so every block sits where it did |
+| Each drawn block reports its laid-out height. A height holds until the block's content, the zoom, the view mode, the page's width and side margins, or the sheet's width changes. A block's content is fingerprinted from its text, runs, style, spacing, list, pictures and page breaks, and from the Word looks it carries whole (borders, shading, indents, tab stops, line rules, run effects, a table's grid) | `sheet.rs` `hash_paragraph`, `view.rs` `rebuild_sheet` | Spacers are exact, so every block sits where it did |
 | Blocks not measured yet count as an estimate from their text, on the device-pixel grid as laid-out heights are. 48 a frame are laid out hidden, out of the flow; the next frame moves the scroll by what they changed above the view | `sheet.rs` `settled_shift` | The view holds still while the document is measured, to the device pixel |
 | A paragraph's lookup by id uses a map rebuilt once per document version. It was a search through every paragraph, for every block, so a frame grew with the square of the document | `editor.rs` `paragraph_index` | |
 | Page-break hints are found in one pass a document version, not per block | `layout.rs` `break_hints` | |
 | A paragraph drawn again with the same text, runs and width keeps last frame's lines | `flow.rs` `FlowText::keep` | Scrolling shapes only what comes into view |
 | Pictures are decoded once a document version | `view.rs` `refresh_images` | |
+| A frame about to reveal a far caret (⌘↓, an Outline heading, a Find match) lays out a screen either way of it. The reveal checks that the screen it shows was laid out; if estimates left part of it out, it lays out twice as far and reveals on the next frame. The frame after a reveal holds the caret's block still, and any other frame finds the view's top in last frame's layout | `sheet.rs` `plan_from`, `anchor_at`; `view.rs` the reveal | A far jump lands where drawing every block does, even before the document is measured |
+| A mode switch, a paper or margin change, a change in the column's width and a zoom in a column below its cap lay out every block once. A block laid out at a width the frame did not plan for asks for another frame | `view.rs` `plan_sheet`, `room` | These land where drawing every block does, on their first frame |
 
 What keeps the view the same:
 
@@ -66,6 +90,9 @@ What keeps the view the same:
 - An edit far above the view moves the view as before, on the very next frame.
 - A zoom step or a view switch mid-document lands on the same text, at the same offset, on the very next frame. Without the relayout above the view, it landed 4.4 px off.
 - A jump into blocks not measured yet holds still while they are measured.
+- A far jump before the document is measured (⌘↓ to the end, an Outline heading in the middle, ⌘↑ to the start) lands where drawing every block does, in Page and Continuous view. Before a fix found in review of #212, ⌘↓ in the first frames after opening left the caret 91 px off.
+- A change of paper or orientation mid-document, before it is measured, lands where drawing every block does on its first frame. Before the same review's fix, Landscape left the caret 1,280 px off screen until the next input.
+- Opening and closing the tool panel or the outline beside the Continuous column lands where drawing every block does. Beside a column held at its 960 px cap, nothing is laid out again.
 - Print and PDF export never read the view; they lay out the document themselves (`markie_export::office_pdf`).
 
 ### How it was measured
@@ -76,6 +103,7 @@ Headless, with no window on screen: GPUI's test platform with the Mac's real Cor
 cd rust
 cargo test -p markie-office-view --release --lib frame_cost -- --ignored --nocapture
 cargo test -p markie-office-view --release --lib zoom_cost -- --ignored --nocapture
+cargo test -p markie-office-view --release --lib type_cost -- --ignored --nocapture
 ```
 
 ## Large documents (editors 7.9)

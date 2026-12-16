@@ -9,6 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use gpui_kit::component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use markie_office::model::{Block, Format, ImageType, LineRule, Paragraph, TextPosition};
+use markie_office::model::{Block, Format, ImageType, LineRule, Paragraph, RichDocument, TextPosition};
 use markie_office::rich_document::rich_image_bytes;
 
 use crate::actions::{self, CONTEXT, WordCopy, WordCut, WordFind, WordPaste, WordRedo, WordSelectAll, WordUndo};
@@ -30,10 +31,19 @@ use crate::icons;
 use markie_office::model::RunFormat;
 use crate::flow::{FlowAlign, FlowLayout, FlowLine, FlowRun, FlowTab, FlowTabAlign, FlowText};
 use crate::layout::{self, Alignment, BreakHint, DEFAULT_FONT, PX_PER_POINT};
+use crate::sheet::{self, Piece, Slot};
 use crate::text;
 
 #[path = "view_word.rs"]
 mod word;
+// The Word view headless, with real text: its frame cost (frame_tests.rs)
+// and the sheet against every block drawn (sheet_tests.rs).
+#[cfg(all(test, target_os = "macos"))]
+#[path = "frame_tests.rs"]
+mod frame_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "sheet_tests.rs"]
+mod sheet_tests;
 
 /// Page layout or one continuous sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +107,53 @@ struct Composition {
 #[derive(Clone)]
 struct Painted {
     layout: FlowLayout,
+}
+
+/// The document a sheet's blocks were read from: its generation, where its
+/// paragraphs live, and the Original view.
+type DocKey = (u64, usize, bool);
+/// What every block height depends on outside the document: zoom, mode,
+/// and in Page view the page's width and side margins, which a paper or
+/// orientation change moves without touching any block.
+type LookKey = (u32, ViewMode, [u64; 3]);
+
+/// What the view knows of each block of the sheet (sheet.rs), kept from
+/// frame to frame.
+#[derive(Default)]
+struct SheetState {
+    doc: Option<DocKey>,
+    look: Option<LookKey>,
+    /// The width of the sheet's content the heights were measured at.
+    width: Option<f32>,
+    slots: Vec<Slot>,
+    /// Each block's page-break hint, and the space the block above it left
+    /// below itself, which its space before collapses with.
+    hints: Vec<BreakHint>,
+    collapse: Vec<Pixels>,
+    /// The block each paragraph is in, in the body or a table cell.
+    block_of: HashMap<String, usize>,
+    /// The pictures on each paragraph, as indices into the document's, in order.
+    pictures: HashMap<String, Vec<usize>>,
+    /// This frame's caret block, and the first block of the text laid out
+    /// around it when it is far from the view and about to be revealed.
+    caret: Option<usize>,
+    cover: Option<usize>,
+    /// The blocks last frame measured out of the flow, and the size each counted as.
+    floated: Vec<(usize, f32)>,
+    /// What the continuous column's width follows besides the zoom: the
+    /// window's width, the outline, the tool panel and the scrollbar.
+    frame: Option<Frame>,
+}
+
+/// The window's width, the outline, the tool panel and the scrollbar.
+type Frame = (u32, bool, bool, bool);
+
+/// The heights a frame's blocks were laid out at: (block, width, height),
+/// with the keys the frame was drawn under.
+#[derive(Default)]
+struct Measured {
+    keys: Option<(DocKey, LookKey)>,
+    blocks: Vec<(usize, f32, f32)>,
 }
 
 /// The text-field inputs of the tool panel.
@@ -189,11 +246,31 @@ pub struct WordView {
     thumb_hover: Rc<Cell<bool>>,
     goal_x: Option<Pixels>,
     reveal: Rc<Cell<bool>>,
+    /// The reveal's own state across frames (sheet.rs): how far around a far
+    /// caret to lay out, where that text started this frame, and the block a
+    /// reveal last scrolled to.
+    reveal_reach: Rc<Cell<f32>>,
+    reveal_cover: Rc<Cell<Option<f32>>>,
+    revealed: Rc<Cell<Option<usize>>>,
     images: HashMap<String, Arc<Image>>,
     /// The toolbar's width last frame, for moving groups into More.
     toolbar_width: Rc<Cell<f32>>,
     overflow_open: bool,
     picker: Option<(Picker, Point<Pixels>)>,
+    /// Which blocks a frame draws and how tall the rest are (sheet.rs).
+    sheet: SheetState,
+    /// Set while building a block laid out hidden only to measure it: its
+    /// paragraphs are not on the page for clicks, carets and the input method.
+    measuring: Cell<bool>,
+    measured: Rc<RefCell<Measured>>,
+    /// The document `images` was decoded from.
+    images_key: Option<(u64, usize)>,
+    /// Tests compare the sheet against every block drawn.
+    #[cfg(test)]
+    pub(crate) draw_all: bool,
+    /// The most blocks a frame has drawn since a test last reset it.
+    #[cfg(test)]
+    pub(crate) most_drawn: usize,
 }
 
 impl EventEmitter<WordViewEvent> for WordView {}
@@ -329,10 +406,21 @@ impl WordView {
             thumb_hover: Rc::new(Cell::new(false)),
             goal_x: None,
             reveal: Rc::new(Cell::new(false)),
+            reveal_reach: Rc::new(Cell::new(1.0)),
+            reveal_cover: Rc::new(Cell::new(None)),
+            revealed: Rc::new(Cell::new(None)),
             images: HashMap::new(),
             toolbar_width: Rc::new(Cell::new(0.0)),
             overflow_open: false,
             picker: None,
+            sheet: SheetState::default(),
+            measuring: Cell::new(false),
+            measured: Rc::default(),
+            images_key: None,
+            #[cfg(test)]
+            draw_all: false,
+            #[cfg(test)]
+            most_drawn: 0,
         }
     }
 
@@ -874,7 +962,11 @@ impl WordView {
                 flow = flow.tabs(word_tab_stops(&look.tabs, scale), px(look.default_tab_points as f32 * scale), px(look.indent_px * zoom));
             }
         }
-        self.building.borrow_mut().insert(paragraph.id.clone(), Painted { layout: flow.layout().clone() });
+        // Last frame's lines, when the finished spec (tabs and line rule included) is the same.
+        let flow = flow.keep(self.painted.borrow().get(&paragraph.id).map(|p| &p.layout));
+        if !self.measuring.get() {
+            self.building.borrow_mut().insert(paragraph.id.clone(), Painted { layout: flow.layout().clone() });
+        }
         // Word adds a paragraph's space before to the space after the one above; CSS collapses them.
         let before = px(look.before_points as f32 * PX_PER_POINT * zoom);
         let before = if look.word_lines { before } else { (before - collapse).max(px(0.)) };
@@ -1099,6 +1191,41 @@ impl WordView {
             .into_any_element()
     }
 
+    /// The pictures shown with a paragraph: DOCX pictures anchored to it, in order.
+    fn pictures_of(&self, id: &str) -> Vec<(String, f64, f64)> {
+        let doc = self.editor.rich();
+        self.sheet
+            .pictures
+            .get(id)
+            .map(|list| list.iter().filter_map(|&i| doc.images.get(i)).map(|i| (i.id.clone(), i.width_points, i.height_points)).collect())
+            .unwrap_or_default()
+    }
+
+    /// A paragraph shows its text unless it holds only pictures.
+    fn shows_text(paragraph: &Paragraph, has_pictures: bool) -> bool {
+        !has_pictures || !paragraph.text.is_empty() || !paragraph.runs.iter().all(|r| r.page_breaks.is_empty())
+    }
+
+    /// The space a block leaves below itself, as `block_element` returns it,
+    /// without building it. `collapse` is what the block above left.
+    fn block_after(&self, block: &Block, collapse: Pixels) -> Pixels {
+        match block {
+            Block::Paragraph(id) => match self.editor.paragraph(id) {
+                None => collapse,
+                Some(paragraph) if Self::shows_text(paragraph, self.sheet.pictures.contains_key(id)) => self.after_px(paragraph),
+                // The last picture's 10 px margin.
+                Some(_) => px(layout::PICTURE_MARGIN_PX * self.zoom),
+            },
+            Block::Table(id) => {
+                if self.editor.rich().tables.iter().any(|t| &t.id == id) {
+                    px(0.)
+                } else {
+                    collapse
+                }
+            }
+        }
+    }
+
     /// A block: a paragraph with its pictures and break marker, or a table.
     /// Returns the element and the space it leaves below itself.
     fn block_element(&self, block: &Block, hint: BreakHint, collapse: Pixels, colors: &PageColors, window: &Window, cx: &mut Context<Self>) -> (AnyElement, Pixels) {
@@ -1106,13 +1233,9 @@ impl WordView {
         let doc = self.editor.rich();
         match block {
             Block::Paragraph(id) => {
-                let Some(paragraph) = doc.paragraph(id) else { return (div().into_any_element(), collapse) };
-                let pictures: Vec<(String, f64, f64)> = if doc.format == Format::Docx {
-                    doc.images.iter().filter(|i| &i.paragraph_id == id).map(|i| (i.id.clone(), i.width_points, i.height_points)).collect()
-                } else {
-                    Vec::new()
-                };
-                let show_text = pictures.is_empty() || !paragraph.text.is_empty() || !paragraph.runs.iter().all(|r| r.page_breaks.is_empty());
+                let Some(paragraph) = self.editor.paragraph(id) else { return (div().into_any_element(), collapse) };
+                let pictures = self.pictures_of(id);
+                let show_text = Self::shows_text(paragraph, !pictures.is_empty());
                 // Each picture's 10 px margins collapse with its neighbours':
                 // the first with the space the block above left, the next
                 // picture's or the text's with the 10 px below the last.
@@ -1144,7 +1267,7 @@ impl WordView {
                 let mut content = vec![0f32; columns];
                 for row in &table.rows {
                     for (column, cell) in row.cells.iter().enumerate() {
-                        for p in cell.paragraph_ids.iter().filter_map(|pid| doc.paragraph(pid)) {
+                        for p in cell.paragraph_ids.iter().filter_map(|pid| self.editor.paragraph(pid)) {
                             content[column] = content[column].max(self.max_content_px(p, colors, window));
                         }
                     }
@@ -1166,7 +1289,7 @@ impl WordView {
                                 .border_b_1()
                                 .border_color(colors.rule)
                                 .p(cell_pad)
-                                .children(cell.paragraph_ids.iter().filter_map(|pid| doc.paragraph(pid)).map(|p| {
+                                .children(cell.paragraph_ids.iter().filter_map(|pid| self.editor.paragraph(pid)).map(|p| {
                                     let element = self.paragraph_element(p, colors, previous);
                                     previous = self.after_px(p);
                                     element
@@ -1179,14 +1302,20 @@ impl WordView {
         }
     }
 
+    /// Decode the document's pictures, once per version of the document.
     fn refresh_images(&mut self) {
-        let doc = self.editor.doc().clone();
+        let doc = self.editor.doc();
+        let key = (self.editor.generation(), doc.images.as_ptr() as usize);
+        if self.images_key == Some(key) {
+            return;
+        }
+        self.images_key = Some(key);
         self.images.retain(|id, _| doc.images.iter().any(|i| &i.id == id));
         for picture in &doc.images {
             if self.images.contains_key(&picture.id) {
                 continue;
             }
-            if let Ok(bytes) = rich_image_bytes(&doc, &picture.id) {
+            if let Ok(bytes) = rich_image_bytes(doc, &picture.id) {
                 let format = match picture.content_type {
                     ImageType::Png => ImageFormat::Png,
                     ImageType::Jpeg => ImageFormat::Jpeg,
@@ -1199,22 +1328,64 @@ impl WordView {
     /// The document on one sheet, as Electron draws it: the paper size,
     /// margins and shadow in Page view, a 960 px column in Continuous view.
     /// Explicit page breaks show as markers; the sheet is never split.
-    fn render_sheet(&self, colors: &PageColors, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let doc = self.editor.rich().clone();
+    ///
+    /// Only the blocks `plan_sheet` picks are built; the rest are spacers of
+    /// their measured height (sheet.rs). Each drawn block reports its height
+    /// for the next frame.
+    fn render_sheet(&mut self, colors: &PageColors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.reveal_cover.set(None);
+        let plan = self.plan_sheet(window);
+        #[cfg(test)]
+        {
+            self.most_drawn = self.most_drawn.max(plan.iter().filter(|p| matches!(p, Piece::Draw(_))).count());
+        }
+        let doc = self.editor.rich();
         let zoom = self.zoom;
         let scale = PX_PER_POINT * zoom;
         let theme = cx.theme().clone();
-        let mut collapse = px(0.);
-        let blocks: Vec<AnyElement> = doc
-            .blocks
-            .iter()
-            .map(|block| {
-                let (element, after) = self.block_element(block, layout::break_hint(&doc, block), collapse, colors, window, cx);
-                collapse = after;
-                element
-            })
-            .collect();
-        let content = v_flex().w_full().children(blocks);
+        let mut blocks: Vec<AnyElement> = Vec::with_capacity(plan.len());
+        let mut floating: Vec<AnyElement> = Vec::new();
+        for piece in plan {
+            let (i, top) = match piece {
+                Piece::Space(height) => {
+                    blocks.push(div().w_full().h(px(height)).into_any_element());
+                    continue;
+                }
+                Piece::Draw(i) => (i, None),
+                Piece::Float(i, top) => (i, Some(top)),
+            };
+            let Some(block) = doc.blocks.get(i) else { continue };
+            let hint = self.sheet.hints.get(i).copied().unwrap_or_default();
+            let collapse = self.sheet.collapse.get(i).copied().unwrap_or(px(0.));
+            self.measuring.set(top.is_some());
+            let (element, _) = self.block_element(block, hint, collapse, colors, window, cx);
+            self.measuring.set(false);
+            let measured = self.measured.clone();
+            let laid_at = self.sheet.width;
+            let cover = (self.sheet.cover == Some(i)).then(|| self.reveal_cover.clone());
+            let report = canvas(
+                move |bounds, window, _| {
+                    let width = f32::from(bounds.size.width);
+                    measured.borrow_mut().blocks.push((i, width, f32::from(bounds.size.height)));
+                    if let Some(cover) = &cover {
+                        cover.set(Some(f32::from(bounds.top())));
+                    }
+                    // The sheet changed width under its blocks, by a change this
+                    // frame did not plan for: the next frame lays it out again.
+                    if laid_at.is_some_and(|w| (w - width).abs() > 0.01) {
+                        window.request_animation_frame();
+                    }
+                },
+                |_, _, _, _| {},
+            );
+            let block = div().relative().w_full().child(element).child(report.absolute().top_0().left_0().size_full());
+            match top {
+                None => blocks.push(block.into_any_element()),
+                // Over the space it counts as, moving nothing and painting nothing.
+                Some(top) => floating.push(div().absolute().left_0().top(px(top)).w_full().invisible().child(block).into_any_element()),
+            }
+        }
+        let content = v_flex().w_full().relative().children(blocks).children(floating);
         let l = doc.page_layout;
         match self.mode {
             ViewMode::Page => div()
@@ -1236,6 +1407,293 @@ impl WordView {
                 div().w_full().max_w(px(960. * zoom)).flex_1().mx_auto().bg(colors.paper).p(px(32. * zoom)).child(content).into_any_element()
             }
         }
+    }
+
+    /// Where the sheet's content starts below the top of the scrolled area:
+    /// the surface's 30 px padding, then the page's border and top margin or
+    /// the continuous column's padding.
+    fn content_top(&self) -> f32 {
+        match self.mode {
+            ViewMode::Page => 30. + 1. + self.editor.rich().page_layout.margin_top_points as f32 * PX_PER_POINT * self.zoom,
+            ViewMode::Continuous => 30. + 32. * self.zoom,
+        }
+    }
+
+    /// The room the continuous column will have in a frame laid out beside
+    /// `new` (the window's width, the outline, the tool panel, the
+    /// scrollbar): the surface as last frame laid it out beside `old`, less
+    /// its 30 px padding either side, give or take what changed beside it.
+    /// The column is 960 px at most; while there is room for that, its width
+    /// does not change.
+    fn room(&self, old: Option<Frame>, new: Frame) -> f32 {
+        let beside = |(width, outline, tool, scrollbar): Frame| {
+            f32::from_bits(width)
+                - if outline { OUTLINE_WIDTH } else { 0.0 }
+                - if tool { crate::tools::TOOL_WIDTH } else { 0.0 }
+                - if scrollbar { layout::SCROLLBAR_PX } else { 0.0 }
+        };
+        f32::from(self.scroll.bounds().size.width) + old.map_or(0.0, |old| beside(new) - beside(old)) - 60.0
+    }
+
+    /// What a block counts as before it is first drawn: its lines at about
+    /// half an em a character, its spacing, pictures and page-break marker.
+    fn guess_height(&self, block: &Block, hint: BreakHint, collapse: Pixels, width: f32) -> f32 {
+        let zoom = self.zoom;
+        let line_of = |p: &Paragraph| {
+            let size = layout::paragraph_size_points(p) as f32 * PX_PER_POINT * zoom;
+            let look = layout::paragraph_look(p);
+            (size, size * look.line_multiple as f32, look)
+        };
+        let paragraph_height = |p: &Paragraph, room: f32, collapse: f32| {
+            let (size, line, look) = line_of(p);
+            let per_line = ((room - look.indent_px * zoom) / (size * 0.5)).max(1.0);
+            let lines = (p.text.chars().count() as f32 / per_line).ceil().max(1.0);
+            let before = (look.before_points as f32 * PX_PER_POINT * zoom - collapse).max(0.0);
+            before + lines * line.max(size * 1.4) + look.after_points as f32 * PX_PER_POINT * zoom
+        };
+        match block {
+            Block::Paragraph(id) => {
+                let Some(p) = self.editor.paragraph(id) else { return 0.0 };
+                let pictures: f32 = self.pictures_of(id).iter().map(|(_, _, h)| *h as f32 * PX_PER_POINT * zoom + 2.0 * layout::PICTURE_MARGIN_PX * zoom).sum();
+                let text = if Self::shows_text(p, pictures > 0.0) { paragraph_height(p, width, f32::from(collapse)) } else { 0.0 };
+                let (_, line, _) = line_of(p);
+                text + pictures + hint.added_px(line / zoom) * zoom
+            }
+            Block::Table(id) => {
+                let Some(table) = self.editor.rich().tables.iter().find(|t| &t.id == id) else { return 0.0 };
+                let columns = table.rows.iter().map(|r| r.cells.len()).max().unwrap_or(1).max(1) as f32;
+                let pad = 2.0 * layout::CELL_PADDING_PX * zoom + 1.0;
+                table
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        row.cells
+                            .iter()
+                            .map(|c| c.paragraph_ids.iter().filter_map(|pid| self.editor.paragraph(pid)).map(|p| paragraph_height(p, width / columns - pad, 0.0)).sum::<f32>())
+                            .fold(0.0, f32::max)
+                            + pad
+                    })
+                    .sum::<f32>()
+                    + 1.0
+            }
+        }
+    }
+
+    /// Read the blocks again after the document, the zoom or the mode
+    /// changed: what each block is, what its height depends on, and its
+    /// height when that is unchanged.
+    fn rebuild_sheet(&mut self, doc_key: DocKey, look_key: LookKey, window: &Window) {
+        let look_changed = self.sheet.look != Some(look_key);
+        let old_zoom = self.sheet.look.map(|(z, _, _)| f32::from_bits(z));
+        let same_mode = self.sheet.look.is_some_and(|(_, m, _)| m == look_key.1);
+        let old: HashMap<String, Slot> = std::mem::take(&mut self.sheet.slots).into_iter().map(|s| (s.id.clone(), s)).collect();
+        self.sheet.doc = Some(doc_key);
+        self.sheet.look = Some(look_key);
+        if look_changed {
+            self.sheet.width = None;
+        }
+        let scale = window.scale_factor();
+        let doc: &RichDocument = self.editor.rich();
+        let mut pictures: HashMap<String, Vec<usize>> = HashMap::new();
+        if doc.format == Format::Docx {
+            for (i, picture) in doc.images.iter().enumerate() {
+                pictures.entry(picture.paragraph_id.clone()).or_default().push(i);
+            }
+        }
+        self.sheet.pictures = pictures;
+        let editor = &self.editor;
+        let by_paragraph = layout::break_hints(doc, |id| editor.paragraph(id).map_or(0, |p| p.text.len()));
+        let width = self.sheet.width.unwrap_or_else(|| match self.mode {
+            ViewMode::Page => {
+                let l = doc.page_layout;
+                (l.width_points - l.margin_left_points - l.margin_right_points) as f32 * PX_PER_POINT * self.zoom
+            }
+            ViewMode::Continuous => (f32::from(window.viewport_size().width) - 60.0).min(960.0 * self.zoom) - 64.0 * self.zoom,
+        });
+        let original = self.editor.original_view;
+        let mut block_of = HashMap::new();
+        let mut hints = Vec::with_capacity(doc.blocks.len());
+        let mut collapses = Vec::with_capacity(doc.blocks.len());
+        let mut slots = Vec::with_capacity(doc.blocks.len());
+        let mut collapse = px(0.);
+        for (i, block) in doc.blocks.iter().enumerate() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let (id, hint) = match block {
+                Block::Paragraph(id) => {
+                    block_of.insert(id.clone(), i);
+                    let hint = by_paragraph.get(id).copied().unwrap_or_default();
+                    match self.editor.paragraph(id) {
+                        Some(p) => sheet::hash_paragraph(&mut h, p, original),
+                        None => id.hash(&mut h),
+                    }
+                    for &picture in self.sheet.pictures.get(id).map(Vec::as_slice).unwrap_or_default() {
+                        let picture = &doc.images[picture];
+                        (&picture.id, picture.width_points.to_bits(), picture.height_points.to_bits()).hash(&mut h);
+                    }
+                    (hint.before, hint.after).hash(&mut h);
+                    (id, hint)
+                }
+                Block::Table(id) => {
+                    if let Some(table) = doc.tables.iter().find(|t| &t.id == id) {
+                        sheet::hash_debug(&mut h, &table.display);
+                        for row in &table.rows {
+                            row.cells.len().hash(&mut h);
+                            for cell in &row.cells {
+                                sheet::hash_debug(&mut h, &cell.display);
+                                cell.paragraph_ids.len().hash(&mut h);
+                                for pid in &cell.paragraph_ids {
+                                    block_of.insert(pid.clone(), i);
+                                    if let Some(p) = self.editor.paragraph(pid) {
+                                        sheet::hash_paragraph(&mut h, p, original);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (id, BreakHint::default())
+                }
+            };
+            f32::from(collapse).to_bits().hash(&mut h);
+            let stamp = h.finish();
+            let (guess, estimated) = match old.get(id.as_str()) {
+                Some(slot) if !look_changed && slot.stamp == stamp => {
+                    slots.push(slot.clone());
+                    hints.push(hint);
+                    collapses.push(collapse);
+                    collapse = self.block_after(block, collapse);
+                    continue;
+                }
+                // Its content changed: it is drawn at once, as tall as it was until then.
+                Some(slot) if !look_changed => (slot.size(), slot.estimated && slot.height.is_none()),
+                // The old height at the new zoom is a close guess in the same mode.
+                Some(slot) if same_mode && slot.height.is_some() => (slot.size() * old_zoom.map_or(1.0, |z| self.zoom / z), true),
+                _ => (self.guess_height(block, hint, collapse, width), true),
+            };
+            // On the device-pixel grid, as every laid-out height is: the scroll
+            // then moves by whole device pixels as estimates become heights,
+            // and what is on screen keeps its exact pixels.
+            let guess = (guess * scale).round() / scale;
+            slots.push(Slot { id: id.clone(), stamp, height: None, guess, estimated });
+            hints.push(hint);
+            collapses.push(collapse);
+            collapse = self.block_after(block, collapse);
+        }
+        self.sheet.slots = slots;
+        self.sheet.hints = hints;
+        self.sheet.collapse = collapses;
+        self.sheet.block_of = block_of;
+    }
+
+    /// Bring the sheet up to date and pick this frame's blocks.
+    fn plan_sheet(&mut self, window: &mut Window) -> Vec<Piece> {
+        let doc_key = (self.editor.generation(), self.editor.rich().paragraphs.as_ptr() as usize, self.editor.original_view);
+        let page = match self.mode {
+            ViewMode::Page => {
+                let l = self.editor.rich().page_layout;
+                [l.width_points.to_bits(), l.margin_left_points.to_bits(), l.margin_right_points.to_bits()]
+            }
+            ViewMode::Continuous => [0; 3],
+        };
+        let look_key = (self.zoom.to_bits(), self.mode, page);
+        let keys = (doc_key, look_key);
+        let look_changed = self.sheet.look != Some(look_key);
+        let changed = self.sheet.doc != Some(doc_key) || look_changed;
+        let frame = (f32::from(window.viewport_size().width).to_bits(), self.outline, self.tool.is_some(), self.scroll.max_offset().y > px(0.5));
+        let old_frame = self.sheet.frame.replace(frame);
+        // A zoom step scales every height by the zoom where the text's width
+        // scales with it: in Page view on the same page, and in a continuous
+        // column held at its 960 px cap before and after.
+        let old_look = self.sheet.look;
+        let capped = |zoom: f32, width: Option<f32>| width.is_some_and(|w| (w - (960.0 - 64.0) * zoom).abs() < 0.5);
+        let scaled = old_look.is_some_and(|(zoom, mode, page_was)| {
+            mode == self.mode
+                && page_was == page
+                && (mode == ViewMode::Page || (capped(f32::from_bits(zoom), self.sheet.width) && self.room(old_frame, frame) >= 960.0 * self.zoom + 8.0))
+        });
+        if changed {
+            self.rebuild_sheet(doc_key, look_key, window);
+        }
+        // Last frame's heights, when it was drawn from this same document and look.
+        let measured = std::mem::take(&mut *self.measured.borrow_mut());
+        let mut resized = false;
+        if measured.keys == Some(keys) {
+            for (i, width, height) in measured.blocks {
+                if self.sheet.width.is_none_or(|w| (w - width).abs() > 0.01) {
+                    // The sheet changed width: heights taken at the old one are only guesses now.
+                    resized |= self.sheet.width.is_some();
+                    for slot in &mut self.sheet.slots {
+                        if let Some(h) = slot.height.take() {
+                            slot.guess = h;
+                            slot.estimated = true;
+                        }
+                    }
+                    self.sheet.width = Some(width);
+                }
+                if let Some(slot) = self.sheet.slots.get_mut(i) {
+                    slot.height = Some(height);
+                }
+            }
+        }
+        self.measured.borrow_mut().keys = Some(keys);
+        // The continuous column may be about to change width: its blocks are laid out again.
+        let reframed = self.mode == ViewMode::Continuous
+            && old_frame.is_some_and(|old| old != frame && !(capped(self.zoom, self.sheet.width) && self.room(Some(old), frame) >= 960.0 * self.zoom + 8.0));
+        // Hold the view still while estimates above it become heights. What
+        // holds is the caret's block after a reveal, which scrolled to it as
+        // last frame laid it out, and otherwise the block at the view's top
+        // as last frame laid it out, wherever the scroll has moved since.
+        let floated = std::mem::take(&mut self.sheet.floated);
+        let revealed = self.revealed.take();
+        if !changed && !resized {
+            let top = -f32::from(self.scroll.offset().y) - self.content_top();
+            let anchor = revealed.unwrap_or_else(|| sheet::anchor_at(&self.sheet.slots, &floated, top));
+            let shift = sheet::settled_shift(&floated, &self.sheet.slots, anchor);
+            if shift != 0.0 {
+                let mut offset = self.scroll.offset();
+                offset.y -= px(shift);
+                self.scroll.set_offset(offset);
+            }
+        }
+        self.sheet.caret = self.sheet.block_of.get(self.editor.focus.paragraph_id.as_str()).copied();
+        self.sheet.cover = None;
+        // After a zoom, a view-mode, a page or a width change every height is
+        // an estimate, and the frame lays blocks out again in the flow so the
+        // view lands where it did when every block was drawn. A zoom step's
+        // estimates are its old heights scaled, exact enough that the blocks
+        // above the view suffice. Any other change leaves estimates that may
+        // be far off (a wider column's lines are fewer), so which blocks the
+        // view will show is not known before layout: every block is laid out
+        // again, as every frame did before (ENG-9512).
+        let estimated = (look_changed && old_look.is_some() && !scaled) || reframed || (resized && self.sheet.slots.iter().any(|s| s.height.is_none()));
+        // The first frame has nothing above the view to lay out.
+        let above = look_changed && !estimated;
+        if estimated {
+            // Their heights take the estimates' place next frame.
+            window.request_animation_frame();
+            return (0..self.sheet.slots.len()).map(Piece::Draw).collect();
+        }
+        #[cfg(test)]
+        if self.draw_all {
+            return (0..self.sheet.slots.len()).map(Piece::Draw).collect();
+        }
+        let bounds = self.scroll.bounds();
+        let height = if bounds.size.height > px(0.) { f32::from(bounds.size.height) } else { f32::from(window.viewport_size().height) };
+        let top = -f32::from(self.scroll.offset().y) - self.content_top();
+        let near: Vec<usize> = [&self.editor.focus.paragraph_id, &self.editor.anchor.paragraph_id]
+            .into_iter()
+            .filter_map(|id| self.sheet.block_of.get(id.as_str()).copied())
+            .collect();
+        // A caret about to be revealed far from the view has a screen laid
+        // out either way of it (more, if the reveal found that too little),
+        // so the text the reveal scrolls to is laid out as the reveal sees it.
+        let far = if self.reveal.get() { height * self.reveal_reach.get() } else { 0.0 };
+        let plan = sheet::plan_from(&self.sheet.slots, top..top + height, (height * 0.5).max(200.0), &near, far, sheet::MEASURE_PER_FRAME, above);
+        self.sheet.cover = plan.cover;
+        self.sheet.floated = sheet::floated(&plan.pieces, &self.sheet.slots);
+        if plan.more {
+            window.request_animation_frame();
+        }
+        plan.pieces
     }
 
     /// Electron's `.docs-word-outline` (`document-workspace.css`): 165 px
@@ -1927,6 +2385,7 @@ impl WordView {
         // Caret and IME, painted after every paragraph has been prepainted.
         let painted = self.painted.clone();
         let reveal = self.reveal.clone();
+        let (reach, cover, revealed, caret_block) = (self.reveal_reach.clone(), self.reveal_cover.clone(), self.revealed.clone(), self.sheet.caret);
         let scroll = self.scroll.clone();
         let viewport = self.scroll.clone();
         let entity = cx.entity();
@@ -1949,7 +2408,7 @@ impl WordView {
                 let ready = std::mem::take(&mut *built.borrow_mut());
                 *painted.borrow_mut() = ready;
                 let caret = painted.borrow().get(&caret_paragraph).map(|p| p.layout.caret(caret_index));
-                if reveal.replace(false)
+                if reveal.get()
                     && let Some((point, line_height)) = caret
                 {
                     let view = scroll.bounds();
@@ -1962,10 +2421,27 @@ impl WordView {
                     }
                     let max = scroll.max_offset();
                     offset.y = offset.y.min(px(0.)).max(-max.y.max(px(0.)));
-                    if offset != scroll.offset() {
-                        scroll.set_offset(offset);
+                    // The text that will sit at the view's top, where it is now.
+                    let shown_top = f32::from(view.top() - (offset.y - scroll.offset().y));
+                    // Around a far caret, only the text this frame laid out is
+                    // where it will be next frame (sheet.rs). When estimates
+                    // left the top of the coming view unlaid, lay out twice as
+                    // far and reveal next frame instead.
+                    if cover.get().is_some_and(|top| top > shown_top + 0.5) && reach.get() < 8.0 {
+                        reach.set(reach.get() * 2.0);
                         window.request_animation_frame();
+                    } else {
+                        reveal.set(false);
+                        reach.set(1.0);
+                        if offset != scroll.offset() {
+                            scroll.set_offset(offset);
+                            revealed.set(caret_block);
+                            window.request_animation_frame();
+                        }
                     }
+                } else if reveal.replace(false) {
+                    // No caret to show: the reveal lapses, as it always has.
+                    reach.set(1.0);
                 }
                 caret
             },

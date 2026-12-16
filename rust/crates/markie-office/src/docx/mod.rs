@@ -13,6 +13,7 @@ mod parts;
 mod review;
 mod structure;
 mod display;
+mod notes;
 mod drawing;
 
 use crate::error::{OfficeError, Result};
@@ -665,6 +666,47 @@ fn display_blocks(container: &XmlElement) -> Vec<&XmlElement> {
     out
 }
 
+/// A table and, after it, the tables in its cells, depth first. A cell that
+/// holds a table lists its blocks in order; its `paragraph_ids` stay its own
+/// paragraphs, as the editing paths read them.
+fn read_table(table: &XmlElement, state: &State, layouts: &HashMap<usize, display::TableLayout>, paragraph_ids: &HashMap<usize, String>, out: &mut Vec<Table>) {
+    let layout = layouts.get(&table.start);
+    let id = |n: &XmlElement| state.identities.get(&n.start).cloned().unwrap_or_default();
+    let mut nested: Vec<&XmlElement> = Vec::new();
+    let rows = table
+        .children
+        .iter()
+        .filter(|n| is_word(n, "tr"))
+        .enumerate()
+        .map(|(r, row)| TableRow {
+            cells: row
+                .children
+                .iter()
+                .filter(|n| is_word(n, "tc"))
+                .enumerate()
+                .map(|(c, cell)| {
+                    let inner = display_blocks(cell);
+                    let blocks = if inner.iter().any(|n| is_word(n, "tbl")) {
+                        nested.extend(inner.iter().copied().filter(|n| is_word(n, "tbl")));
+                        inner.iter().map(|n| if is_word(n, "tbl") { Block::Table(id(n)) } else { Block::Paragraph(paragraph_ids.get(&n.start).cloned().unwrap_or_default()) }).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    TableCell {
+                        paragraph_ids: cell.children.iter().filter(|n| is_word(n, "p")).filter_map(|p| paragraph_ids.get(&p.start).cloned()).collect(),
+                        blocks,
+                        display: layout.and_then(|l| l.cells.get(r)).and_then(|row| row.get(c)).map(|(d, _, _)| d.clone()).unwrap_or_default(),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    out.push(Table { id: id(table), rows, display: layout.map(|l| l.table.clone()).unwrap_or_default() });
+    for inner in nested {
+        read_table(inner, state, layouts, paragraph_ids, out);
+    }
+}
+
 fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<String, String>, revision: u64) -> Result<DocxDocument> {
     let root = parse_xml(&state.source)?;
     index_docx_identities(&mut state)?;
@@ -693,6 +735,9 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     // Display-only looks (display.rs): never written back.
     let lists = display::ListDisplay::read(&state, &resolver);
     let mut list_counter = display::ListCounter::default();
+    let note_marks = notes::NoteMarks::read(&state, &root);
+    // Each paragraph's shown runs: node start and end, and the run's byte offset in the text.
+    let mut run_spans: HashMap<String, Vec<(usize, usize, usize)>> = HashMap::new();
     let all_tables: Vec<&XmlElement> = xml_descendants(&root).into_iter().filter(|n| is_word(n, "tbl")).collect();
     let table_layouts: HashMap<usize, display::TableLayout> = all_tables.iter().map(|t| (t.start, display::table_layout(&resolver, t))).collect();
     // The table-style paragraph and run layers of each paragraph in a cell, innermost table last.
@@ -738,7 +783,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             let props = word_child(Some(r), "rPr");
             let style = read_docx_run_style(props);
             let resolved = resolver.run_with(table_run, style_id.as_deref(), val(word_child(props, "rStyle")), &style, props, &text);
-            let display = display::run_display(&resolver, table_run, style_id.as_deref(), val(word_child(props, "rStyle")), props);
+            let mut display = display::run_display(&resolver, table_run, style_id.as_deref(), val(word_child(props, "rStyle")), props);
+            display.note_mark = note_marks.mark_in(r);
             Run {
                 display,
                 can_edit: editable && text_editable && !tracked && !original && !pending_paragraph,
@@ -751,7 +797,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
                 resolved_style: Some(resolved),
             }
         };
-        let runs: Vec<Run> = all_runs.iter().filter(|r| revision_for_run(r).is_none_or(|x| x.revision.kind != RevisionKind::Deletion)).map(|r| read_run(&mut state, r, false)).collect();
+        let shown_runs: Vec<&XmlElement> = all_runs.iter().copied().filter(|r| revision_for_run(r).is_none_or(|x| x.revision.kind != RevisionKind::Deletion)).collect();
+        let runs: Vec<Run> = shown_runs.iter().map(|r| read_run(&mut state, r, false)).collect();
         let original_runs: Option<Vec<Run>> = if revisions.problem.is_some() {
             None
         } else {
@@ -792,6 +839,13 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         let rule = own(spacing, "lineRule");
         let id = state.identities.get(&p.start).cloned().unwrap_or_default();
         paragraph_ids.insert(p.start, id.clone());
+        let mut offset = 0;
+        let spans = shown_runs.iter().zip(&runs).map(|(node, run)| {
+            let span = (node.start, node.end, offset);
+            offset += run.text.len();
+            span
+        });
+        run_spans.insert(id.clone(), spans.collect());
         paragraphs.push(Paragraph {
             text: runs.iter().map(|r| r.text.as_str()).collect(),
             style_id: style_id.clone(),
@@ -816,24 +870,16 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     // Tables in text boxes are drawn in their box.
     let floats = drawings.as_ref().map_or(vec![], |d| d.floats.clone());
     let box_tables: HashSet<&str> = floats.iter().flat_map(|f| &f.shapes).flat_map(|s| s.text.iter().flat_map(|t| &t.blocks)).filter_map(|b| if let Block::Table(id) = b { Some(id.as_str()) } else { None }).collect();
-    let tables: Vec<Table> = body_blocks
+    // Body tables and text boxes' tables, each followed by the tables nested
+    // in its cells (display only: a file with a nested table opens read-only).
+    let mut tables: Vec<Table> = Vec::new();
+    for table in body_blocks
         .iter()
         .filter(|n| is_word(n, "tbl"))
         .chain(all_tables.iter().filter(|t| state.identities.get(&t.start).is_some_and(|id| box_tables.contains(id.as_str()))))
-        .map(|table| {
-            let layout = table_layouts.get(&table.start);
-            Table {
-                id: state.identities.get(&table.start).cloned().unwrap_or_default(),
-                rows: table.children.iter().filter(|n| is_word(n, "tr")).enumerate().map(|(r, row)| TableRow {
-                    cells: row.children.iter().filter(|n| is_word(n, "tc")).enumerate().map(|(c, cell)| TableCell {
-                        paragraph_ids: cell.children.iter().filter(|n| is_word(n, "p")).filter_map(|p| paragraph_ids.get(&p.start).cloned()).collect(),
-                        display: layout.and_then(|l| l.cells.get(r)).and_then(|row| row.get(c)).map(|(d, _, _)| d.clone()).unwrap_or_default(),
-                    }).collect(),
-                }).collect(),
-                display: layout.map(|l| l.table.clone()).unwrap_or_default(),
-            }
-        })
-        .collect();
+    {
+        read_table(table, &state, &table_layouts, &paragraph_ids, &mut tables);
+    }
     let blocks: Vec<Block> = body_blocks
         .iter()
         .filter_map(|n| {
@@ -842,6 +888,17 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         })
         .collect();
     join_neighbors(&mut paragraphs, &blocks, &tables);
+    // Notes sit after the body's paragraphs, in no block: the view draws them at the end.
+    let (notes, note_paragraphs) = notes::read_notes(&state, &resolver, &note_marks);
+    paragraphs.extend(note_paragraphs);
+    // Where Word draws each inline picture: at its run, on the text's baseline.
+    let inline_drawings: HashSet<usize> = xml_descendants(&root).into_iter().filter(|n| is_word(n, "drawing") && n.children.iter().any(|c| c.local_name == "inline")).map(|n| n.start).collect();
+    let inline_offset = |image: &InternalImage| {
+        if !inline_drawings.contains(&image.drawing_start) {
+            return None;
+        }
+        run_spans.get(&image.paragraph_id)?.iter().find(|(start, end, _)| *start < image.drawing_start && image.drawing_start < *end).map(|span| span.2)
+    };
     let comments = if revisions.problem.is_some() { inspect_docx_comments(&state)?.comments } else { inspect_docx_comments(&project_docx_revision_view(&state, true)?)?.comments };
     let images = match drawings {
         Some(drawings) => drawings.images,
@@ -855,13 +912,14 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         page_layout: docx_page_layout(&root),
         comments,
         styles: read_docx_styles(&state)?,
-        images: images.iter().map(|i| Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type }).collect(),
+        images: images.iter().map(|i| Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type, inline_offset: inline_offset(i) }).collect(),
         floats,
         hyperlinks: hyperlinks.links.iter().map(|l| Hyperlink { id: l.id.clone(), paragraph_id: l.paragraph_id.clone(), text: l.text.clone(), target: l.target.clone(), run_ids: l.run_ids.clone() }).collect(),
         page_breaks: page_breaks.breaks.iter().map(|b| PageBreak { id: b.id.clone(), paragraph_id: b.paragraph_id.clone(), run_id: b.run_id.clone(), offset: b.offset }).collect(),
         paragraphs,
         tables,
         blocks,
+        notes,
         metadata,
         diagnostics,
         can_edit: editable,

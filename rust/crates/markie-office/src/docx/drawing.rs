@@ -226,7 +226,7 @@ impl<'a> Reader<'a> {
 
     /// The innermost paragraph around a position.
     fn paragraph_at(&self, start: usize) -> Option<String> {
-        let (p, _) = self.paragraphs.iter().filter(|(a, b)| *a < start && start < *b).last()?;
+        let (p, _) = self.paragraphs.iter().rfind(|(a, b)| *a < start && start < *b)?;
         self.state.identities.get(p).cloned()
     }
 
@@ -264,10 +264,10 @@ impl<'a> Reader<'a> {
             datas.iter().all(|d| [self.ns.pic, WPS, WPG].contains(&d.plain("uri").unwrap_or("")))
         };
         let shows = |branch: &XmlElement| xml_descendants(branch).iter().any(|n| is_word(n, "drawing") || is_word(n, "pict"));
-        if let Some(&choice) = choices.iter().find(|c| readable(c)) {
-            if shows(choice) || fallback.is_none_or(|f| !shows(f)) {
-                return Some(choice);
-            }
+        if let Some(&choice) = choices.iter().find(|c| readable(c))
+            && (shows(choice) || fallback.is_none_or(|f| !shows(f)))
+        {
+            return Some(choice);
         }
         fallback.filter(|f| shows(f)).or(choices.first().copied())
     }

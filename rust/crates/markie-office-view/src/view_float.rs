@@ -288,7 +288,7 @@ impl WordView {
             let x = if float.inline {
                 let row = floats.inline_width[b];
                 let alignment = match &doc.blocks[b] {
-                    Block::Paragraph(id) => self.editor.paragraph(id).map(|p| layout::paragraph_look(p)),
+                    Block::Paragraph(id) => self.editor.paragraph(id).map(layout::paragraph_look),
                     Block::Table(_) => None,
                 };
                 let start = match alignment.as_ref().map(|a| a.alignment) {
@@ -372,9 +372,10 @@ impl WordView {
             ViewMode::Continuous => (32. * zoom, 32. * zoom),
         };
         let layer = || match self.mode {
+            // Inside the paper's 1 px border, which its size counts.
             ViewMode::Page => {
-                let height = (l.height_points as f32 * scale).max(reach + dy + l.margin_bottom_points as f32 * scale);
-                div().absolute().left(px(-dx)).top(px(-dy)).w(px(l.width_points as f32 * scale)).h(px(height))
+                let height = (l.height_points as f32 * scale - 2.0).max(reach + dy + l.margin_bottom_points as f32 * scale);
+                div().absolute().left(px(-dx)).top(px(-dy)).w(px(l.width_points as f32 * scale - 2.0)).h(px(height))
             }
             ViewMode::Continuous => div().absolute().left(px(-dx)).right(px(-dx)).top(px(-dy)).h(px(reach + 2.0 * dy)),
         };
@@ -465,14 +466,16 @@ impl WordView {
                     .pt(top)
                     .pr(right)
                     .pb(bottom)
-                    .map(|d| match text.anchor {
-                        TextAnchor::Top => d,
-                        TextAnchor::Middle => d.justify_center(),
-                        TextAnchor::Bottom => d.justify_end(),
-                    })
                     // Word hides what does not fit a box of fixed size.
                     .when(!text.grows, |d| d.overflow_hidden())
-                    .children(blocks),
+                    // Auto margins centre or lower the text only where it
+                    // fits: text taller than its box starts at the top and
+                    // what does not fit is hidden at the foot, as in Word.
+                    .child(v_flex().w_full().flex_none().children(blocks).map(|d| match text.anchor {
+                        TextAnchor::Top => d,
+                        TextAnchor::Middle => d.my_auto(),
+                        TextAnchor::Bottom => d.mt_auto(),
+                    })),
             );
         }
         d.into_any_element()
@@ -577,6 +580,126 @@ mod headless {
                 }
             }
         }
+    }
+
+    /// A long file with a text box in a paragraph on the first, the middle
+    /// and the last of its pages: one kept clear of the text, one behind it
+    /// and one over it, each a hand's width down from its paragraph.
+    fn long_with_boxes(pages: usize) -> Vec<u8> {
+        use markie_office::zip::{ZipEntry, write_zip};
+        let filler = "Floating objects keep their place while the view lays out only the blocks near it, and the caret jumps far away.";
+        let text_box = |id: usize, wrap: &str, behind: bool| {
+            format!(
+                r#"<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="{id}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>457200</wp:posOffset></wp:positionV><wp:extent cx="2743200" cy="914400"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}<wp:docPr id="{id}" name="Box {id}"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="DDEEFF"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="335577"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Box {id}</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#,
+                if behind { 1 } else { 0 },
+                id * 457200,
+            )
+        };
+        let mut body = String::new();
+        for page in 0..pages {
+            for line in 0..8 {
+                let object = match (page, line) {
+                    (0, 1) => text_box(1, "<wp:wrapTopAndBottom/>", false),
+                    (p, 2) if p == pages / 2 => text_box(2, "<wp:wrapNone/>", true),
+                    (p, 3) if p + 1 == pages => text_box(3, "<wp:wrapNone/>", false),
+                    _ => String::new(),
+                };
+                body.push_str(&format!(r#"<w:p>{object}<w:r><w:t xml:space="preserve">{page}.{line} {filler} {filler}</w:t></w:r></w:p>"#));
+            }
+            if page + 1 < pages {
+                body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+            }
+        }
+        let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {ns}><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+        );
+        let types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let entries = [ZipEntry::new("[Content_Types].xml", types), ZipEntry::new("_rels/.rels", rels), ZipEntry::new("word/document.xml", document)];
+        write_zip(&entries, Default::default()).unwrap()
+    }
+
+    /// The objects in the view, each with where it sits on screen.
+    fn on_screen(window: &Window) -> Vec<(usize, f32)> {
+        window.read(|v, _| {
+            let top = -f32::from(v.scroll.offset().y) - v.content_top();
+            let height = f32::from(v.scroll.bounds().size.height);
+            let shown: Vec<usize> = v.shown_floats().iter().map(|p| p.index).collect();
+            let mut seen: Vec<(usize, f32)> = v.sheet.floats.placed.iter().filter(|p| p.y < top + height && p.y + p.h > top).map(|p| (p.index, p.y - top)).collect();
+            for (index, _) in &seen {
+                assert!(shown.contains(index), "object {index} is in the view and drawn: {shown:?}");
+            }
+            seen.sort_by_key(|s| s.0);
+            seen
+        })
+    }
+
+    fn same_screen(all: &Window, lazy: &Window, what: &str) {
+        let (a, b) = (on_screen(all), on_screen(lazy));
+        assert_eq!(a.iter().map(|s| s.0).collect::<Vec<_>>(), b.iter().map(|s| s.0).collect::<Vec<_>>(), "{what}: the same objects in view");
+        for ((_, ya), (i, yb)) in a.iter().zip(&b) {
+            assert!((ya - yb).abs() < 0.5, "{what}: object {i} at {yb} on screen where drawing every block puts it at {ya}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn objects_hold_through_a_far_jump_and_a_change_of_mode() {
+        let bytes = long_with_boxes(30);
+        let mut app = test_app();
+        // Opened, and jumped from, before every block is measured.
+        let fresh = |app: &mut TestApp, every: bool| {
+            let mut window = open_view(app, &bytes, size(px(900.), px(400.)));
+            window.update(|v, _, _| v.draw_all = every);
+            draw(app, &window);
+            draw(app, &window);
+            window
+        };
+        let mut all = fresh(&mut app, true);
+        let mut lazy = fresh(&mut app, false);
+        assert_eq!(lazy.read(|v, _| v.editor.rich().floats.len()), 3);
+        assert!(lazy.read(|v, _| v.sheet.slots.iter().any(|s| s.height.is_none())), "still measuring");
+        let mut seen = Vec::new();
+        let mut step = |all: &mut Window, lazy: &mut Window, what: &str, change: &dyn Fn(&mut WordView, &mut gpui_kit::Window, &mut Context<WordView>)| {
+            for window in [&mut *all, &mut *lazy] {
+                window.update(|v, window, cx| change(v, window, cx));
+                for _ in 0..4 {
+                    draw(&mut app, window);
+                }
+            }
+            same_screen(all, lazy, what);
+            seen.extend(on_screen(lazy).into_iter().map(|s| s.0));
+        };
+        let jump = |at_end: bool| {
+            move |v: &mut WordView, window: &mut gpui_kit::Window, cx: &mut Context<WordView>| {
+                v.editor.move_to_document_edge(at_end, false);
+                v.edited(window, cx);
+            }
+        };
+        step(&mut all, &mut lazy, "a far jump to the end", &jump(true));
+        // The caret into the middle page, over the object behind the text.
+        let middle = |v: &mut WordView, window: &mut gpui_kit::Window, cx: &mut Context<WordView>| {
+            let id = v.editor.rich().paragraphs[15 * 9 + 2].id.clone();
+            v.editor.set_caret(markie_office::model::TextPosition { paragraph_id: id, offset: 0 }, false);
+            v.edited(window, cx);
+        };
+        step(&mut all, &mut lazy, "a far jump to the middle", &middle);
+        for mode in [ViewMode::Continuous, ViewMode::Page] {
+            let switch = move |v: &mut WordView, _: &mut gpui_kit::Window, cx: &mut Context<WordView>| {
+                v.mode = mode;
+                cx.notify();
+            };
+            step(&mut all, &mut lazy, &format!("switched to {mode:?} at the middle"), &switch);
+        }
+        step(&mut all, &mut lazy, "a far jump back to the start", &jump(false));
+        let zoom = |v: &mut WordView, _: &mut gpui_kit::Window, cx: &mut Context<WordView>| {
+            v.set_zoom(1.5);
+            cx.notify();
+        };
+        step(&mut all, &mut lazy, "a zoom step at the start", &zoom);
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, [0, 1, 2], "every object came into view on the way");
     }
 
     #[::core::prelude::v1::test]

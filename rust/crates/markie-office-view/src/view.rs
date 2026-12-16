@@ -1652,6 +1652,8 @@ impl WordView {
         // The room floating objects keep above some blocks, counted on top
         // of the blocks' heights (view_float.rs).
         let with_floats = self.place_floats();
+        // Every object is drawn until this frame's view is known below.
+        self.sheet.floats.view = None;
         // The continuous column may be about to change width: its blocks are laid out again.
         let reframed = self.mode == ViewMode::Continuous
             && old_frame.is_some_and(|old| old != frame && !(capped(self.zoom, self.sheet.width) && self.room(Some(old), frame) >= 960.0 * self.zoom + 8.0));

@@ -79,20 +79,23 @@ pub fn tops(slots: &[Slot]) -> Vec<f32> {
     out
 }
 
-/// The frame's pieces. `view` is the part of the sheet's content on screen,
-/// `spare` the room drawn beyond it either way, and `near` the blocks whose
-/// surroundings within `spare` are drawn wherever they are (the caret's
-/// block and the anchor's).
+/// The frame's pieces, for a frame that needs no relayout above the view.
+#[cfg(test)]
 pub fn plan(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], budget: usize) -> Plan {
     plan_from(slots, view, spare, near, budget, false)
 }
 
-/// `plan`, with every block above the view drawn in the flow when `above`
-/// is set: the frame after the zoom, the view mode or the sheet's width
-/// changed, when every height is an estimate. Those blocks then sit at their
-/// laid-out heights under the scroll offset, as when every block was drawn,
-/// so the view lands on the same text. It costs that one frame what every
-/// frame cost before.
+/// The frame's pieces. `view` is the part of the sheet's content on screen,
+/// `spare` the room drawn beyond it either way, and `near` the blocks whose
+/// surroundings within `spare` are drawn wherever they are (the caret's
+/// block and the anchor's).
+///
+/// With `above` set, every block above the view is drawn in the flow too:
+/// the frame after the zoom, the view mode or the sheet's width changed,
+/// when every height is an estimate. Those blocks then sit at their laid-out
+/// heights under the scroll offset, as when every block was drawn, so the
+/// view lands on the same text. It costs that one frame what every frame
+/// cost before.
 pub fn plan_from(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], budget: usize, above: bool) -> Plan {
     let tops = tops(slots);
     let mut windows = vec![(view.start - spare, view.end + spare)];

@@ -734,12 +734,20 @@ mod headless {
         let window = open(&mut app, "27-cover-page.docx", 1.0, ViewMode::Page, true);
         window.read(|v, _| {
             let floats = &v.sheet.floats;
-            let lowest = floats.placed.iter().map(|p| p.y + p.h).fold(0f32, f32::max);
+            // The cover's own seven objects; the eighth is on the next page.
+            let lowest = floats.placed.iter().filter(|p| p.index < 7).map(|p| p.y + p.h).fold(0f32, f32::max);
             // The break-only paragraph (block 1) keeps the room that ends the cover.
             assert!(floats.extra[1] > 0.0, "{:?}", floats.extra);
             let tops = crate::sheet::tops(&v.sheet.slots);
             let room_before: f32 = floats.extra[..=1].iter().sum();
             assert!(tops[1] + room_before >= lowest - 0.5, "the break sits below the cover: {} < {lowest}", tops[1] + room_before);
+            // The tab placed against the second page sits on it, though a
+            // line break in a box left the file's breaks to the display reader.
+            assert_eq!(floats.firsts, [0, 2]);
+            let tab = floats.placed.iter().find(|p| p.index == 7).unwrap();
+            let margin_top = v.editor.rich().page_layout.margin_top_points as f32 * crate::layout::PX_PER_POINT;
+            let second = tops[2] + room_before - margin_top;
+            assert!((tab.y - (second + 28.8 * crate::layout::PX_PER_POINT)).abs() < 0.5, "{} on a page from {second}", tab.y);
             // The text boxes' paragraphs are drawn, not laid out for clicks and the caret.
             let painted = v.painted.borrow();
             let doc = v.editor.rich();

@@ -292,9 +292,9 @@ fn draws_shapes_groups_and_inline_shapes() {
 #[test]
 fn a_cover_page_of_boxes_and_shapes_reads_as_a_cover() {
     let (d, bytes) = corpus("27-cover-page.docx");
-    assert_eq!(d.floats.len(), 7);
+    assert_eq!(d.floats.len(), 8);
     let anchor = &d.floats[0].paragraph_id;
-    assert!(d.floats.iter().all(|f| &f.paragraph_id == anchor && matches!(f.top, FloatTop::Page(_))));
+    assert!(d.floats[..7].iter().all(|f| &f.paragraph_id == anchor && matches!(f.top, FloatTop::Page(_))));
     // The cover's paragraph is a body block, inside its content control, and holds no box text.
     assert!(d.blocks.iter().any(|b| matches!(b, Block::Paragraph(id) if id == anchor)));
     assert_eq!(d.paragraph(anchor).unwrap().text, "");
@@ -313,6 +313,21 @@ fn a_cover_page_of_boxes_and_shapes_reads_as_a_cover() {
     assert!(near(dots.left_points + dots.width_points, d.page_layout.width_points - d.page_layout.margin_right_points));
     assert_eq!(dots.shapes.len(), 3);
     assert!(d.floats[6].shapes[0].text.as_ref().unwrap().grows);
+    // A line break in a box leaves the strict break reader out (the file is
+    // read-only), and the cover's page break is still shown, in its own
+    // break-only paragraph after the cover, not in the box.
+    assert_eq!(box_text(&d, &d.floats[6].shapes[0])[0], "Prepared by the market committee\nJordan Reyes, market coordinator");
+    assert_eq!(d.page_breaks.len(), 1);
+    let page_break = &d.page_breaks[0];
+    let after_cover = d.blocks.iter().position(|b| matches!(b, Block::Paragraph(id) if id == anchor)).unwrap() + 1;
+    assert!(matches!(&d.blocks[after_cover], Block::Paragraph(id) if *id == page_break.paragraph_id));
+    let run = d.paragraph(&page_break.paragraph_id).unwrap().runs.iter().find(|r| r.id == page_break.run_id).unwrap();
+    assert_eq!(run.page_breaks.len(), 1);
+    // The tab on the second page is placed against that page.
+    let tab = &d.floats[7];
+    assert_eq!(tab.top, FloatTop::Page(28.8));
+    assert_eq!(box_text(&d, &tab.shapes[0]), ["Plan"]);
+    assert_eq!(d.paragraph(&tab.paragraph_id).unwrap().text, "Overview");
     assert!(!d.can_edit);
     assert_eq!(export(&d), bytes);
 }

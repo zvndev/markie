@@ -599,6 +599,54 @@ fn join_neighbors(paragraphs: &mut [Paragraph], blocks: &[Block], tables: &[Tabl
     }
 }
 
+/// The page breaks of a read-only file, in the paragraphs the snapshot
+/// shows and over the runs it reads (`runs_once`), with offsets in their
+/// text. A break in a text box's paragraph is left out, as Word ignores it.
+fn shown_page_breaks(state: &mut State, root: &XmlElement, drawings: Option<&drawing::Drawings>) -> Vec<PageBreakInfo> {
+    let all = xml_descendants(root);
+    // Text boxes, and the copies a file keeps for other readers.
+    let boxes: Vec<(usize, usize)> = all.iter().filter(|n| is_word(n, "txbxContent") || (n.local_name == "Fallback" && n.namespace == MC)).map(|n| (n.start, n.end)).collect();
+    let mut out = Vec::new();
+    for p in all.iter().filter(|n| is_word(n, "p")) {
+        if drawings.is_some_and(|d| d.skips(p.start)) || boxes.iter().any(|(a, b)| p.start > *a && p.start < *b) {
+            continue;
+        }
+        let Some(paragraph_id) = state.identities.get(&p.start).cloned() else { continue };
+        let mut offset = 0usize;
+        for run in runs_once(p) {
+            let mut local = 0usize;
+            for child in &run.children {
+                if !(is_word(child, "br") && xml_attribute(child, "type", &child.namespace) == Some("page")) {
+                    let length = docx_inline_text(child, false).len();
+                    offset += length;
+                    local += length;
+                    continue;
+                }
+                for start in [child.start, run.start] {
+                    if !state.identities.contains_key(&start) {
+                        let fresh = state.fresh(if start == child.start { "page-break~" } else { "r~" });
+                        state.identities.insert(start, fresh);
+                    }
+                }
+                out.push(PageBreakInfo {
+                    id: state.identities[&child.start].clone(),
+                    paragraph_id: paragraph_id.clone(),
+                    run_id: state.identities[&run.start].clone(),
+                    offset,
+                    node_start: child.start,
+                    node_end: child.end,
+                    run_start: run.start,
+                    local_offset: local,
+                });
+                if out.len() >= 2000 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Body blocks in order, with content controls and custom XML unwrapped.
 /// Files that have them open read-only, so these blocks are only shown.
 fn display_blocks(container: &XmlElement) -> Vec<&XmlElement> {
@@ -623,7 +671,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let editable = !diagnostics.iter().any(|d| d.severity == Severity::Warning);
     let revisions = inspect_docx_revisions(&state)?;
     let hyperlinks = inspect_docx_hyperlinks(&mut state)?;
-    let page_breaks = inspect_docx_page_breaks(&mut state)?;
+    let mut page_breaks = inspect_docx_page_breaks(&mut state)?;
     let fields = scan_docx_fields(&root);
     let numbering = inspect_docx_numbering(&state)?.definitions;
     let resolver = StyleResolver::new(&state)?;
@@ -631,6 +679,13 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     // picture subset (drawing.rs). Display only: such files are read-only.
     let inspected = inspect_docx_images(&state)?;
     let drawings = if inspected.problem.is_some() { Some(drawing::read_drawings(&state, &root, resolver.theme())?) } else { None };
+    // A break outside the editable subset (a line break in a text box, a
+    // page break in a hyperlink) leaves the file read-only and the strict
+    // reader with no breaks. Its page breaks are still shown, as the
+    // paragraphs below read their runs. Display only.
+    if page_breaks.problem.is_some() {
+        page_breaks.breaks = shown_page_breaks(&mut state, &root, drawings.as_ref());
+    }
     let revision_for_run = |r: &XmlElement| revisions.ranges.iter().find(|range| r.start > range.node.start && r.end < range.node.end);
     let mut list_counts: HashMap<String, BTreeMap<u32, u32>> = HashMap::new();
     let mut paragraphs: Vec<Paragraph> = Vec::new();

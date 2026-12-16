@@ -17,6 +17,12 @@
 //! - `app-action:<name>`: dispatches an action at the app level, as the
 //!   menu bar does, for actions the app handles itself (Help › Share Crash
 //!   Log…), which cannot update the window from inside a window's dispatch.
+//! - `blur`: takes focus from every element, so the on-screen keyboard
+//!   goes away and a screenshot shows the whole page (the Word fidelity
+//!   harness, `WordFidelityOTests`).
+//! - `scroll:<points>`: scrolls whatever sits under the middle of the
+//!   window down by that many points, as one precise pointer scroll, so a
+//!   screenshot can show the next stretch of a long page exactly.
 //! - `sleep:<ms>`: waits before the next step, so a test can type first.
 //!   The safe-save test (`SafeSaveJTests`) then saves with
 //!   `action:markie::Save`, because a Command-S from XCUITest waits for the
@@ -145,6 +151,26 @@ pub fn run(window: AnyWindowHandle, cx: &mut App) {
                     let _ = cx.update(|cx| match cx.build_action(name, None) {
                         Ok(action) => cx.dispatch_action(&*action),
                         Err(e) => eprintln!("markie-rs: probe action {name}: {e}"),
+                    });
+                    None
+                }
+                "blur" => {
+                    let _ = window.update(cx, |_, window, cx| window.blur(cx));
+                    None
+                }
+                s if s.starts_with("scroll:") => {
+                    let points: f32 = s["scroll:".len()..].parse().unwrap_or(0.);
+                    let _ = window.update(cx, |_, window, cx| {
+                        use gpui_kit::{point, px, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+                        let size = window.viewport_size();
+                        let event = ScrollEvent {
+                            position: point(size.width / 2., size.height / 2.),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(-points))),
+                            modifiers: Modifiers::default(),
+                            touch_phase: TouchPhase::Moved,
+                            source: ScrollSource::Pointer,
+                        };
+                        window.dispatch_event(PlatformInput::Scroll(event), cx);
                     });
                     None
                 }

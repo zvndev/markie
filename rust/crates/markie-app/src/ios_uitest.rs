@@ -13,6 +13,9 @@
 //! scenes. A test that opens a second window leaves it up otherwise, and
 //! iPadOS brings it back at every later launch, so the next tests' element
 //! queries time out with two scenes up.
+//!
+//! `new-window@N` opens a second window, as ⌥⌘N does, so a test can leave a
+//! scene session over for the next launch (LaunchLTests, lane L).
 
 use std::time::Duration;
 
@@ -49,6 +52,15 @@ pub fn start(window: AnyWindowHandle, workspace: Entity<crate::workspace::Worksp
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs_f32(at.max(0.))).await;
                 let _ = cx.update(close_all_but_the_oldest);
+            })
+            .detach();
+            continue;
+        }
+        #[cfg(target_os = "ios")]
+        if name == "new-window" {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs_f32(at.max(0.))).await;
+                let _ = cx.update(crate::ios_windows::open_window);
             })
             .detach();
             continue;

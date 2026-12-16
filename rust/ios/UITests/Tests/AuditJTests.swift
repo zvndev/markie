@@ -37,8 +37,8 @@ final class AuditJTests: XCTestCase {
     }
 
     override func setUpWithError() throws {
-        // Run by scripts/ios-uitest-audit.sh, which seeds the fixtures; skipped
-        // in the one-run suite (ios-uitest-all.sh).
+        // Run by scripts/ios-uitest-audit.sh and the one-run suite
+        // (ios-uitest-all.sh), which seed the fixtures and set J_AUDIT.
         guard env["J_AUDIT"] == "1" else {
             throw XCTSkip("audit fixtures not seeded (run scripts/ios-uitest-audit.sh)")
         }
@@ -143,6 +143,12 @@ final class AuditJTests: XCTestCase {
         at(110, 330).tap()     // the first card: Everything.wd
         step(4)
         shot("k07-6-wd-in-second-window")
+        // Back to one window, as A5 does, so later tests start with one scene.
+        app.terminate()
+        app.launchEnvironment["MARKIE_UITEST_ACTIONS"] = "one-window@3"
+        app.launch()
+        step(6)
+        app.terminate()
     }
 
     func testK08Mp4() {

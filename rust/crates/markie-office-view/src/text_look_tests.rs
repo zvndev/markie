@@ -6,6 +6,7 @@
 
 use gpui_kit::*;
 use markie_office::model::{Block, TextEffect};
+use markie_office::zip::{ZipEntry, write_zip};
 
 use super::frame_tests::{draw, open_view, test_app};
 use super::{FlowObject, FlowStroke, WordView, effect_copies, word_underline};
@@ -161,6 +162,50 @@ fn right_to_left_paragraphs_start_at_the_right() {
         let id = paragraph(&window, starts);
         let b = bounds(&window, &id).unwrap();
         assert!(caret_x(&window, &id, 0) > f32::from(b.center().x), "{starts} starts right of the middle");
+    }
+}
+
+/// Hebrew words a little wider than their line, in right-to-left paragraphs
+/// and left-to-right ones, as in a narrow table cell. GPUI's split of a
+/// shaped line assumes its glyphs are in byte order: cutting such a word in
+/// its first half overflowed and panicked. The word now runs past the line's
+/// end instead.
+#[::core::prelude::v1::test]
+fn a_right_to_left_word_wider_than_its_line_is_drawn() {
+    let letters: Vec<char> = "אבגדהוזחטיכלמנסעפצקרשת".chars().collect();
+    let words: Vec<String> = (2..40).map(|n| letters.iter().cycle().take(n).collect()).collect();
+    let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    // Indents leave a line under 30 points wide.
+    let narrow = r#"<w:ind w:left="4000" w:right="4800"/>"#;
+    let mut body = String::new();
+    for word in &words {
+        body.push_str(&format!(r#"<w:p><w:pPr><w:bidi/>{narrow}</w:pPr><w:r><w:rPr><w:rtl/></w:rPr><w:t>{word}</w:t></w:r></w:p>"#));
+        body.push_str(&format!(r#"<w:p><w:pPr>{narrow}</w:pPr><w:r><w:t xml:space="preserve">A {word} B</w:t></w:r></w:p>"#));
+    }
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {w}><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+    );
+    let types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let bytes = write_zip(
+        &[ZipEntry::new("[Content_Types].xml", types), ZipEntry::new("_rels/.rels", rels), ZipEntry::new("word/document.xml", document)],
+        Default::default(),
+    )
+    .unwrap();
+    let mut app = test_app();
+    let mut window = open_view(&mut app, &bytes, size(px(1000.), px(1400.)));
+    window.update(|v, _, _| {
+        v.draw_all = true;
+        v.set_zoom(1.0);
+    });
+    for _ in 0..3 {
+        draw(&mut app, &window);
+    }
+    for word in &words {
+        for starts in [word.clone(), format!("A {word} ")] {
+            let id = paragraph(&window, &starts);
+            assert!(bounds(&window, &id).is_some(), "{starts} is drawn");
+        }
     }
 }
 

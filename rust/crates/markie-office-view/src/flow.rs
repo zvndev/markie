@@ -799,7 +799,15 @@ fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
                     reach = reach.max(stop - tabs.origin - shift);
                 }
             }
-            while x + token.fit > line_limit(&rows).max(reach) + slack && token.end - token.start > 1 && token.line.x_for_index(1) < token.fit {
+            // A word wider than the line is cut across lines, except a
+            // right-to-left one: its glyphs are not in byte order, and
+            // GPUI's split assumes they are (it overflowed and panicked).
+            // That word runs past the line's end instead.
+            while x + token.fit > line_limit(&rows).max(reach) + slack
+                && token.end - token.start > 1
+                && !text[token.start..token.end].chars().any(is_rtl)
+                && token.line.x_for_index(1) < token.fit
+            {
                 let room = line_limit(&rows).max(reach) - x;
                 if room <= px(0.) && !row.is_empty() {
                     rows.push((std::mem::take(&mut row), false));

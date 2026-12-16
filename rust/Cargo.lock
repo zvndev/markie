@@ -5677,6 +5677,8 @@ name = "markie-office-view"
 version = "0.10.3"
 dependencies = [
  "gpui-kit",
+ "gpui-pre",
+ "gpui-pre-apple",
  "markie-core",
  "markie-office",
  "miniz_oxide 0.8.9",

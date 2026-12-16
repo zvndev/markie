@@ -91,6 +91,9 @@ pub struct RunDisplay {
     pub small_caps: bool,
     /// `w:vanish`: Word does not draw it.
     pub hidden: bool,
+    /// A table of contents entry in the Hyperlink style. Word draws it in
+    /// the entry's own look, not blue and underlined.
+    pub plain_link: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

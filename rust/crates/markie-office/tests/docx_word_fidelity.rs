@@ -212,3 +212,16 @@ fn a_table_styles_header_row_and_first_column_do_not_cancel_bold() {
     assert_eq!(bold("Total"), Some(true));
     assert_eq!(bold("14"), None);
 }
+
+#[test]
+fn a_table_of_contents_entry_in_the_hyperlink_style_is_drawn_plain() {
+    let (d, _) = corpus("21-table-of-contents.docx");
+    assert_eq!(paragraph(&d, "Overview\t").style_id.as_deref(), Some("TOC1"));
+    // The entry's run is in the Hyperlink style, which Word does not draw in a table of contents.
+    let in_toc = d.paragraphs.iter().filter(|p| p.style_id.as_deref() == Some("TOC1")).flat_map(|p| p.runs.iter()).find(|r| r.text == "Overview").unwrap();
+    assert!(in_toc.display.plain_link);
+    assert_eq!(in_toc.resolved_style.as_ref().and_then(|s| s.color.as_deref()).map(str::to_ascii_lowercase).as_deref(), Some("0563c1"));
+    // The heading it points to is not a link.
+    let heading = d.paragraphs.iter().find(|p| p.style_id.as_deref() == Some("Heading1") && p.text == "Overview").unwrap();
+    assert!(!heading.runs[0].display.plain_link);
+}

@@ -194,7 +194,11 @@ pub(crate) fn run_display(resolver: &StyleResolver, table: &[&XmlElement], parag
     let last = |pick: &dyn Fn(&RunLayer) -> Option<Option<String>>| layers.iter().rev().find_map(|l| pick(l)).flatten();
     let highlight = last(&|l| l.background.clone());
     let shade = last(&|l| l.shading.clone());
+    // Built-in style names are English in every copy of Word ("toc 1", "Hyperlink"); ids may be translated.
+    let name = |kind: &str, id: Option<&str>| resolver.style_chain(kind, id).last().and_then(|d| val(word_child(Some(d), "name"))).map(str::to_ascii_lowercase);
+    let toc_entry = name("paragraph", paragraph_style).is_some_and(|n| n.strip_prefix("toc ").is_some_and(|level| matches!(level, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")));
     RunDisplay {
+        plain_link: toc_entry && name("character", character_style).as_deref() == Some("hyperlink"),
         strike: toggles[0],
         double_strike: toggles[1],
         caps: toggles[2],

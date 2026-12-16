@@ -227,6 +227,9 @@ def markie(files, pages, out, shots_dir):
     listing = out / "markie.list"
     lines = []
     for f in files:
+        # ios-word-fidelity.sh skips a file whose last screen is there, so clear old shots.
+        for old in shots.glob(f"{f.stem}-s*.png"):
+            old.unlink()
         page_points = 792
         if pages.get(f.stem):
             w, h = Image.open(pages[f.stem][0]).size

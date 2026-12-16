@@ -30,6 +30,9 @@ for meta in "$GROUPS_DIR"/*/.com.apple.mobile_container_manager.metadata.plist; 
 done
 [[ -n "$LOCAL" ]] || { echo "the Files app's local storage was not found" >&2; exit 1; }
 DATA="$(xcrun simctl get_app_container "$UDID" com.zvn.markie.rs.ipadspike data)"
+# The tests read the screen in light appearance: LaunchLTests counts a launch
+# as drawn once its screenshot is bright (as ios-word-fidelity.sh also sets).
+xcrun simctl ui "$UDID" appearance light
 
 # The spike's and lane E's documents.
 mkdir -p "$DATA/Documents/Markie" "$DATA/tmp" "$LOCAL/Field notes"

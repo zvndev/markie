@@ -35,6 +35,9 @@ pub(super) struct IosApplicationState {
     finish_launching: CallbackSlot<Box<dyn FnOnce()>>,
     // Markie patch (lane L): GPUI's launch callback has run, in a scene on screen.
     launched: Cell<bool>,
+    // Markie patch (lane L): the scene `fill_scene` is opening a window for,
+    // so the window reopen opens lands in it (scene_support::window_scene).
+    filling: RefCell<Option<Retained<UIScene>>>,
     pub(super) quit: CallbackSlot<Box<dyn FnMut()>>,
     pub(super) open_urls: CallbackSlot<Box<dyn FnMut(Vec<String>)>>,
     pub(super) app_lifecycle: CallbackSlot<Box<dyn FnMut(AppLifecyclePhase)>>,
@@ -154,17 +157,18 @@ impl IosApplicationState {
     }
 
     /// Markie patch: a connected scene no window has claimed yet, for a new
-    /// window to open in. One on screen comes first (lane L), so a launch
-    /// window never lands in a scene iPadOS keeps out of sight.
+    /// window to open in. The scene `fill_scene` is filling comes first, then
+    /// one on screen (lane L), so a launch window never lands in a scene
+    /// iPadOS keeps out of sight (scene_support::window_scene).
     pub(super) fn window_scene(&self) -> Option<Retained<UIWindowScene>> {
         let scenes = self.scenes.borrow();
-        let free = |entry: &&SceneEntry| entry.scene.is_some() && entry.window.upgrade().is_none();
-        scenes
-            .iter()
-            .filter(free)
-            .find(|entry| entry.foreground)
-            .or_else(|| scenes.iter().find(free))
-            .and_then(|entry| entry.scene.clone())
+        let states: Vec<SceneState> = scenes.iter().map(SceneEntry::state).collect();
+        let filling = self
+            .filling
+            .borrow()
+            .as_ref()
+            .and_then(|filling| scenes.iter().position(|entry| entry.is_scene(filling)));
+        scene_support::window_scene(&states, filling).and_then(|index| scenes[index].scene.clone())
     }
 
     /// Markie patch: the window's scene, for the root view controller.
@@ -317,7 +321,9 @@ impl IosApplicationState {
             return;
         }
         super::trace::trace!("scene {} has no window: reopen", scene.session().persistentIdentifier());
+        let previous = self.filling.replace(Some(scene.retain()));
         self.reopen.with(|callback| callback());
+        *self.filling.borrow_mut() = previous;
         let session = {
             let mut scenes = self.scenes.borrow_mut();
             let Some(index) = scenes.iter().position(|entry| entry.is_scene(scene)) else {
@@ -344,13 +350,27 @@ impl IosApplicationState {
     ///
     /// A scene that connects out of sight after the launch is filled at once
     /// (`scene_connected`). One that connects out of sight before it waits:
-    /// the app has no windows to open until it launches.
+    /// the app has no windows to open until it launches. It is filled right
+    /// after the launch, so no connected scene stays free for the next
+    /// window the user opens to land in out of sight.
     fn scene_on_screen(&self, scene: &UIScene) {
         if let Some(launch) = self.finish_launching.take() {
             super::trace::trace!("launch in scene {}", scene.session().persistentIdentifier());
             self.launched.set(true);
             // GPUI's first window opens in this scene (window_scene).
             launch();
+            let unfilled: Vec<Retained<UIWindowScene>> = {
+                let scenes = self.scenes.borrow();
+                let states: Vec<SceneState> = scenes.iter().map(SceneEntry::state).collect();
+                let launch_scene = scenes.iter().position(|entry| entry.is_scene(scene));
+                scene_support::unfilled_after_launch(&states, launch_scene)
+                    .into_iter()
+                    .filter_map(|index| scenes[index].scene.clone())
+                    .collect()
+            };
+            for other in unfilled {
+                self.fill_scene(&other);
+            }
             return;
         }
         self.fill_scene(scene);

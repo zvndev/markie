@@ -31,7 +31,7 @@ rows, or pieces of a row that the Mac audit did not score.
 |---|---|---|---|
 | 1 | Saves to files outside Markie (Files app, other providers) are coordinated and swapped in whole; a kill mid-save leaves the old file intact; security-scoped access is refreshed after the save. | 17.309b, 20.347 | `SafeSaveJTests` J1 (old way cut a 230,006 byte file to 115,011) and J2 (killed mid-save, file byte-identical; recovered edit saves; Recent reopens; second save lands). `outside.rs` unit tests. J-1-1, J-2-1 to J-2-5 |
 | 2 | Native alerts for every GPUI prompt. GPUI's fallback in-window prompt could not be tapped on iPad, so 19 confirmations (Word review comments before PDF and print, vault, Make Private, Cloud, untrusted share host, agent token revoke, account, overwrite, crash log) were dead ends. They now use `UIAlertController`. | 17.304, 23.6, 22.P2, 31.482 | `AuditJTests` K02, K03, K13; J-3-1, J-3-2 |
-| 3 | Help › Reveal Crash Log did nothing: GPUI runs app-level action handlers inside the window update, so the handler's own window update failed silently. Deferred on iOS. | 27.429, 27.432 | `AuditJTests` K13 (alert text asserted, OK dismisses it); J-3-2 |
+| 3 | Help › Reveal Crash Log did nothing: GPUI runs app-level action handlers inside the window update, so the handler's own window update failed silently. Deferred on iOS, and on the Mac too since [ENG-9513](https://gocircular.dev/s/vgbdje6), which had the same bug. | 27.429, 27.432 | `AuditJTests` K13 (alert text asserted, OK dismisses it); J-3-2. Mac: `logs.rs` unit test `reveal_runs_after_a_window_dispatch` |
 | 4 | iPad words where the Mac's were wrong: "iPadOS didn't let Markie look inside", no "macOS will ask first", "Moving from another device?", "This iPad" in vault messages and Settings › Account, Remote agents intro without "agents on this computer". | 31.476, 22.375, 15.15 | `AuditJTests` K09, K14, K15, K16; J-4-1, J-4-2, J-4-3 |
 | 5 | Links in web views (Darkmown preview, video player) did nothing on iPad: they were handed to `/usr/bin/open`, and iPadOS runs no child processes. They now go to `UIApplication openURL`. | 18.5, 18.7, 18.9, 31.483 | `AuditJTests` K19: the web link opens Safari; J-5-1, J-5-2 |
 
@@ -42,9 +42,12 @@ Lane K ([ENG-9510](https://gocircular.dev/s/vyc3dus)) later fixed the keyboard g
 | Gap | Where | Estimate |
 |---|---|---|
 | Local agents on iPad. See "Agents on iPad" below. | new work | 3 to 5 days |
-| Mac bug found, not fixed (the Mac must not change): Help › Reveal Crash Log likely does nothing on the Mac either, for the same reason as fix 3. | `main.rs`, Mac | 30 min, Mac lane |
-| Darkmown trust is per window: a `.wd` trusted in one window opens untrusted in a second window. The Mac has one window, so this never came up. | `darkmown.rs` | 1 to 2 h, if wanted |
 | Now and then a launch shows a black window and never draws, while the main run loop stays idle and answers. It happened 4 times in about 80 test launches, always after earlier tests had opened a second window (the "2 Hidden Windows" pill). The likely cause: iPadOS restores a leftover scene session that Markie gives no GPUI window. It makes K13, K16 and J2 fail when they land on such a launch. Each passes alone. | lane A area, scene sessions in `gpui-pre-ios` | 2 to 4 h |
+
+Fixed since, in [ENG-9513](https://gocircular.dev/s/vgbdje6):
+
+- Help › Reveal Crash Log did nothing on the Mac either, for the same reason as fix 3. Both platforms now share the deferred handler (`logs::bind_reveal_actions`).
+- Darkmown trust was per window: a `.wd` trusted in one window opened untrusted in a second. Trust, Reset state and Revoke trust now reach every window showing the same text (`darkmown.rs`). Trust still lasts only while Markie runs. `AuditJTests` K20; N-1, N-2.
 
 ### Needs a real iPad or a real account
 
@@ -80,7 +83,7 @@ agent may reach. An on-device MCP server is not possible on iPadOS.
 
 | View | Portrait | Landscape | Second window | Notes |
 |---|---|---|---|---|
-| Darkmown preview (`.wd`) | Works | Works, relaid out | Works | Untrusted preview runs no scripts; Trust, Reset state and Revoke trust work. Trust is per window (gap above). `AuditJTests` K07; J-6-1 to J-6-3 |
+| Darkmown preview (`.wd`) | Works | Works, relaid out | Works | Untrusted preview runs no scripts; Trust, Reset state and Revoke trust work, in every window showing the same text ([ENG-9513](https://gocircular.dev/s/vgbdje6)). `AuditJTests` K07, K20; J-6-1 to J-6-3, N-1, N-2 |
 | Darkmown pictures and web links | Works (fixed) | not separately | not separately | Super-nightly features on the Mac too (`MARKIE_RS_NIGHTLY=1`). With them on, a picture beside the file shows on its `markie-asset://` scope, and a web link opens Safari (fix 5). `AuditJTests` K19 |
 | Inline MP4 (`markie-video://`) | Works | follows the document | not separately | Plays with WebKit controls; time advances. `AuditJTests` K08; J-6-4 |
 | Live Docs site preview | Not on iPad by design | | | Needs a dev server child process |

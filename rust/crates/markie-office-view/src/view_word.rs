@@ -127,6 +127,8 @@ impl WordView {
         // Page view: a header's cells are drawn from the header (view_page.rs), and rows report where pages may break.
         let story = self.story.borrow().clone();
         let probe = self.take_row_probe();
+        // A slice of a long table on one page draws only its rows (view_page.rs).
+        let shown = if depth == 0 { self.rows_window.borrow_mut().take() } else { None };
         let display = &table.display;
         let grid = &display.grid_points;
         let total: f64 = grid.iter().sum();
@@ -160,7 +162,8 @@ impl WordView {
                 Some("right" | "end") => t.ml_auto(),
                 _ => t.ml(indent),
             })
-            .children(rows.iter().enumerate().map(|(r, row)| {
+            .children(shown.as_ref().filter(|w| w.above > 0.0).map(|w| div().flex_none().h(px(w.above))))
+            .children(rows.iter().enumerate().filter(|(r, _)| shown.as_ref().is_none_or(|w| w.rows.contains(r))).map(|(r, row)| {
                 let row_end = row.last().map_or(0, |(s, n, _)| s + n);
                 h_flex().w_full().items_stretch().relative().children(probe.as_ref().map(super::page::row_probe)).children(row.iter().map(|&(start, span, cell)| {
                     let own = &cell.display;

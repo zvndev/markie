@@ -35,7 +35,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use markie_office::docx::format_page_number;
-use markie_office::model::{Block, BorderStyle, FloatTop, PageField, Paragraph, RichDocument, Section, Story, Table};
+use markie_office::model::{Block, BorderStyle, FloatTop, PageField, Paragraph, RichDocument, Section, Story, Table, TextPosition};
 
 use super::float::Placed;
 use super::{PageColors, WordView, rgb_hsla};
@@ -65,6 +65,17 @@ pub(super) struct FootRef {
 
 /// Where a copy of a block is clipped to its slice, set as it is laid out.
 pub(super) type Clip = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// The rows a table's copy draws for one slice of it: the rows the slice
+/// shows, after one spacer as tall as the rows above them were measured.
+/// A long table split across pages then lays out a page of rows a page,
+/// not the whole table on every page it reaches.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RowWindow {
+    pub rows: Range<usize>,
+    /// The bottom of the row above the first drawn, below the table's top.
+    pub above: f32,
+}
 
 /// A section's page in pixels at the view's zoom.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +120,8 @@ pub(super) struct Probe {
     pub rows: RefCell<Vec<f32>>,
     /// The bytes of its footnotes' marks.
     pub marks: Vec<usize>,
+    /// A table's: each line's top and bottom in its cells' paragraphs.
+    pub lines: RefCell<Vec<(f32, f32)>>,
 }
 
 impl Probe {
@@ -127,6 +140,31 @@ impl Probe {
         let layout = self.layout.borrow();
         let cuts: Vec<f32> = layout.as_ref()?.line_bottoms().into_iter().map(|b| near(f32::from(b))).collect();
         (!cuts.is_empty()).then(|| cuts.into())
+    }
+
+    /// Where a table's rows may break inside them, below a table whose top
+    /// is `top`: the ends of lines that no line in another cell crosses.
+    fn splits(&self, top: Pixels) -> Option<Rc<[f32]>> {
+        let lines = self.lines.borrow();
+        if lines.is_empty() || self.rows.borrow().is_empty() {
+            return None;
+        }
+        let top = f32::from(top);
+        let near = |y: f32| ((y - top) * 64.0).round() / 64.0;
+        // The parts of the table some line covers, merged.
+        let mut spans: Vec<(f32, f32)> = lines.iter().map(|&(t, b)| (near(t), near(b))).collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut covered: Vec<(f32, f32)> = Vec::with_capacity(spans.len());
+        for (t, b) in spans {
+            match covered.last_mut() {
+                Some(last) if t < last.1 - 0.5 => last.1 = last.1.max(b),
+                _ => covered.push((t, b)),
+            }
+        }
+        // A line's end inside none of them: the ends of the merged spans.
+        let mut splits: Vec<f32> = covered.iter().map(|s| s.1).collect();
+        splits.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        (!splits.is_empty()).then(|| splits.into())
     }
 
     /// Where the line holding each footnote mark ends, below a block whose top is `top`.
@@ -258,7 +296,10 @@ pub(super) fn papers(doc: &RichDocument, zoom: f32) -> (Vec<Paper>, Vec<Geometry
         let c = &section.columns;
         let count = c.count.max(1) as usize;
         let columns: Vec<(f32, f32)> = if c.widths.len() == count && count > 1 {
-            c.widths.iter().map(|&(w, s)| (w as f32 * scale, s as f32 * scale)).collect()
+            // Columns wider together than the body are narrowed to fit it.
+            let total: f32 = c.widths.iter().map(|&(w, s)| (w + s) as f32 * scale).sum();
+            let fit = if total > body { body / total } else { 1.0 };
+            c.widths.iter().map(|&(w, s)| ((w as f32 * scale * fit).max(1.0), s as f32 * scale * fit)).collect()
         } else {
             let space = c.space_points as f32 * scale;
             let w = ((body - space * (count as f32 - 1.0)) / count as f32).max(1.0);
@@ -316,7 +357,7 @@ fn with_room(mut flow: Flow, room: f32) -> Flow {
     if room > 0.0 {
         flow.height += room;
         flow.before = 0.0;
-        for cut in &mut flow.cuts {
+        for cut in flow.cuts.iter_mut().chain(flow.splits.iter_mut()) {
             *cut += room;
         }
     }
@@ -327,6 +368,7 @@ fn flow_of(slot: &Slot) -> Flow {
     let meta = slot.meta.as_deref().cloned().unwrap_or_default();
     let mut flow = meta.flow;
     flow.height = slot.size();
+    flow.splits = slot.splits.as_deref().map(<[f32]>::to_vec).unwrap_or_default();
     flow.cuts = match &slot.cuts {
         Some(cuts) => cuts.to_vec(),
         None if flow.table => {
@@ -345,7 +387,8 @@ fn flow_of(slot: &Slot) -> Flow {
 
 impl WordView {
     /// What block `block` brings to pagination, at the view's zoom.
-    pub(super) fn block_meta(&self, block: &Block, hint: BreakHint) -> Meta {
+    /// `collapse` is the space the block above leaves, as it is drawn.
+    pub(super) fn block_meta(&self, block: &Block, hint: BreakHint, collapse: f32) -> Meta {
         let scale = PX_PER_POINT * self.zoom;
         match block {
             Block::Paragraph(id) => {
@@ -355,8 +398,13 @@ impl WordView {
                 let size = layout::paragraph_size_points(p) as f32 * scale;
                 let line = (size * look.line_multiple as f32).max(size * 1.15);
                 let d = &p.display;
+                // The space before as the paragraph pads it: Word's whole, or
+                // in RTF and ODT what CSS leaves past the space above it. A
+                // page's top drops exactly that, so its first line shows.
+                let before = look.before_points as f32 * scale;
+                let before = if look.word_lines { before } else { (before - collapse).max(0.0) };
                 let flow = Flow {
-                    before: if pictures { 0.0 } else { look.before_points as f32 * scale },
+                    before: if pictures { 0.0 } else { before },
                     after: f32::from(self.after_px(p)),
                     keep_next: d.keep_next,
                     keep_lines: d.keep_lines,
@@ -430,10 +478,88 @@ impl WordView {
         })
     }
 
-    /// The width block `i` is laid out at in Page view: its section's first column.
+    /// The rows of table block `i` a slice from `from` to `to` (in its flow,
+    /// objects' room included) shows, once its rows are measured.
+    fn row_window(&self, i: usize, from: f32, to: f32) -> Option<RowWindow> {
+        let Some(Block::Table(id)) = self.sheet.blocks.get(i) else { return None };
+        let slot = self.sheet.slots.get(i)?;
+        let cuts = slot.cuts.as_ref().filter(|_| slot.height.is_some())?;
+        let rows = self.editor.rich().tables.iter().find(|t| &t.id == id)?.rows.len();
+        if cuts.len() != rows || rows == 0 {
+            return None;
+        }
+        let room = self.float_reserve(i);
+        let (from, to) = (from - room, to - room);
+        // From the first row reaching below the slice's top to the one holding its foot.
+        let end = (cuts.partition_point(|&c| c < to - 0.5) + 1).min(rows);
+        let start = cuts.partition_point(|&c| c <= from + 0.5).min(end.saturating_sub(1));
+        Some(RowWindow { rows: start..end, above: if start == 0 { 0.0 } else { cuts[start - 1] } })
+    }
+
+    /// The width block `i` is laid out at in Page view, in whichever column
+    /// it lands: its section's narrowest column, so its breaks hold in every
+    /// column and no copy runs past its column. Columns of unequal width
+    /// wait on a layout per column width (lane R).
     pub(super) fn page_block_width(&self, i: usize) -> f32 {
         let s = section_of(&self.page.geometry, i);
-        self.page.papers.get(s).and_then(|p| p.columns.first()).map_or(600.0, |c| c.0)
+        self.page.papers.get(s).and_then(|p| p.columns.iter().map(|c| c.0).reduce(f32::min)).unwrap_or(600.0)
+    }
+
+    /// The page holding a text position's line: where last frame drew it,
+    /// else where its line or table row falls in its block's slices, else
+    /// its block's first page.
+    pub(super) fn position_page(&self, position: &TextPosition, last_sheet: Option<f32>) -> Option<usize> {
+        let plan = &self.page.plan;
+        let block = *self.sheet.block_of.get(position.paragraph_id.as_str())?;
+        let first = *plan.page_of.get(block)?;
+        let painted = self.painted.borrow();
+        let copies = painted.get(&position.paragraph_id);
+        // Drawn last frame in a copy that shows its line.
+        if let (Some(copies), Some(sheet)) = (copies, last_sheet)
+            && let Some(y) = copies.shown_caret(position.offset)
+        {
+            let y = f32::from(y) - sheet;
+            let p = self.page.tops.partition_point(|&t| t <= y).saturating_sub(1);
+            if p < plan.pages.len() {
+                return Some(p);
+            }
+        }
+        // A footnote sits whole at its page's foot.
+        if plan.pages.get(first).is_some_and(|page| page.notes.iter().any(|n| n.0 == block)) {
+            return Some(first);
+        }
+        let slot = self.sheet.slots.get(block)?;
+        let cuts = slot.cuts.as_deref().unwrap_or(&[]);
+        let room = self.float_reserve(block);
+        // The top of its line or row, below the block's top.
+        let line_top = |k: usize| if k == 0 { 0.0 } else { cuts.get(k - 1).copied().unwrap_or(0.0) };
+        let offset = match self.sheet.blocks.get(block)? {
+            Block::Paragraph(_) => {
+                let k = match copies.and_then(|c| c.line_of(position.offset)).map(|l| l.0) {
+                    Some(k) => k,
+                    None => {
+                        let len = self.editor.paragraph(&position.paragraph_id).map_or(1, |p| p.text.len().max(1));
+                        cuts.len() * position.offset.min(len) / len
+                    }
+                };
+                line_top(k)
+            }
+            Block::Table(id) => {
+                let table = self.editor.rich().tables.iter().find(|t| &t.id == id)?;
+                line_top(self.row_of(table, &position.paragraph_id, 0).unwrap_or(0))
+            }
+        };
+        Some(plan.locate(block, room + offset + 1.0).map_or(first, |l| l.0))
+    }
+
+    /// Where the view stands in the pages, for a switch to Continuous view:
+    /// the block at its top, how far down it as a share of its height, and
+    /// how far below the view's top that point is.
+    pub(super) fn page_switch_anchor(&self) -> Option<(usize, f32, f32)> {
+        let view_top = -f32::from(self.scroll.offset().y) - SURFACE_PAD;
+        let (block, offset, below) = self.page_anchor(None, view_top)?;
+        let height = self.sheet.slots.get(block).map_or(0.0, Slot::size) + self.float_reserve(block);
+        Some((block, if height > 0.0 { (offset / height).clamp(0.0, 1.0) } else { 0.0 }, below))
     }
 
     /// The point the view holds on while pages change under it, in the
@@ -512,6 +638,8 @@ impl WordView {
             }
         }
         self.page.zoom = self.zoom;
+        // Where last frame drew the sheet, for finding the caret's page in its copies.
+        let last_sheet = self.page.seen.borrow().sheet;
         *self.page.seen.borrow_mut() = Seen::default();
         self.sheet.floated.clear();
         self.sheet.caret = self.sheet.block_of.get(self.editor.focus.paragraph_id.as_str()).copied();
@@ -532,14 +660,12 @@ impl WordView {
         for (p, flag) in drawn.iter_mut().enumerate() {
             *flag = tops[p + 1] >= top - spare && tops[p] <= top + height + spare;
         }
-        for id in [&self.editor.focus.paragraph_id, &self.editor.anchor.paragraph_id] {
-            let Some(&block) = self.sheet.block_of.get(id.as_str()) else { continue };
-            let Some(&first) = plan.page_of.get(block) else { continue };
-            // Every page the block reaches: its text layouts answer the caret and the input method.
-            let mut p = first;
-            while p < plan.pages.len() && (p == first || plan.pages[p].pieces().any(|x| x.block == block)) {
+        // The caret's page and the selection anchor's: their copies answer
+        // the caret and the input method. Not every page their block
+        // reaches: a long table's would be the whole document.
+        for position in [&self.editor.focus, &self.editor.anchor] {
+            if let Some(p) = self.position_page(position, last_sheet) {
                 drawn[p] = true;
-                p += 1;
             }
         }
         #[cfg(test)]
@@ -609,7 +735,7 @@ impl WordView {
             .map(|&i| {
                 let width = self.page_block_width(i);
                 self.measuring.set(true);
-                let element = self.block_copy(i, None, true, colors, window, cx);
+                let element = self.block_copy(i, None, true, None, colors, window, cx);
                 self.measuring.set(false);
                 div().absolute().top_0().left_0().w(px(width)).invisible().child(element).into_any_element()
             })
@@ -627,7 +753,8 @@ impl WordView {
 
     /// Block `i` built for one page: `clip` is the slice's clip when it is
     /// split, and `report` attaches its height and breaks for the next frame.
-    fn block_copy(&self, i: usize, clip: Option<Clip>, report: bool, colors: &PageColors, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn block_copy(&self, i: usize, clip: Option<Clip>, report: bool, rows: Option<RowWindow>, colors: &PageColors, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         // The sheet's blocks: the document's, then its notes' paragraphs (lane R).
         let Some(block) = self.sheet.blocks.get(i) else { return div().into_any_element() };
         let probe = report.then(|| {
@@ -640,9 +767,14 @@ impl WordView {
         let collapse = self.sheet.collapse.get(i).copied().unwrap_or(px(0.));
         *self.clip.borrow_mut() = clip;
         *self.probe.borrow_mut() = probe.clone();
+        // A table's cells report their lines, for breaking inside a row.
+        *self.cell_lines.borrow_mut() = probe.clone().filter(|_| matches!(block, Block::Table(_)));
+        *self.rows_window.borrow_mut() = rows;
         let (element, _) = self.block_element(block, BreakHint::default(), collapse, colors, window, cx);
         *self.clip.borrow_mut() = None;
         *self.probe.borrow_mut() = None;
+        *self.cell_lines.borrow_mut() = None;
+        *self.rows_window.borrow_mut() = None;
         let wrapper = div().relative().w_full().flex_none().child(element);
         let copy = match probe {
             Some(probe) => {
@@ -651,7 +783,8 @@ impl WordView {
                     move |bounds, _, _| {
                         let cuts = probe.cuts(bounds.top());
                         let marks = probe.marks(bounds.top());
-                        measured.borrow_mut().blocks.push((i, f32::from(bounds.size.width), f32::from(bounds.size.height), cuts, marks));
+                        let splits = probe.splits(bounds.top());
+                        measured.borrow_mut().blocks.push((i, f32::from(bounds.size.width), f32::from(bounds.size.height), cuts, marks, splits));
                     },
                     |_, _, _, _| {},
                 );
@@ -763,15 +896,22 @@ impl WordView {
 
     fn slice_element(&self, piece: &pages::Piece, last: bool, report: bool, colors: &PageColors, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if piece.from <= 0.0 && last && piece.header <= 0.0 {
-            return self.block_copy(piece.block, None, report, colors, window, cx);
+            return self.block_copy(piece.block, None, report, None, colors, window, cx);
         }
         let header = (piece.header > 0.0).then(|| {
             let clip: Clip = Rc::new(Cell::new(None));
-            let copy = self.block_copy(piece.block, Some(clip.clone()), false, colors, window, cx);
+            let copy = self.block_copy(piece.block, Some(clip.clone()), false, self.row_window(piece.block, 0.0, piece.header), colors, window, cx);
             clipped(copy, clip, 0.0, Some(piece.header))
         });
         let clip: Clip = Rc::new(Cell::new(None));
-        let copy = self.block_copy(piece.block, Some(clip.clone()), report, colors, window, cx);
+        // The copy that reports the table's heights draws every row; the
+        // rest draw the rows their slice shows. A table measured already
+        // keeps its heights until its content or the look changes, so it
+        // reports nothing and every copy draws only its rows.
+        let window_rows = self.row_window(piece.block, piece.from, piece.to);
+        let report = report && !(window_rows.is_some() && self.sheet.slots.get(piece.block).is_some_and(|s| s.height.is_some()));
+        let rows = if report { None } else { window_rows };
+        let copy = self.block_copy(piece.block, Some(clip.clone()), report, rows, colors, window, cx);
         let body = clipped(copy, clip, piece.from, (!last).then_some(piece.to - piece.from));
         v_flex().w_full().flex_none().children(header).child(body).into_any_element()
     }
@@ -798,7 +938,12 @@ impl WordView {
                     let last = piece.to >= self.sheet.slots.get(piece.block).map_or(0.0, Slot::size) + self.float_reserve(piece.block) - 0.01;
                     let report = !reported[piece.block];
                     reported[piece.block] = true;
-                    elements.push(self.piece_element(piece, last, report, colors, window, cx));
+                    // At the width its breaks were measured at, in every
+                    // column: a copy wrapped at another width would put other
+                    // lines in the slice.
+                    let at = self.page_block_width(piece.block);
+                    let element = self.piece_element(piece, last, report, colors, window, cx);
+                    elements.push(div().flex_none().w(px(at)).min_w(px(at)).child(element).into_any_element());
                 }
                 // Word's line between columns sits in the middle of the gap, as tall as the region.
                 let line = (c > 0 && separator).then(|| div().absolute().top_0().bottom_0().left(px(-gap / 2.0)).w(px(1.0)).bg(colors.text));
@@ -823,7 +968,7 @@ impl WordView {
             for &(b, _) in &page.notes {
                 let report = !reported[b];
                 reported[b] = true;
-                notes.push(self.block_copy(b, None, report, colors, window, cx));
+                notes.push(self.block_copy(b, None, report, None, colors, window, cx));
             }
             let scale = PX_PER_POINT * self.zoom;
             let rule = div().w(px((NOTE_RULE_POINTS * scale).min(width))).h(px((0.5 * scale).max(1.0))).bg(colors.text);
@@ -872,10 +1017,7 @@ impl WordView {
             lines
         });
         let (behind, front) = self.page_floats_layers(p, &paper, colors, window, cx);
-        let watermark = section.and_then(|s| {
-            let set = &s.headers;
-            [set.default, set.first, set.even].into_iter().flatten().find_map(|i| doc.pages.stories.get(i)?.watermark.clone())
-        });
+        let watermark = page_watermark(doc, page);
         div()
             .id(("word-page", p))
             .relative()
@@ -980,6 +1122,12 @@ pub(super) fn page_story(doc: &RichDocument, page: &pages::Page, footer: bool) -
     }
 }
 
+/// The watermark of the header `page` shows: a title page whose own header
+/// has none shows none, though its section's other headers do.
+pub(super) fn page_watermark(doc: &RichDocument, page: &pages::Page) -> Option<markie_office::model::Watermark> {
+    doc.pages.stories.get(page_story(doc, page, false)?)?.watermark.clone()
+}
+
 /// A page field's text on `page`: its number, the document's page count or
 /// its section's, each in its section's number format as LibreOffice shows
 /// them (an appendix numbered i, ii reads "page i of ii").
@@ -1012,6 +1160,28 @@ pub(super) fn shown_story(story: &Story, values: &dyn Fn(PageField) -> String) -
         shown.insert(paragraph.id.clone(), paragraph);
     }
     shown
+}
+
+/// Reports a table cell paragraph's lines to the table's probe as they are laid out.
+pub(super) fn line_probe(probe: &Rc<Probe>, layout: FlowLayout) -> AnyElement {
+    let probe = probe.clone();
+    canvas(
+        move |bounds, _, _| {
+            let mut top = f32::from(bounds.top());
+            let mut lines = probe.lines.borrow_mut();
+            for bottom in layout.line_bottoms() {
+                let bottom = f32::from(bottom);
+                lines.push((top, bottom));
+                top = bottom;
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
 }
 
 /// Reports a table row's bottom to the block's probe as it is laid out.

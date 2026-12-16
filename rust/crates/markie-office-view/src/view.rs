@@ -174,6 +174,50 @@ impl Painted {
         self.copies.first().map_or(index, |(layout, _)| layout.line_edge(index, end))
     }
 
+    /// Whether a window y is inside a copy's clip: on screen, as drawn.
+    fn shows(clip: &Option<page::Clip>, y: Pixels) -> bool {
+        match clip.as_ref().map(|c| c.get()) {
+            None => true,
+            Some(None) => false,
+            Some(Some(clip)) => y >= clip.top() && y <= clip.bottom(),
+        }
+    }
+
+    /// The window y of the middle of the caret's line before byte `index`,
+    /// in the copy that shows it; `None` when no copy does.
+    fn shown_caret(&self, index: usize) -> Option<Pixels> {
+        self.copies.iter().find_map(|(layout, clip)| {
+            let (at, height) = layout.caret(index);
+            let middle = at.y + height / 2.0;
+            Self::shows(clip, middle).then_some(middle)
+        })
+    }
+
+    /// The line the caret before byte `index` is on, and how many there are:
+    /// every copy has the same lines.
+    fn line_of(&self, index: usize) -> Option<(usize, usize)> {
+        self.copies.first().and_then(|(layout, _)| layout.line_of(index))
+    }
+
+    /// The byte nearest `x` on line `number`, in the copy that shows the line
+    /// (a later page's, for a paragraph split across pages), else the first.
+    /// `x` is from the left of the copy `from` measures it against, or in
+    /// the window when `from` is `None`.
+    fn index_on_line(&self, number: usize, x: Pixels, from: Option<Pixels>) -> Option<usize> {
+        let shown = self.copies.iter().find_map(|(layout, clip)| layout.line_middle(number).filter(|&y| Self::shows(clip, y)).map(|y| (layout, y)));
+        let (layout, y) = shown.or_else(|| self.copies.first().and_then(|(layout, _)| layout.line_middle(number).map(|y| (layout, y))))?;
+        let x = from.map_or(x, |left| layout.bounds().left() + (x - left));
+        Some(layout.index_at(point(x, y)))
+    }
+
+    /// The left edge of the copy that shows the caret before byte `index`.
+    fn caret_copy_left(&self, index: usize) -> Option<Pixels> {
+        self.copies.iter().find_map(|(layout, clip)| {
+            let (at, height) = layout.caret(index);
+            Self::shows(clip, at.y + height / 2.0).then(|| layout.bounds().left())
+        })
+    }
+
     /// The first copy's layout: the only one outside Page view's split blocks.
     #[cfg(test)]
     pub(crate) fn layout(&self) -> &FlowLayout {
@@ -240,6 +284,10 @@ struct SheetState {
     frame: Option<Frame>,
     /// Where the floating objects sit, and the room they keep (view_float.rs).
     floats: float::Floats,
+    /// After a switch from Page view: the block the view held, how far down
+    /// it as a share of its height, and how far below the view's top that
+    /// point sat. Held again once the first frame measured every block.
+    switched: Option<(usize, f32, f32)>,
 }
 
 /// The window's width, the outline, the tool panel and the scrollbar.
@@ -255,8 +303,9 @@ struct Measured {
 }
 
 /// A block's measure: its index, width, height and, in Page view, its
-/// breaks and where its footnotes' marks' lines end.
-type Report = (usize, f32, f32, Option<Rc<[f32]>>, Option<Rc<[(usize, f32)]>>);
+/// breaks, where its footnotes' marks' lines end, and where a table's rows
+/// may break inside them.
+type Report = (usize, f32, f32, Option<Rc<[f32]>>, Option<Rc<[(usize, f32)]>>, Option<Rc<[f32]>>);
 
 /// What bringing the sheet up to date found (`sync_sheet`).
 struct Synced {
@@ -390,10 +439,13 @@ pub struct WordView {
     measured: Rc<RefCell<Measured>>,
     /// Page view's pages (view_page.rs), and while a block is built for a
     /// page: the clip of the copy being built, what collects where the block
-    /// may break, and the header or footer whose paragraphs are drawn.
+    /// may break (and a table's lines in its cells), the rows a table's
+    /// slice draws, and the header or footer whose paragraphs are drawn.
     page: page::PageState,
     clip: RefCell<Option<page::Clip>>,
     probe: RefCell<Option<Rc<page::Probe>>>,
+    cell_lines: RefCell<Option<Rc<page::Probe>>>,
+    rows_window: RefCell<Option<page::RowWindow>>,
     story: RefCell<Option<Rc<HashMap<String, Paragraph>>>>,
     /// The document `images` was decoded from.
     images_key: Option<(u64, usize)>,
@@ -628,6 +680,8 @@ impl WordView {
             page: page::PageState::default(),
             clip: RefCell::new(None),
             probe: RefCell::new(None),
+            cell_lines: RefCell::new(None),
+            rows_window: RefCell::new(None),
             story: RefCell::new(None),
             images_key: None,
             #[cfg(test)]
@@ -859,11 +913,74 @@ impl WordView {
         let Some((caret, line_height)) = self.caret_window_point() else { return };
         let x = *self.goal_x.get_or_insert(caret.x);
         let y = if down { caret.y + line_height * 1.5 } else { caret.y - line_height * 0.5 };
-        let target = self.hit(point(x, y));
+        // The text under the point, when it is on a line further along the
+        // text. At a page's last line the point lands in the margin or the
+        // gap, nearest the caret's own line: the next line is then the next
+        // in the text, on the next page.
+        let target = self.hit(point(x, y)).filter(|t| self.beyond_line(t, down)).or_else(|| self.adjacent_line(x, down));
         match target {
-            Some(target) if target != self.editor.focus => self.editor.set_caret(target, extend),
-            _ => self.editor.move_to_document_edge(down, extend),
+            Some(target) => self.editor.set_caret(target, extend),
+            None => self.editor.move_to_document_edge(down, extend),
         }
+    }
+
+    /// Whether `target` is on another line than the caret's, further along
+    /// the text when `down`, else further back, in the caret's own story:
+    /// the footnotes at a page's foot, under its last line, are another, as
+    /// in Word.
+    fn beyond_line(&self, target: &TextPosition, down: bool) -> bool {
+        let focus = &self.editor.focus;
+        let (Some(at), Some(from)) = (self.editor.paragraph_index(&target.paragraph_id), self.editor.paragraph_index(&focus.paragraph_id)) else { return false };
+        if self.in_footnote(&target.paragraph_id) != self.in_footnote(&focus.paragraph_id) {
+            return false;
+        }
+        let (target_order, focus_order) = ((at, target.offset), (from, focus.offset));
+        let further = if down { target_order > focus_order } else { target_order < focus_order };
+        if !further || target.paragraph_id != focus.paragraph_id {
+            return further;
+        }
+        let painted = self.painted.borrow();
+        let line = |offset: usize| painted.get(&focus.paragraph_id).and_then(|p| p.line_of(offset)).map(|l| l.0);
+        line(target.offset) != line(focus.offset)
+    }
+
+    /// The line after the caret's in the text, or before it: in the caret's
+    /// paragraph, whose next line may be on the next page, else the first
+    /// line of the next paragraph or the last of the one before. At `x`
+    /// across the line, as near as it has text.
+    fn adjacent_line(&self, x: Pixels, down: bool) -> Option<TextPosition> {
+        let focus = &self.editor.focus;
+        let painted = self.painted.borrow();
+        if let Some(p) = painted.get(&focus.paragraph_id)
+            && let Some((line, lines)) = p.line_of(focus.offset)
+        {
+            let next = if down { (line + 1 < lines).then_some(line + 1) } else { line.checked_sub(1) };
+            if let Some(next) = next {
+                // The same paragraph: across from the caret on its copy, though the next line's copy is in another column.
+                let left = p.caret_copy_left(focus.offset);
+                let offset = p.index_on_line(next, x, left)?;
+                return Some(TextPosition { paragraph_id: focus.paragraph_id.clone(), offset });
+            }
+        }
+        let index = self.editor.paragraph_index(&focus.paragraph_id)?;
+        let paragraphs = &self.editor.doc().paragraphs;
+        // The next or previous paragraph in the caret's story: the body and
+        // its endnotes, or the footnotes.
+        let footnote = self.in_footnote(&focus.paragraph_id);
+        let same = |p: &&Paragraph| self.in_footnote(&p.id) == footnote;
+        let other = if down { paragraphs[index + 1..].iter().find(same) } else { paragraphs[..index].iter().rev().find(same) }?;
+        let end = self.editor.shown(other).0.len();
+        let offset = match painted.get(&other.id).and_then(|p| p.line_of(0).map(|(_, lines)| (p, lines))) {
+            Some((p, lines)) => p.index_on_line(if down { 0 } else { lines.saturating_sub(1) }, x, None).unwrap_or(if down { 0 } else { end }),
+            None if down => 0,
+            None => end,
+        };
+        Some(TextPosition { paragraph_id: other.id.clone(), offset })
+    }
+
+    /// Whether a paragraph is a footnote's, drawn at its page's foot.
+    fn in_footnote(&self, id: &str) -> bool {
+        self.editor.rich().notes.iter().any(|n| n.kind == NoteKind::Footnote && n.paragraph_ids.iter().any(|p| p == id))
     }
 
     fn move_line_edge(&mut self, end: bool, extend: bool) {
@@ -1312,12 +1429,16 @@ impl WordView {
         let indent = px(look.indent_px * zoom);
         let right = px(look.indent_right_px * zoom);
         let marker = look.marker.clone().map(|text| self.marker_element(paragraph, &look, text, colors, line_height));
+        // In a table Page view measures, each line, for where a row taller
+        // than a page may break (view_page.rs).
+        let lines = self.cell_lines.borrow().clone().map(|probe| page::line_probe(&probe, flow.layout().clone()));
         let text = div()
             .w_full()
             .relative()
             .when(!look.word_lines, |d| d.min_h(size * 1.4))
             .when_some(marker, |d, marker| d.child(div().absolute().top_0().left(px(look.marker_x_px * zoom)).child(marker)))
-            .child(flow);
+            .child(flow)
+            .children(lines);
         let content = |d: Div| {
             d.when(hint.empty_line_before(), |d| d.child(div().h(line_height)).child(self.break_marker(colors)))
                 .child(text)
@@ -1641,12 +1762,16 @@ impl WordView {
                 }
                 let fractions = layout::column_fractions(&content, zoom);
                 let probe = self.take_row_probe();
+                // A slice of a long table on one page draws only its rows,
+                // below the table's 1 px top border (view_page.rs).
+                let shown = self.rows_window.borrow_mut().take();
                 let element = v_flex()
                     .w_full()
                     .border_l_1()
                     .border_t_1()
                     .border_color(colors.rule)
-                    .children(table.rows.iter().map(|row| {
+                    .children(shown.as_ref().filter(|w| w.above > 1.0).map(|w| div().flex_none().h(px(w.above - 1.0))))
+                    .children(table.rows.iter().enumerate().filter(|(r, _)| shown.as_ref().is_none_or(|w| w.rows.contains(r))).map(|(_, row)| {
                         let last = row.cells.len().saturating_sub(1);
                         h_flex().w_full().items_stretch().relative().children(probe.as_ref().map(page::row_probe)).children(row.cells.iter().enumerate().map(|(column, cell)| {
                             let mut previous = px(0.);
@@ -1737,7 +1862,7 @@ impl WordView {
             let report = canvas(
                 move |bounds, window, _| {
                     let width = f32::from(bounds.size.width);
-                    measured.borrow_mut().blocks.push((i, width, f32::from(bounds.size.height), None, None));
+                    measured.borrow_mut().blocks.push((i, width, f32::from(bounds.size.height), None, None, None));
                     if let Some(cover) = &cover {
                         cover.set(Some(f32::from(bounds.top())));
                     }
@@ -1973,6 +2098,7 @@ impl WordView {
             let stamp = h.finish();
             let mut cuts = None;
             let mut marks = None;
+            let mut splits = None;
             let (guess, estimated) = match old.get(id.as_str()) {
                 Some(slot) if !look_changed && slot.stamp == stamp => {
                     slots.push(slot.clone());
@@ -1988,6 +2114,7 @@ impl WordView {
                     let ratio = old_zoom.map_or(1.0, |z| self.zoom / z);
                     cuts = slot.cuts.as_ref().map(|c| c.iter().map(|y| y * ratio).collect::<Vec<f32>>().into());
                     marks = slot.marks.as_ref().map(|m| m.iter().map(|&(at, y)| (at, y * ratio)).collect::<Vec<_>>().into());
+                    splits = slot.splits.as_ref().map(|s| s.iter().map(|y| y * ratio).collect::<Vec<f32>>().into());
                     (slot.size() * ratio, true)
                 }
                 // Page view: no break markers, at the block's own column's width.
@@ -1998,8 +2125,8 @@ impl WordView {
             // then moves by whole device pixels as estimates become heights,
             // and what is on screen keeps its exact pixels.
             let guess = (guess * scale).round() / scale;
-            let meta = paged.then(|| Rc::new(self.block_meta(block, hint)));
-            slots.push(Slot { id: id.clone(), stamp, height: None, guess, estimated, cuts, meta, marks });
+            let meta = paged.then(|| Rc::new(self.block_meta(block, hint, f32::from(collapse))));
+            slots.push(Slot { id: id.clone(), stamp, height: None, guess, estimated, cuts, meta, marks, splits });
             hints.push(hint);
             collapses.push(collapse);
             collapse = self.block_after(block, collapse);
@@ -2103,15 +2230,16 @@ impl WordView {
         let mut resized = false;
         let mut moved = false;
         if measured.keys == Some(keys) {
-            for (i, width, height, cuts, marks) in measured.blocks {
+            for (i, width, height, cuts, marks, splits) in measured.blocks {
                 if self.mode == ViewMode::Page {
                     // Each section has its own column width (view_page.rs).
                     if let Some(slot) = self.sheet.slots.get_mut(i)
-                        && (slot.height != Some(height) || slot.cuts != cuts || slot.marks != marks)
+                        && (slot.height != Some(height) || slot.cuts != cuts || slot.marks != marks || slot.splits != splits)
                     {
                         slot.height = Some(height);
                         slot.cuts = cuts;
                         slot.marks = marks;
+                        slot.splits = splits;
                         moved = true;
                     }
                     continue;
@@ -2139,6 +2267,10 @@ impl WordView {
 
     /// Bring the sheet up to date and pick this frame's blocks.
     fn plan_sheet(&mut self, window: &mut Window) -> Vec<Piece> {
+        // From Page view, the text at the view's top, held across the
+        // switch: the pages' margins and gaps leave the scroll offset elsewhere.
+        let from_page = self.sheet.look.is_some_and(|(_, mode, _)| mode == ViewMode::Page);
+        let switched = if from_page { self.page_switch_anchor() } else { None };
         let Synced { changed, look_changed, resized, old_frame, frame, scaled, old_look, .. } = self.sync_sheet(window);
         let capped = |zoom: f32, width: Option<f32>| width.is_some_and(|w| (w - (960.0 - 64.0) * zoom).abs() < 0.5);
         // The room floating objects keep above some blocks, counted on top
@@ -2155,7 +2287,23 @@ impl WordView {
         // as last frame laid it out, wherever the scroll has moved since.
         let floated = std::mem::take(&mut self.sheet.floated);
         let revealed = self.revealed.take();
-        if !changed && !resized {
+        // The switch's frame places the point from estimates; the next, from
+        // the heights that frame measured. Another change in between drops it.
+        let hold = match switched {
+            Some(_) => switched,
+            None if changed || resized => None,
+            None => self.sheet.switched,
+        };
+        self.sheet.switched = switched;
+        if let Some((block, share, below)) = hold {
+            let slots = with_floats.as_deref().unwrap_or(&self.sheet.slots);
+            if let Some(&top) = sheet::tops(slots).get(block) {
+                let y = top + share * slots.get(block).map_or(0.0, Slot::size);
+                let mut offset = self.scroll.offset();
+                offset.y = px((-(y - below + self.content_top())).min(0.0));
+                self.scroll.set_offset(offset);
+            }
+        } else if !changed && !resized {
             let slots = with_floats.as_deref().unwrap_or(&self.sheet.slots);
             let top = -f32::from(self.scroll.offset().y) - self.content_top();
             let anchor = revealed.unwrap_or_else(|| sheet::anchor_at(slots, &floated, top));

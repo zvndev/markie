@@ -664,3 +664,30 @@ fn reads_drop_caps_bar_tabs_and_right_to_left_paragraphs() {
     assert!(d.paragraphs.iter().filter(|p| p.display.right_to_left).count() == 3);
     assert!(!paragraph(&d, "A left-to-right").display.right_to_left);
 }
+
+/// A section may ask its pages to start at any number. Counting on from the
+/// largest overflowed and panicked in a debug build; the start is held to
+/// 32767, as note numbers are.
+#[test]
+fn a_huge_page_number_start_is_held_to_one_pages_can_count_on_from() {
+    let bytes = std::fs::read(corpus_dir().join("41-headers-odd-even.docx")).unwrap();
+    let mut entries = read_zip(&bytes, DEFAULT_ZIP_LIMITS).unwrap();
+    change_xml(&mut entries, "word/document.xml", |xml| xml.replace(r#"<w:pgNumType w:fmt="lowerRoman" w:start="1"/>"#, &format!(r#"<w:pgNumType w:start="{}"/>"#, u32::MAX)));
+    let d = open(&write_zip(&entries, DEFAULT_ZIP_LIMITS).unwrap());
+    assert_eq!(d.pages.sections[1].number_start, Some(32767));
+}
+
+/// A file's column list can be any length. Word allows 45 columns, each at
+/// least half an inch; thousands, or columns of no width, would lay the
+/// section's text out a pixel wide.
+#[test]
+fn a_sections_column_list_is_held_to_words_45_columns_of_some_width() {
+    let bytes = std::fs::read(corpus_dir().join("42-landscape-columns.docx")).unwrap();
+    let mut entries = read_zip(&bytes, DEFAULT_ZIP_LIMITS).unwrap();
+    let columns: String = (0..5000).map(|_| r#"<w:col w:w="0" w:space="0"/>"#).collect();
+    change_xml(&mut entries, "word/document.xml", |xml| xml.replace(r#"<w:cols w:num="3" w:sep="1" w:space="432"/>"#, &format!(r#"<w:cols w:equalWidth="0">{columns}</w:cols>"#)));
+    let d = open(&write_zip(&entries, DEFAULT_ZIP_LIMITS).unwrap());
+    let columns = &d.pages.sections.last().unwrap().columns;
+    assert_eq!((columns.count, columns.widths.len()), (45, 45));
+    assert!(columns.widths.iter().all(|&(w, _)| w >= 36.0), "{:?}", &columns.widths[..3]);
+}

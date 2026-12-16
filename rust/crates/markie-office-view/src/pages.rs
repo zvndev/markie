@@ -23,6 +23,8 @@ use markie_office::model::SectionStart;
 
 /// Room for rounding: heights land on the device-pixel grid.
 const EPS: f32 = 0.5;
+/// The least room a table row taller than a page is split into.
+const SPLIT_ROOM: f32 = 8.0;
 
 /// One block as pagination sees it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,6 +39,10 @@ pub struct Flow {
     /// line's bottom in a paragraph, each row's bottom in a table. Empty: the
     /// block never breaks.
     pub cuts: Vec<f32>,
+    /// A table's places inside its rows where a row taller than a page may
+    /// break, as Word lets a row break across pages: the ends of lines that
+    /// no line in another cell crosses, ascending.
+    pub splits: Vec<f32>,
     pub table: bool,
     /// Rows at the table's top repeated on each page (the first cuts).
     pub header_rows: usize,
@@ -332,6 +338,20 @@ fn cut(flow: &Flow, from: f32, room: f32, rules: bool, notes: Option<&Fill>) -> 
     None
 }
 
+/// Where a table whose next row is taller than `room` breaks inside the
+/// row, below `from`: its lowest split that fits, else the room's end.
+/// `None` for anything but a table, or with too little room to move on.
+fn split(flow: &Flow, from: f32, room: f32) -> Option<f32> {
+    // Less than a line's worth of room (under a header taller than the
+    // page): the rest runs over the bottom instead.
+    if !flow.table || room < SPLIT_ROOM {
+        return None;
+    }
+    let end = flow.height - flow.after;
+    let at = flow.splits.iter().rev().find(|&&s| s > from + EPS && s <= from + room + EPS).copied().unwrap_or(from + room);
+    (at < end - EPS).then_some(at)
+}
+
 /// Places block `i` from `from` into `fill`. `Err` carries where its rest
 /// starts when the region ran out of columns.
 fn place(fill: &mut Fill, flows: &[Flow], i: usize, mut from: f32, chain_end: usize) -> Result<(), f32> {
@@ -379,18 +399,33 @@ fn place(fill: &mut Fill, flows: &[Flow], i: usize, mut from: f32, chain_end: us
         let at = cut(flow, from, room, true, Some(fill)).or_else(|| {
             if fill.empty() { cut(flow, from, room, false, Some(fill)).or_else(|| cut(flow, from, room, false, None)) } else { None }
         });
+        // A table row taller than a whole column fits no better in the next,
+        // so it starts here, as Word lets rows break across pages.
+        let row_end = flow.cuts.iter().copied().find(|&c| c > from + EPS).unwrap_or(flow.height - flow.after);
+        let tall = flow.table && row_end - from > fill.height - header + EPS;
         match at {
             Some(at) => {
                 fill.take_notes(flow, from, at);
                 fill.push(i, from, at, header);
                 from = at;
             }
-            None if fill.empty() => {
+            None if fill.empty() || tall => match split(flow, from, room) {
+                // A table row taller than the column breaks inside it, at
+                // the lowest line end that fits, else at the column's foot,
+                // so the rest of it shows on the next.
+                Some(at) => {
+                    fill.take_notes(flow, from, at);
+                    fill.push(i, from, at, header);
+                    from = at;
+                }
                 // Nothing fits even in an empty column: it runs over the bottom.
-                fill.take_notes(flow, from, flow.height);
-                fill.push(i, from, flow.height, header);
-                return Ok(());
-            }
+                None if fill.empty() => {
+                    fill.take_notes(flow, from, flow.height);
+                    fill.push(i, from, flow.height, header);
+                    return Ok(());
+                }
+                None => {}
+            },
             None => {}
         }
         if !fill.advance() {
@@ -446,7 +481,8 @@ impl<'a> Builder<'a> {
     /// Ends the page and starts the next in `section`.
     fn new_page(&mut self, section: usize, natural: bool, cursor: (usize, f32)) {
         self.close_region();
-        let number = self.page.number + 1;
+        // A file's start can be any number: the count stops at the largest.
+        let number = self.page.number.saturating_add(1);
         let old = std::mem::replace(&mut self.page, Page::new(section, number, false, false));
         self.push_page(old);
         self.page_foot = 0.0;
@@ -528,7 +564,7 @@ impl<'a> Builder<'a> {
             // A blank page first, so the section starts on the side it asks for.
             let number = self.page.number;
             self.plan.pages.push(Page::new(s, number, false, true));
-            self.page.number = number + 1;
+            self.page.number = number.saturating_add(1);
         }
     }
 
@@ -765,6 +801,38 @@ mod tests {
         let tall = Flow { height: 300.0, ..Default::default() };
         let plan = paginate(&[para(1, 0.0, 0.0), tall, para(1, 0.0, 0.0)], &[section(3, 100.0)]);
         assert_eq!(slices(&plan), [vec![(0, 0.0, 20.0)], vec![(1, 0.0, 300.0)], vec![(2, 0.0, 20.0)]]);
+    }
+
+    #[test]
+    fn a_table_row_taller_than_a_page_breaks_inside_it_onto_as_many_pages_as_it_needs() {
+        // One 250 px row of 25 lines in a 100 px body: it breaks at line ends, 100 px a page.
+        let lines: Vec<f32> = (1..=25).map(|k| k as f32 * 10.0).collect();
+        let row = Flow { height: 250.0, cuts: vec![250.0], splits: lines, table: true, ..Default::default() };
+        let plan = paginate(&[para(1, 0.0, 0.0), row.clone()], &[section(2, 100.0)]);
+        assert_eq!(slices(&plan), [vec![(0, 0.0, 20.0), (1, 0.0, 80.0)], vec![(1, 80.0, 180.0)], vec![(1, 180.0, 250.0)]]);
+        // Where the cells' lines never line up, at each page's foot.
+        let plan = paginate(&[Flow { splits: Vec::new(), ..row.clone() }], &[section(1, 100.0)]);
+        assert_eq!(slices(&plan), [vec![(0, 0.0, 100.0)], vec![(0, 100.0, 200.0)], vec![(0, 200.0, 250.0)]]);
+        // Under a repeated header row, the rest of the tall row's lines fill each page below it.
+        let lines: Vec<f32> = (1..=25).map(|k| 20.0 + k as f32 * 10.0).collect();
+        let headed = Flow { height: 270.0, cuts: vec![20.0, 270.0], splits: lines, table: true, header_rows: 1, ..Default::default() };
+        let plan = paginate(&[headed], &[section(1, 100.0)]);
+        let pieces: Vec<Vec<(f32, f32, f32)>> = plan.pages.iter().map(|p| p.pieces().map(|x| (x.from, x.to, x.header)).collect()).collect();
+        assert_eq!(pieces, [vec![(0.0, 100.0, 0.0)], vec![(100.0, 180.0, 20.0)], vec![(180.0, 260.0, 20.0)], vec![(260.0, 270.0, 20.0)]]);
+        // A paragraph's one line taller than the page still runs over: only rows split.
+        let plan = paginate(&[Flow { height: 300.0, cuts: vec![300.0], ..Default::default() }], &[section(1, 100.0)]);
+        assert_eq!(slices(&plan), [vec![(0, 0.0, 300.0)]]);
+    }
+
+    #[test]
+    fn page_numbers_stop_at_the_largest_instead_of_overflowing() {
+        let start = Geometry { number_start: Some(u32::MAX - 1), ..section(4, 100.0) };
+        let plan = paginate(&vec![para(4, 0.0, 0.0); 4], &[start]);
+        assert_eq!(plan.pages.iter().map(|p| p.number).collect::<Vec<_>>(), [u32::MAX - 1, u32::MAX, u32::MAX, u32::MAX]);
+        // An even section start after the largest odd number adds its blank page without overflowing.
+        let even = Geometry { start: SectionStart::EvenPage, number_start: None, ..section(2, 100.0) };
+        let plan = paginate(&vec![para(1, 0.0, 0.0); 2], &[Geometry { number_start: Some(u32::MAX), ..section(1, 100.0) }, even]);
+        assert!(plan.pages.iter().all(|p| p.number == u32::MAX), "{:?}", plan.pages.iter().map(|p| p.number).collect::<Vec<_>>());
     }
 
     #[test]

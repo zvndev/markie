@@ -72,6 +72,13 @@ pub(crate) fn read_page_setup(state: &State, root: &XmlElement, body_blocks: &[&
     setup
 }
 
+/// Word's most columns, and the narrowest it lets one be.
+const MOST_COLUMNS: u32 = 45;
+const LEAST_COLUMN_POINTS: f64 = 36.0;
+/// The largest page number a section may start at, as lane R holds note
+/// numbers: a file's start near `u32::MAX` would leave no room to count.
+const LARGEST_PAGE_START: u32 = 32767;
+
 fn twips(node: Option<&XmlElement>, name: &str) -> Option<f64> {
     own(node, name).and_then(twips_points)
 }
@@ -80,12 +87,21 @@ fn section(properties: &XmlElement, end: usize, headers: StorySet, footers: Stor
     let margins = word_child(Some(properties), "pgMar");
     let columns = word_child(Some(properties), "cols");
     let on = |node: Option<&XmlElement>| node.is_some_and(|n| !matches!(val(Some(n)), Some("0" | "false" | "off")));
-    let count = own(columns, "num").and_then(|n| n.parse::<u32>().ok()).unwrap_or(1).clamp(1, 45);
+    let count = own(columns, "num").and_then(|n| n.parse::<u32>().ok()).unwrap_or(1).clamp(1, MOST_COLUMNS);
     let equal = !matches!(own(columns, "equalWidth"), Some("0" | "false" | "off"));
+    // Word allows 45 columns, each at least half an inch: a file's longer
+    // list, or a column of no width, would lay text out a pixel wide.
     let widths: Vec<(f64, f64)> = if equal {
         Vec::new()
     } else {
-        columns.map_or(Vec::new(), |c| c.children.iter().filter(|n| is_word(n, "col")).map(|n| (twips(Some(n), "w").unwrap_or(0.0).max(0.0), twips(Some(n), "space").unwrap_or(0.0).max(0.0))).collect())
+        columns.map_or(Vec::new(), |c| {
+            c.children
+                .iter()
+                .filter(|n| is_word(n, "col"))
+                .take(MOST_COLUMNS as usize)
+                .map(|n| (twips(Some(n), "w").unwrap_or(0.0).max(LEAST_COLUMN_POINTS), twips(Some(n), "space").unwrap_or(0.0).max(0.0)))
+                .collect()
+        })
     };
     let borders = word_child(Some(properties), "pgBorders").map(|node| PageBorders {
         borders: border_set(Some(node), resolver.theme()),
@@ -113,7 +129,7 @@ fn section(properties: &XmlElement, end: usize, headers: StorySet, footers: Stor
             widths,
         },
         title_page: on(word_child(Some(properties), "titlePg")),
-        number_start: own(numbers, "start").and_then(|n| n.parse().ok()),
+        number_start: own(numbers, "start").and_then(|n| n.parse::<u32>().ok()).map(|n| n.min(LARGEST_PAGE_START)),
         number_format: own(numbers, "fmt").map(str::to_string),
         headers,
         footers,

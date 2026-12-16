@@ -12,6 +12,12 @@
 //! table's header rows repeated on each page it reaches, columns filled in
 //! turn, a continuous section break balancing the columns above it, and odd
 //! and even section starts adding a blank page when the number is wrong.
+//!
+//! Footnotes sit at the foot of the page that holds the line with their
+//! mark, under a separator: the page's body ends above them, and a line
+//! whose note does not fit moves to the next page with it.
+
+use std::ops::Range;
 
 use markie_office::model::SectionStart;
 
@@ -42,6 +48,20 @@ pub struct Flow {
     pub break_before: bool,
     /// The next block starts a page.
     pub break_after: bool,
+    /// The footnotes marked in the block, in order.
+    pub notes: Vec<Foot>,
+    /// A footnote's block: set at the foot of its mark's page, not in the body.
+    pub foot: bool,
+}
+
+/// A footnote marked in a block.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Foot {
+    /// The bottom of the mark's line, as a distance from the block's top.
+    pub at: f32,
+    /// The note's blocks, and their height together.
+    pub blocks: Range<usize>,
+    pub height: f32,
 }
 
 /// A section's pages, in pixels.
@@ -56,6 +76,8 @@ pub struct Geometry {
     pub columns: usize,
     pub start: SectionStart,
     pub number_start: Option<u32>,
+    /// The room above a page's footnotes for their separator.
+    pub separator: f32,
 }
 
 /// A slice of one block on one page.
@@ -101,9 +123,18 @@ pub struct Page {
     /// An empty page an odd or even section start added.
     pub blank: bool,
     pub regions: Vec<Region>,
+    /// The footnotes at its foot: each block, and its top below the foot's
+    /// top (the separator is above the first).
+    pub notes: Vec<(usize, f32)>,
+    /// The foot's height, the separator included; 0 without notes.
+    pub foot: f32,
 }
 
 impl Page {
+    fn new(section: usize, number: u32, first: bool, blank: bool) -> Self {
+        Page { section, number, first, blank, regions: Vec::new(), notes: Vec::new(), foot: 0.0 }
+    }
+
     pub fn pieces(&self) -> impl Iterator<Item = &Piece> {
         self.regions.iter().flat_map(|r| r.columns.iter().flatten())
     }
@@ -160,11 +191,57 @@ struct Fill {
     y: f32,
     /// The column began at a natural break: a block's space before at its top is dropped.
     natural: bool,
+    /// Footnotes: whether they are counted (not while balancing columns),
+    /// the separator a page's first note brings, whether the page has notes
+    /// already, the room this fill's notes took and their blocks.
+    counts_notes: bool,
+    separator: f32,
+    noted: bool,
+    foot: f32,
+    notes: Vec<usize>,
 }
 
 impl Fill {
     fn new(height: f32, columns: usize, natural: bool) -> Self {
-        Self { height: height.max(1.0), columns: vec![Vec::new(); columns.max(1)], col: 0, y: 0.0, natural }
+        Self {
+            height: height.max(1.0),
+            columns: vec![Vec::new(); columns.max(1)],
+            col: 0,
+            y: 0.0,
+            natural,
+            counts_notes: false,
+            separator: 0.0,
+            noted: false,
+            foot: 0.0,
+            notes: Vec::new(),
+        }
+    }
+
+    /// The room on the page the footnotes marked in `flow` between `from`
+    /// and `to` take. A mark on the line a slice ends at is in that slice;
+    /// one in the block's dropped space before is in its first.
+    fn note_room(&self, flow: &Flow, from: f32, to: f32) -> f32 {
+        if !self.counts_notes || flow.notes.is_empty() {
+            return 0.0;
+        }
+        let first = from <= flow.before + EPS;
+        let need: f32 = flow.notes.iter().filter(|n| (first || n.at > from + EPS) && n.at <= to + EPS).map(|n| n.height).sum();
+        if need > 0.0 && !self.noted { need + self.separator } else { need }
+    }
+
+    /// Takes the footnotes marked between `from` and `to` onto the page.
+    fn take_notes(&mut self, flow: &Flow, from: f32, to: f32) {
+        let need = self.note_room(flow, from, to);
+        if need <= 0.0 {
+            return;
+        }
+        let first = from <= flow.before + EPS;
+        for note in flow.notes.iter().filter(|n| (first || n.at > from + EPS) && n.at <= to + EPS) {
+            self.notes.extend(note.blocks.clone());
+        }
+        self.height -= need;
+        self.foot += need;
+        self.noted = true;
     }
 
     fn empty(&self) -> bool {
@@ -224,8 +301,9 @@ fn head(flow: &Flow) -> f32 {
 }
 
 /// The furthest place `flow` may break below `from` within `room`, by Word's
-/// rules when `rules` is set, else anywhere a line or row ends.
-fn cut(flow: &Flow, from: f32, room: f32, rules: bool) -> Option<f32> {
+/// rules when `rules` is set, else anywhere a line or row ends. The notes
+/// marked above the break take their room from `room` when `notes` is set.
+fn cut(flow: &Flow, from: f32, room: f32, rules: bool, notes: Option<&Fill>) -> Option<f32> {
     let n = flow.cuts.len();
     if n < 2 {
         return None;
@@ -234,7 +312,7 @@ fn cut(flow: &Flow, from: f32, room: f32, rules: bool) -> Option<f32> {
     // The last cut is the block's own bottom: breaking there is no break.
     for k in (placed..n - 1).rev() {
         let at = flow.cuts[k];
-        if at - from > room + EPS {
+        if at - from + notes.map_or(0.0, |f| f.note_room(flow, from, at)) > room + EPS {
             continue;
         }
         let here = k + 1 - placed;
@@ -264,7 +342,7 @@ fn place(fill: &mut Fill, flows: &[Flow], i: usize, mut from: f32, chain_end: us
     if from <= 0.0 && flow.keep_next && !fill.empty() {
         let mut need = 0.0;
         let mut j = i;
-        while j < chain_end && flows[j].keep_next && !flows[j].break_after && j + 1 < chain_end && !flows[j + 1].break_before {
+        while j < chain_end && flows[j].keep_next && !flows[j].break_after && j + 1 < chain_end && !flows[j + 1].break_before && !flows[j + 1].foot {
             need += flows[j].height;
             j += 1;
         }
@@ -283,7 +361,8 @@ fn place(fill: &mut Fill, flows: &[Flow], i: usize, mut from: f32, chain_end: us
         let header = if header > 0.0 && from >= header - EPS { header } else { 0.0 };
         let room = fill.room() - header;
         let rest = flow.height - from;
-        if rest - flow.after <= room + EPS {
+        if rest - flow.after + fill.note_room(flow, from, flow.height) <= room + EPS {
+            fill.take_notes(flow, from, flow.height);
             fill.push(i, from, flow.height, header);
             return Ok(());
         }
@@ -295,14 +374,20 @@ fn place(fill: &mut Fill, flows: &[Flow], i: usize, mut from: f32, chain_end: us
             }
             continue;
         }
-        let at = cut(flow, from, room, true).or_else(|| if fill.empty() { cut(flow, from, room, false) } else { None });
+        // In an empty column a line whose note cannot fit beside it goes
+        // anyway, and the note runs up over the body.
+        let at = cut(flow, from, room, true, Some(fill)).or_else(|| {
+            if fill.empty() { cut(flow, from, room, false, Some(fill)).or_else(|| cut(flow, from, room, false, None)) } else { None }
+        });
         match at {
             Some(at) => {
+                fill.take_notes(flow, from, at);
                 fill.push(i, from, at, header);
                 from = at;
             }
             None if fill.empty() => {
                 // Nothing fits even in an empty column: it runs over the bottom.
+                fill.take_notes(flow, from, flow.height);
                 fill.push(i, from, flow.height, header);
                 return Ok(());
             }
@@ -325,6 +410,8 @@ struct Builder<'a> {
     region_top: f32,
     region_section: usize,
     region_start: (usize, f32, bool),
+    /// The room the page's footnotes take at its foot so far.
+    page_foot: f32,
 }
 
 impl<'a> Builder<'a> {
@@ -341,20 +428,34 @@ impl<'a> Builder<'a> {
         let height = fill.used();
         self.page.regions.push(Region { section: self.region_section, top: self.region_top, height, columns: fill.columns });
         self.region_top += height;
+        if fill.foot > 0.0 {
+            // Each note below the ones before it, the separator above the first.
+            let mut y = match self.page.notes.last() {
+                Some(&(last, top)) => top + self.flows[last].height,
+                None => fill.separator,
+            };
+            for b in fill.notes {
+                self.page.notes.push((b, y));
+                y += self.flows[b].height;
+            }
+            self.page_foot += fill.foot;
+            self.page.foot = self.page_foot;
+        }
     }
 
     /// Ends the page and starts the next in `section`.
     fn new_page(&mut self, section: usize, natural: bool, cursor: (usize, f32)) {
         self.close_region();
         let number = self.page.number + 1;
-        let old = std::mem::replace(&mut self.page, Page { section, number, first: false, blank: false, regions: Vec::new() });
+        let old = std::mem::replace(&mut self.page, Page::new(section, number, false, false));
         self.push_page(old);
+        self.page_foot = 0.0;
         self.start_region(section, 0.0, natural, cursor);
     }
 
     fn push_page(&mut self, page: Page) {
-        for piece in page.pieces() {
-            let at = &mut self.plan.page_of[piece.block];
+        for block in page.pieces().map(|x| x.block).chain(page.notes.iter().map(|n| n.0)) {
+            let at = &mut self.plan.page_of[block];
             if *at == usize::MAX {
                 *at = self.plan.pages.len();
             }
@@ -364,7 +465,10 @@ impl<'a> Builder<'a> {
 
     fn start_region(&mut self, section: usize, top: f32, natural: bool, cursor: (usize, f32)) {
         let geometry = &self.sections[section];
-        self.fill = Fill::new(geometry.body - top, geometry.columns, natural);
+        self.fill = Fill::new(geometry.body - top - self.page_foot, geometry.columns, natural);
+        self.fill.counts_notes = true;
+        self.fill.separator = geometry.separator;
+        self.fill.noted = self.page_foot > 0.0;
         self.region_top = top;
         self.region_section = section;
         self.region_start = (cursor.0, cursor.1, natural);
@@ -383,7 +487,7 @@ impl<'a> Builder<'a> {
             SectionStart::Continuous => {
                 self.balance(i);
                 self.close_region();
-                if self.body(s) - self.region_top < 1.0 {
+                if self.body(s) - self.region_top - self.page_foot < 1.0 {
                     self.new_page(s, false, (i, 0.0));
                 } else {
                     self.start_region(s, self.region_top, false, (i, 0.0));
@@ -423,7 +527,7 @@ impl<'a> Builder<'a> {
         {
             // A blank page first, so the section starts on the side it asks for.
             let number = self.page.number;
-            self.plan.pages.push(Page { section: s, number, first: false, blank: true, regions: Vec::new() });
+            self.plan.pages.push(Page::new(s, number, false, true));
             self.page.number = number + 1;
         }
     }
@@ -454,6 +558,7 @@ impl<'a> Builder<'a> {
             Some(fill)
         };
         let total: f32 = self.fill.columns.iter().flatten().map(Piece::size).sum();
+        // The trial fills count no notes: the region's are already on the page.
         let (mut lo, mut hi) = ((total / columns as f32).max(1.0) - 1.0, self.fill.height);
         let Some(mut best) = run(hi) else { return };
         for _ in 0..24 {
@@ -469,8 +574,13 @@ impl<'a> Builder<'a> {
                 None => lo = mid,
             }
         }
-        best.height = self.fill.height;
-        self.fill = best;
+        let fill = std::mem::replace(&mut self.fill, best);
+        self.fill.height = fill.height;
+        self.fill.counts_notes = fill.counts_notes;
+        self.fill.separator = fill.separator;
+        self.fill.noted = fill.noted;
+        self.fill.foot = fill.foot;
+        self.fill.notes = fill.notes;
     }
 }
 
@@ -482,15 +592,22 @@ pub fn paginate(flows: &[Flow], sections: &[Geometry]) -> Plan {
         flows,
         sections,
         plan: Plan { pages: Vec::new(), page_of: vec![usize::MAX; flows.len()], section_pages: vec![0; sections.len()] },
-        page: Page { section: 0, number: first, first: true, blank: false, regions: Vec::new() },
-        fill: Fill::new(sections.first().map_or(1.0, |s| s.body), sections.first().map_or(1, |s| s.columns), false),
+        page: Page::new(0, first, true, false),
+        fill: Fill::new(1.0, 1, false),
         region_top: 0.0,
         region_section: 0,
         region_start: (0, 0.0, false),
+        page_foot: 0.0,
     };
+    if !sections.is_empty() {
+        b.start_region(0, 0.0, false, (0, 0.0));
+    }
     let mut s = 0;
     let mut hard = false;
     for i in 0..flows.len() {
+        if flows[i].foot {
+            continue;
+        }
         while s + 1 < sections.len() && i >= sections[s].end {
             s += 1;
             b.begin_section(s, i);
@@ -508,7 +625,7 @@ pub fn paginate(flows: &[Flow], sections: &[Geometry]) -> Plan {
         hard = flows[i].break_after;
     }
     b.close_region();
-    let last = std::mem::replace(&mut b.page, Page { section: 0, number: 0, first: false, blank: false, regions: Vec::new() });
+    let last = std::mem::replace(&mut b.page, Page::new(0, 0, false, false));
     b.push_page(last);
     let mut plan = b.plan;
     for page in &plan.pages {
@@ -543,7 +660,7 @@ mod tests {
     }
 
     fn section(end: usize, body: f32) -> Geometry {
-        Geometry { end, width: 600.0, height: body + 100.0, body, columns: 1, start: SectionStart::NextPage, number_start: None }
+        Geometry { end, width: 600.0, height: body + 100.0, body, columns: 1, start: SectionStart::NextPage, number_start: None, separator: 10.0 }
     }
 
     /// Each page's pieces as (block, from, to).
@@ -700,6 +817,60 @@ mod tests {
         let plan = paginate(&flows, &[section(heights.len(), 120.0)]);
         let ours: Vec<Vec<usize>> = plan.pages.iter().map(|p| p.pieces().map(|x| x.block).collect()).collect();
         assert_eq!(ours, old_paginate(&heights, &hints, 120.0));
+    }
+
+    /// A paragraph of `lines` lines with a footnote `note` px tall marked on
+    /// line `line` (from 1), the note's block being `block`.
+    fn noted(lines: usize, line: usize, block: usize, note: f32) -> Flow {
+        Flow { notes: vec![Foot { at: line as f32 * LINE, blocks: block..block + 1, height: note }], ..para(lines, 0.0, 0.0) }
+    }
+
+    fn note(height: f32) -> Flow {
+        Flow { height, foot: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_footnote_sits_at_the_foot_of_its_marks_page_and_shortens_the_body() {
+        // 60 px of text with a 20 px note under a 10 px separator leaves 10 px: the next paragraph moves.
+        let flows = vec![noted(3, 2, 2, 20.0), para(2, 0.0, 0.0), note(20.0)];
+        let plan = paginate(&flows, &[section(3, 100.0)]);
+        assert_eq!(slices(&plan), [vec![(0, 0.0, 60.0)], vec![(1, 0.0, 40.0)]]);
+        assert_eq!((plan.pages[0].notes.clone(), plan.pages[0].foot), (vec![(2, 10.0)], 30.0));
+        assert_eq!(plan.page_of, [0, 1, 0]);
+        // Without the note both fit on one page.
+        let plan = paginate(&[para(3, 0.0, 0.0), para(2, 0.0, 0.0)], &[section(2, 100.0)]);
+        assert_eq!(plan.pages.len(), 1);
+    }
+
+    #[test]
+    fn a_line_whose_note_does_not_fit_moves_to_the_next_page_with_it() {
+        // Five lines fill the page; the note on the last does not fit below them.
+        let flows = vec![noted(5, 5, 1, 20.0), note(20.0)];
+        let plan = paginate(&flows, &[section(2, 100.0)]);
+        // Widow control leaves three lines and moves two, the marked one with its note.
+        assert_eq!(slices(&plan), [vec![(0, 0.0, 60.0)], vec![(0, 60.0, 100.0)]]);
+        assert!(plan.pages[0].notes.is_empty());
+        assert_eq!(plan.pages[1].notes, [(1, 10.0)]);
+        assert_eq!(plan.page_of, [0, 1]);
+        // A note on the first line stays with it on the first page.
+        let flows = vec![noted(5, 1, 1, 20.0), note(20.0)];
+        let plan = paginate(&flows, &[section(2, 100.0)]);
+        assert_eq!(slices(&plan), [vec![(0, 0.0, 60.0)], vec![(0, 60.0, 100.0)]]);
+        assert_eq!(plan.page_of, [0, 0]);
+    }
+
+    #[test]
+    fn a_pages_notes_stack_under_one_separator_in_their_marks_order() {
+        let flows = vec![noted(1, 1, 3, 12.0), noted(1, 1, 4, 8.0), para(1, 0.0, 0.0), note(12.0), note(8.0)];
+        let plan = paginate(&flows, &[section(5, 200.0)]);
+        assert_eq!(plan.pages.len(), 1);
+        assert_eq!(plan.pages[0].notes, [(3, 10.0), (4, 22.0)]);
+        assert_eq!(plan.pages[0].foot, 30.0);
+        // A note taller than the page still goes with its line, on a page of its own.
+        let flows = vec![para(2, 0.0, 0.0), noted(1, 1, 2, 500.0), note(500.0)];
+        let plan = paginate(&flows, &[section(3, 100.0)]);
+        assert_eq!(starts(&plan), [0, 1]);
+        assert_eq!(plan.page_of[2], 1);
     }
 
     #[test]

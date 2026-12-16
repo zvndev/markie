@@ -5,7 +5,7 @@
 //! shows the text. A child of `view`, so it reaches the view's own state.
 
 use gpui_kit::*;
-use markie_office::model::{Block, TextPosition};
+use markie_office::model::{Block, NoteKind, TextPosition};
 
 use super::frame_tests::{draw, open_view, test_app};
 use super::page::{field_text, page_story, shown_story};
@@ -183,5 +183,48 @@ fn a_cover_page_keeps_its_objects_on_its_own_page_and_the_text_after_it_starts_t
         // Pages replace the room explicit breaks keep in Continuous view.
         assert_eq!(floats.extra, floats.reserve);
         assert_eq!(floats.extra[1], 0.0, "the break-only paragraph keeps no room");
+    });
+}
+
+/// Lane R's footnotes (ENG-9524) on real pages: each sits at the foot of the
+/// page that holds its mark, below the body's text and above the bottom
+/// margin, and is drawn there; the endnotes follow the body at the end.
+#[::core::prelude::v1::test]
+fn footnotes_sit_at_the_foot_of_their_marks_page_and_endnotes_follow_the_body() {
+    let mut app = test_app();
+    let mut window = open_pages(&mut app, "34-footnotes-endnotes.docx");
+    // The foot of the first page in the middle of the view.
+    let bottom = window.read(|v, _| v.page.tops[0] + v.page.papers[0].height);
+    window.update(|v, _, _| v.scroll.set_offset(point(px(0.), px(-(bottom - 500.0)))));
+    draw(&mut app, &window);
+    draw(&mut app, &window);
+    window.read(|v, _| {
+        let doc = v.editor.rich();
+        let plan = &v.page.plan;
+        let sheet = v.page.seen.borrow().sheet.expect("the sheet was drawn");
+        let mut footnotes = 0;
+        for note in &doc.notes {
+            let block = v.sheet.block_of[&note.paragraph_ids[0]];
+            let p = plan.page_of[block];
+            let page = &plan.pages[p];
+            let paper = &v.page.papers[page.section];
+            match note.kind {
+                NoteKind::Footnote => {
+                    footnotes += 1;
+                    let mark = v.sheet.block_of[&note.reference.as_ref().expect("a mark in the body").paragraph_id];
+                    assert!(page.pieces().any(|x| x.block == mark), "footnote {} on its mark's page {p}", note.mark);
+                    assert!(page.notes.iter().any(|n| n.0 == block));
+                    let top = v.page.sheet_y(block, 0.0).unwrap();
+                    let body = v.page.tops[p] + paper.top + page.regions.iter().map(|r| r.top + r.height).fold(0.0, f32::max);
+                    let margin = v.page.tops[p] + paper.height - paper.bottom;
+                    assert!(top >= body && top < margin, "footnote {} at {top}, the body ends at {body}, the margin at {margin}", note.mark);
+                    let drawn = v.painted.borrow().get(&note.paragraph_ids[0]).and_then(|x| x.visible().next().map(|(_, b)| f32::from(b.top()) - sheet));
+                    let drawn = drawn.expect("the footnote is drawn");
+                    assert!(drawn >= top - 1.0 && drawn < margin, "footnote {} drawn at {drawn}, planned at {top}", note.mark);
+                }
+                NoteKind::Endnote => assert!(page.pieces().any(|x| x.block == block), "endnote {} after the body", note.mark),
+            }
+        }
+        assert_eq!(footnotes, 3);
     });
 }

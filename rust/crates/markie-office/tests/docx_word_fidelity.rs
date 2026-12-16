@@ -587,6 +587,30 @@ fn numbers_footnote_and_endnote_marks_and_reads_the_notes() {
     assert_eq!(d.notes.len(), 2);
 }
 
+/// Page view sets a footnote at the foot of the page its mark is on: each
+/// note knows the body paragraph and the byte its first mark is drawn at.
+#[test]
+fn each_note_knows_where_its_mark_sits_in_the_body() {
+    let (d, _) = corpus("34-footnotes-endnotes.docx");
+    for note in &d.notes {
+        let at = note.reference.as_ref().unwrap_or_else(|| panic!("note {} has no reference", note.mark));
+        let paragraph = d.paragraph(&at.paragraph_id).unwrap();
+        assert!(!paragraph.id.starts_with("note~"));
+        // The mark's run starts at that byte.
+        let mut offset = 0;
+        let run = paragraph.runs.iter().find(|r| {
+            let here = offset == at.offset && r.display.note_mark.as_deref() == Some(note.mark.as_str());
+            offset += r.text.len();
+            here
+        });
+        assert!(run.is_some(), "mark {} at {} in {:?}", note.mark, at.offset, paragraph.text);
+    }
+    // The notes are in the order of their marks, so the paragraphs follow the body's.
+    let body: Vec<&str> = d.paragraphs.iter().map(|p| p.id.as_str()).collect();
+    let footnotes: Vec<usize> = d.notes.iter().filter(|n| n.kind == NoteKind::Footnote).map(|n| body.iter().position(|id| *id == n.reference.as_ref().unwrap().paragraph_id).unwrap()).collect();
+    assert!(footnotes.is_sorted(), "{footnotes:?}");
+}
+
 /// A file may ask notes to start at any number. Counting on from the
 /// largest overflowed, and letters at a huge number built a mark hundreds of
 /// megabytes long; the start is held to 32767.

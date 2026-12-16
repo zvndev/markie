@@ -20,10 +20,14 @@
 //! paragraph's top on it. The room an object keeps above its paragraph is
 //! part of the block's flow here, drawn as a spacer above the block's copy;
 //! the room explicit page breaks keep in Continuous view is not needed.
+//!
+//! Lane R's footnotes are set at the foot of the page whose line holds their
+//! mark, under a short rule; endnotes stay after the body, at the end.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -31,20 +35,33 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use markie_office::docx::format_page_number;
-use markie_office::model::{Block, BorderStyle, FloatTop, PageField, Paragraph, RichDocument, Section, Story};
+use markie_office::model::{Block, BorderStyle, FloatTop, PageField, Paragraph, RichDocument, Section, Story, Table};
 
 use super::float::Placed;
 use super::{PageColors, WordView, rgb_hsla};
 use crate::colors::parse_hex;
 use crate::flow::FlowLayout;
 use crate::layout::{self, BreakHint, PX_PER_POINT};
-use crate::pages::{self, Flow, Geometry, Plan};
+use crate::pages::{self, Flow, Foot, Geometry, Plan};
 use crate::sheet::{self, Slot};
 
 /// The screen's gap between pages.
 pub(super) const PAGE_GAP: f32 = 24.0;
 /// The surface's padding above the first page.
 pub(super) const SURFACE_PAD: f32 = 30.0;
+/// The footnote separator's line, as Word's separator paragraph is: a line
+/// of 12-point text with a 2-inch rule in it.
+const NOTE_SEPARATOR_POINTS: f32 = 14.0;
+const NOTE_RULE_POINTS: f32 = 144.0;
+
+/// A footnote set at the foot of its mark's page: the mark's paragraph and
+/// byte, and the note's blocks on the sheet.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FootRef {
+    pub paragraph: String,
+    pub offset: usize,
+    pub blocks: Range<usize>,
+}
 
 /// Where a copy of a block is clipped to its slice, set as it is laid out.
 pub(super) type Clip = Rc<Cell<Option<Bounds<Pixels>>>>;
@@ -90,6 +107,8 @@ pub(super) struct Probe {
     pub paragraph: Option<String>,
     pub layout: RefCell<Option<FlowLayout>>,
     pub rows: RefCell<Vec<f32>>,
+    /// The bytes of its footnotes' marks.
+    pub marks: Vec<usize>,
 }
 
 impl Probe {
@@ -108,6 +127,25 @@ impl Probe {
         let layout = self.layout.borrow();
         let cuts: Vec<f32> = layout.as_ref()?.line_bottoms().into_iter().map(|b| near(f32::from(b))).collect();
         (!cuts.is_empty()).then(|| cuts.into())
+    }
+
+    /// Where the line holding each footnote mark ends, below a block whose top is `top`.
+    fn marks(&self, top: Pixels) -> Option<Rc<[(usize, f32)]>> {
+        if self.marks.is_empty() {
+            return None;
+        }
+        let layout = self.layout.borrow();
+        let layout = layout.as_ref()?;
+        let top = f32::from(top);
+        let marks: Vec<(usize, f32)> = self
+            .marks
+            .iter()
+            .map(|&at| {
+                let (point, height) = layout.caret(at);
+                (at, ((f32::from(point.y + height) - top) * 64.0).round() / 64.0)
+            })
+            .collect();
+        Some(marks.into())
     }
 }
 
@@ -141,6 +179,14 @@ pub(super) struct Seen {
 impl PageState {
     /// Where a point `offset` below a block's top sits on the sheet.
     pub fn sheet_y(&self, block: usize, offset: f32) -> Option<f32> {
+        // A footnote, at its page's foot.
+        let p = *self.plan.page_of.get(block)?;
+        if let Some(page) = self.plan.pages.get(p)
+            && let Some(&(_, y)) = page.notes.iter().find(|n| n.0 == block)
+        {
+            let paper = self.papers.get(page.section)?;
+            return Some(self.tops[p] + paper.height - paper.bottom - page.foot + y + offset);
+        }
         let (p, r, _, y) = self.plan.locate(block, offset)?;
         let page = &self.plan.pages[p];
         Some(self.tops[p] + self.papers.get(page.section)?.top + page.regions[r].top + y)
@@ -238,6 +284,7 @@ pub(super) fn papers(doc: &RichDocument, zoom: f32) -> (Vec<Paper>, Vec<Geometry
             columns: count,
             start: section.start,
             number_start: section.number_start,
+            separator: (NOTE_SEPARATOR_POINTS * scale).round(),
         });
     }
     (papers, geometry)
@@ -328,6 +375,61 @@ impl WordView {
         }
     }
 
+    /// Puts each footnote's room in the flow of the block holding its mark,
+    /// at the bottom of the mark's line, and takes its blocks out of the body.
+    fn add_footnotes(&self, flows: &mut [Flow]) {
+        for f in &self.sheet.footnotes {
+            let Some(&b) = self.sheet.block_of.get(&f.paragraph) else { continue };
+            if b >= flows.len() || f.blocks.end > flows.len() || f.blocks.contains(&b) || flows[b].foot {
+                continue;
+            }
+            let at = self.mark_at(b, f, &flows[b]);
+            let height = flows[f.blocks.clone()].iter().map(|x| x.height).sum();
+            for k in f.blocks.clone() {
+                flows[k].foot = true;
+            }
+            flows[b].notes.push(Foot { at, blocks: f.blocks.clone(), height });
+        }
+    }
+
+    /// Where the line holding footnote `f`'s mark ends below block `b`'s
+    /// top, objects' room included: as measured, else the line as far down
+    /// the paragraph as the mark is along its text, or its table row's bottom.
+    fn mark_at(&self, b: usize, f: &FootRef, flow: &Flow) -> f32 {
+        let at = match self.sheet.blocks.get(b) {
+            Some(Block::Paragraph(id)) if *id == f.paragraph => {
+                let measured = self.sheet.slots.get(b).and_then(|s| s.marks.as_ref()).and_then(|m| m.iter().find(|m| m.0 == f.offset).map(|m| m.1 + self.float_reserve(b)));
+                measured.unwrap_or_else(|| {
+                    let len = self.editor.paragraph(id).map_or(1, |p| p.text.len().max(1));
+                    let k = (flow.cuts.len() as f32 * f.offset as f32 / len as f32) as usize;
+                    flow.cuts.get(k.min(flow.cuts.len().saturating_sub(1))).copied().unwrap_or(flow.height)
+                })
+            }
+            Some(Block::Table(id)) => {
+                let table = self.editor.rich().tables.iter().find(|t| &t.id == id);
+                table.and_then(|t| self.row_of(t, &f.paragraph, 0)).and_then(|r| flow.cuts.get(r).copied()).unwrap_or(flow.height)
+            }
+            _ => flow.height,
+        };
+        let first = flow.cuts.first().copied().unwrap_or(flow.height).min(flow.height);
+        at.clamp(first, flow.height)
+    }
+
+    /// The row of `table` whose cells hold `paragraph`, in a nested table's cell or not.
+    fn row_of(&self, table: &Table, paragraph: &str, depth: usize) -> Option<usize> {
+        let doc = self.editor.rich();
+        table.rows.iter().position(|row| {
+            row.cells.iter().any(|cell| {
+                cell.paragraph_ids.iter().any(|p| p == paragraph)
+                    || (depth < super::MAX_TABLE_DEPTH
+                        && cell.blocks.iter().any(|b| match b {
+                            Block::Table(t) => doc.tables.iter().find(|x| &x.id == t).is_some_and(|x| self.row_of(x, paragraph, depth + 1).is_some()),
+                            Block::Paragraph(_) => false,
+                        }))
+            })
+        })
+    }
+
     /// The width block `i` is laid out at in Page view: its section's first column.
     pub(super) fn page_block_width(&self, i: usize) -> f32 {
         let s = section_of(&self.page.geometry, i);
@@ -391,7 +493,8 @@ impl WordView {
         }
         let repaged = self.page.dirty;
         if self.page.dirty {
-            let flows: Vec<Flow> = self.sheet.slots.iter().enumerate().map(|(i, slot)| with_room(flow_of(slot), self.float_reserve(i))).collect();
+            let mut flows: Vec<Flow> = self.sheet.slots.iter().enumerate().map(|(i, slot)| with_room(flow_of(slot), self.float_reserve(i))).collect();
+            self.add_footnotes(&mut flows);
             self.page.plan = Rc::new(pages::paginate(&flows, &self.page.geometry));
             self.page.retop();
             self.page.dirty = false;
@@ -447,8 +550,8 @@ impl WordView {
         // Blocks not measured yet, off the built pages, measured hidden a batch a frame.
         let mut on_drawn = vec![false; self.sheet.slots.len()];
         for page in plan.pages.iter().zip(&drawn).filter(|(_, d)| **d).map(|(page, _)| page) {
-            for piece in page.pieces() {
-                on_drawn[piece.block] = true;
+            for block in page.pieces().map(|x| x.block).chain(page.notes.iter().map(|n| n.0)) {
+                on_drawn[block] = true;
             }
         }
         // After a zoom, a view switch or a paper change every height is an
@@ -528,7 +631,11 @@ impl WordView {
         // The sheet's blocks: the document's, then its notes' paragraphs (lane R).
         let Some(block) = self.sheet.blocks.get(i) else { return div().into_any_element() };
         let probe = report.then(|| {
-            Rc::new(Probe { paragraph: if let Block::Paragraph(id) = block { Some(id.clone()) } else { None }, ..Default::default() })
+            Rc::new(Probe {
+                paragraph: if let Block::Paragraph(id) = block { Some(id.clone()) } else { None },
+                marks: self.sheet.marks.get(&i).cloned().unwrap_or_default(),
+                ..Default::default()
+            })
         });
         let collapse = self.sheet.collapse.get(i).copied().unwrap_or(px(0.));
         *self.clip.borrow_mut() = clip;
@@ -543,7 +650,8 @@ impl WordView {
                 let report = canvas(
                     move |bounds, _, _| {
                         let cuts = probe.cuts(bounds.top());
-                        measured.borrow_mut().blocks.push((i, f32::from(bounds.size.width), f32::from(bounds.size.height), cuts));
+                        let marks = probe.marks(bounds.top());
+                        measured.borrow_mut().blocks.push((i, f32::from(bounds.size.width), f32::from(bounds.size.height), cuts, marks));
                     },
                     |_, _, _, _| {},
                 );
@@ -707,6 +815,26 @@ impl WordView {
         };
         let header = story(false);
         let footer = story(true);
+        // The footnotes marked on the page, at its foot under their separator.
+        let foot = (!page.notes.is_empty()).then(|| {
+            let width = page.notes.first().map_or(body_width, |&(b, _)| self.page_block_width(b));
+            let separator = self.page.geometry.get(page.section).map_or(0.0, |g| g.separator);
+            let mut notes = Vec::with_capacity(page.notes.len());
+            for &(b, _) in &page.notes {
+                let report = !reported[b];
+                reported[b] = true;
+                notes.push(self.block_copy(b, None, report, colors, window, cx));
+            }
+            let scale = PX_PER_POINT * self.zoom;
+            let rule = div().w(px((NOTE_RULE_POINTS * scale).min(width))).h(px((0.5 * scale).max(1.0))).bg(colors.text);
+            v_flex()
+                .absolute()
+                .top(px(paper.height - paper.bottom - page.foot))
+                .left(px(paper.left))
+                .w(px(width))
+                .child(div().w_full().flex_none().h(px(separator)).flex().items_center().child(rule))
+                .children(notes)
+        });
         let borders = section.and_then(|s| s.borders.as_ref()).filter(|b| (!b.first_only || page.first) && (!b.not_first || !page.first)).map(|b| {
             let scale = PX_PER_POINT * self.zoom;
             let edges = [b.borders.top.as_ref(), b.borders.right.as_ref(), b.borders.bottom.as_ref(), b.borders.left.as_ref()];
@@ -763,6 +891,7 @@ impl WordView {
             .children(behind)
             .children(header.map(|h| div().absolute().top(px(paper.header)).left(px(paper.left)).w(px(body_width)).child(h)))
             .child(v_flex().absolute().top(px(paper.top)).left(px(paper.left)).w(px(body_width)).children(regions))
+            .children(foot)
             .children(footer.map(|f| div().absolute().bottom(px(paper.footer)).left(px(paper.left)).w(px(body_width)).child(f)))
             .children(front)
             .into_any_element()

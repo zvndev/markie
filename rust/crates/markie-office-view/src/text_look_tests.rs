@@ -157,6 +157,11 @@ fn inline_pictures_shrink_to_their_line_and_wrap() {
 fn note_marks_are_drawn_in_the_text_and_notes_at_the_end() {
     let mut app = test_app();
     let mut window = drawn(&mut app, "34-footnotes-endnotes.docx");
+    // Continuous view: Page view sets footnotes at their page's foot (page_tests.rs).
+    window.update(|v, _, _| v.mode = crate::view::ViewMode::Continuous);
+    for _ in 0..4 {
+        draw(&mut app, &window);
+    }
     let body = paragraph(&window, "The awnings arrive in March");
     let marks = window.update(|v, _, cx| {
         let colors = v.page_colors(cx);

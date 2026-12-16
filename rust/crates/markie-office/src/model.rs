@@ -592,6 +592,18 @@ pub struct Note {
     /// The number Word draws for it, in the note's own format.
     pub mark: String,
     pub paragraph_ids: Vec<String>,
+    /// Where its first mark sits in the body, for Page view's foot of the
+    /// page. `None` when the mark is outside the body's paragraphs (in a
+    /// text box).
+    pub reference: Option<NoteReference>,
+}
+
+/// A note's mark in the body: its paragraph (a table cell's included) and
+/// the byte of the paragraph's text the mark is drawn before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteReference {
+    pub paragraph_id: String,
+    pub offset: usize,
 }
 
 /// A drawing's color: six hex digits and an opacity from 0 to 1 (DOCX only).

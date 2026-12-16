@@ -221,6 +221,10 @@ struct SheetState {
     blocks: Vec<Block>,
     /// The note paragraphs a separator rule is drawn above: the first footnote's and the first endnote's.
     rules: HashSet<String>,
+    /// Page view: the footnotes set at the foot of their marks' pages, and
+    /// the bytes of the marks in each paragraph block (view_page.rs).
+    footnotes: Vec<page::FootRef>,
+    marks: HashMap<usize, Vec<usize>>,
     /// Paragraphs that draw a drop cap, with the drop cap's own paragraph,
     /// which then draws nothing itself.
     drops: HashMap<String, String>,
@@ -250,8 +254,9 @@ struct Measured {
     blocks: Vec<Report>,
 }
 
-/// A block's measure: its index, width, height and, in Page view, its breaks.
-type Report = (usize, f32, f32, Option<Rc<[f32]>>);
+/// A block's measure: its index, width, height and, in Page view, its
+/// breaks and where its footnotes' marks' lines end.
+type Report = (usize, f32, f32, Option<Rc<[f32]>>, Option<Rc<[(usize, f32)]>>);
 
 /// What bringing the sheet up to date found (`sync_sheet`).
 struct Synced {
@@ -759,7 +764,8 @@ impl WordView {
         let painted = self.painted.borrow();
         // The nearest copy; among those under the point, the smallest, as a
         // drop cap's letter is inside the paragraph it is drawn in.
-        let mut best: Option<((Pixels, Pixels, f32), &String, &FlowLayout, Bounds<Pixels>)> = None;
+        type Nearest<'a> = ((Pixels, Pixels, f32), &'a String, &'a FlowLayout, Bounds<Pixels>);
+        let mut best: Option<Nearest> = None;
         for (id, item) in painted.iter() {
             for (layout, bounds) in item.visible() {
                 let (dy, dx) = distance(bounds, position);
@@ -1731,7 +1737,7 @@ impl WordView {
             let report = canvas(
                 move |bounds, window, _| {
                     let width = f32::from(bounds.size.width);
-                    measured.borrow_mut().blocks.push((i, width, f32::from(bounds.size.height), None));
+                    measured.borrow_mut().blocks.push((i, width, f32::from(bounds.size.height), None, None));
                     if let Some(cover) = &cover {
                         cover.set(Some(f32::from(bounds.top())));
                     }
@@ -1893,17 +1899,25 @@ impl WordView {
         });
         let original = self.editor.original_view;
         // The sheet's blocks: the body, then the notes' paragraphs, each kind under its separator.
+        // Page view sets a footnote with a mark in the body at its page's foot, under the page's own separator.
         let mut blocks = doc.blocks.clone();
         let mut rules = HashSet::new();
+        let mut footnotes = Vec::new();
         for kind in [NoteKind::Footnote, NoteKind::Endnote] {
             let mut first = true;
             for note in doc.notes.iter().filter(|n| n.kind == kind) {
+                let start = blocks.len();
+                let foot = paged && kind == NoteKind::Footnote && !note.paragraph_ids.is_empty();
+                let reference = note.reference.as_ref().filter(|_| foot);
                 for pid in &note.paragraph_ids {
-                    if first {
+                    if first && reference.is_none() {
                         rules.insert(pid.clone());
                         first = false;
                     }
                     blocks.push(Block::Paragraph(pid.clone()));
+                }
+                if let Some(r) = reference {
+                    footnotes.push(page::FootRef { paragraph: r.paragraph_id.clone(), offset: r.offset, blocks: start..blocks.len() });
                 }
             }
         }
@@ -1921,6 +1935,7 @@ impl WordView {
             }
         }
         self.sheet.rules = rules;
+        self.sheet.footnotes = footnotes;
         self.sheet.drops = drops;
         self.sheet.dropped = dropped;
         let mut block_of = HashMap::new();
@@ -1957,6 +1972,7 @@ impl WordView {
             f32::from(collapse).to_bits().hash(&mut h);
             let stamp = h.finish();
             let mut cuts = None;
+            let mut marks = None;
             let (guess, estimated) = match old.get(id.as_str()) {
                 Some(slot) if !look_changed && slot.stamp == stamp => {
                     slots.push(slot.clone());
@@ -1971,6 +1987,7 @@ impl WordView {
                 Some(slot) if same_mode && slot.height.is_some() => {
                     let ratio = old_zoom.map_or(1.0, |z| self.zoom / z);
                     cuts = slot.cuts.as_ref().map(|c| c.iter().map(|y| y * ratio).collect::<Vec<f32>>().into());
+                    marks = slot.marks.as_ref().map(|m| m.iter().map(|&(at, y)| (at, y * ratio)).collect::<Vec<_>>().into());
                     (slot.size() * ratio, true)
                 }
                 // Page view: no break markers, at the block's own column's width.
@@ -1982,7 +1999,7 @@ impl WordView {
             // and what is on screen keeps its exact pixels.
             let guess = (guess * scale).round() / scale;
             let meta = paged.then(|| Rc::new(self.block_meta(block, hint)));
-            slots.push(Slot { id: id.clone(), stamp, height: None, guess, estimated, cuts, meta });
+            slots.push(Slot { id: id.clone(), stamp, height: None, guess, estimated, cuts, meta, marks });
             hints.push(hint);
             collapses.push(collapse);
             collapse = self.block_after(block, collapse);
@@ -1990,6 +2007,16 @@ impl WordView {
         self.sheet.slots = slots;
         self.sheet.hints = hints;
         self.sheet.collapse = collapses;
+        // The marks each paragraph block measures for its footnotes.
+        let mut marks: HashMap<usize, Vec<usize>> = HashMap::new();
+        for f in &self.sheet.footnotes {
+            if let Some(&b) = block_of.get(&f.paragraph)
+                && matches!(blocks.get(b), Some(Block::Paragraph(id)) if *id == f.paragraph)
+            {
+                marks.entry(b).or_default().push(f.offset);
+            }
+        }
+        self.sheet.marks = marks;
         self.sheet.block_of = block_of;
         self.sheet.blocks = blocks;
     }
@@ -2076,14 +2103,15 @@ impl WordView {
         let mut resized = false;
         let mut moved = false;
         if measured.keys == Some(keys) {
-            for (i, width, height, cuts) in measured.blocks {
+            for (i, width, height, cuts, marks) in measured.blocks {
                 if self.mode == ViewMode::Page {
                     // Each section has its own column width (view_page.rs).
                     if let Some(slot) = self.sheet.slots.get_mut(i)
-                        && (slot.height != Some(height) || slot.cuts != cuts)
+                        && (slot.height != Some(height) || slot.cuts != cuts || slot.marks != marks)
                     {
                         slot.height = Some(height);
                         slot.cuts = cuts;
+                        slot.marks = marks;
                         moved = true;
                     }
                     continue;

@@ -48,6 +48,9 @@ pub struct Slot {
     pub cuts: Option<Rc<[f32]>>,
     /// Page view: its spacing and Word's keep rules (view_page.rs).
     pub meta: Option<Rc<crate::view::PageMeta>>,
+    /// Page view: where the lines holding its footnotes' marks end, as
+    /// distances from its top, by each mark's byte, as last measured.
+    pub marks: Option<Rc<[(usize, f32)]>>,
 }
 
 impl Slot {
@@ -269,7 +272,7 @@ mod tests {
     use super::*;
 
     fn slots(heights: &[Option<f32>]) -> Vec<Slot> {
-        heights.iter().enumerate().map(|(i, h)| Slot { id: format!("p{i}"), stamp: 0, height: *h, guess: 10.0, estimated: true, cuts: None, meta: None }).collect()
+        heights.iter().enumerate().map(|(i, h)| Slot { id: format!("p{i}"), stamp: 0, height: *h, guess: 10.0, estimated: true, cuts: None, meta: None, marks: None }).collect()
     }
 
     #[test]

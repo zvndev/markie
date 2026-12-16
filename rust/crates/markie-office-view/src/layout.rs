@@ -448,6 +448,7 @@ mod tests {
             comments: vec![],
             styles: vec![],
             images: vec![],
+            floats: vec![],
             hyperlinks: vec![],
             page_breaks: vec![],
             notes: vec![],

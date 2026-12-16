@@ -83,7 +83,9 @@ def main():
         f"{names.getDebugName(0)}\n"
         f"{names.getDebugName(13)}: {names.getDebugName(14)}\n"
         f"Source: {URL}\n"
-        f"SHA-256 of the source archive: {SHA256}\n\n"
+        f"SHA-256 of the source archive: {SHA256}\n"
+        # Apache-2.0 section 4(b): modified files carry a notice saying so.
+        "Modified for Markie: cut to Latin and Latin Extended, TrueType hinting removed, converted to woff2.\n\n"
     )
     (OUT / "LICENSE.txt").write_text(header + APACHE.read_text())
 

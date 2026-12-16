@@ -3,6 +3,7 @@ Copyright (c) 2012 Huerta Tipografia
 Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
 Source: https://commondatastorage.googleapis.com/chromeos-localmirror/distfiles/crosextrafonts-20130214.tar.gz
 SHA-256 of the source archive: c48d1c2fd613c9c06c959c34da7b8388059e2408d2bb19845dc3ed35f76e4d09
+Modified for Markie: cut to Latin and Latin Extended, TrueType hinting removed, converted to woff2.
 
 
                                  Apache License

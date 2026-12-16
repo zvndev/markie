@@ -40,6 +40,9 @@ use crate::text;
 mod ios_input;
 #[path = "view_word.rs"]
 mod word;
+// Text boxes, shapes and floating pictures at their anchors (ENG-9523).
+#[path = "view_float.rs"]
+mod float;
 // The Word view headless, with real text: its frame cost (frame_tests.rs)
 // and the sheet against every block drawn (sheet_tests.rs).
 #[cfg(all(test, target_os = "macos"))]
@@ -162,6 +165,8 @@ struct SheetState {
     /// What the continuous column's width follows besides the zoom: the
     /// window's width, the outline, the tool panel and the scrollbar.
     frame: Option<Frame>,
+    /// Where the floating objects sit, and the room they keep (view_float.rs).
+    floats: float::Floats,
 }
 
 /// The window's width, the outline, the tool panel and the scrollbar.
@@ -657,16 +662,19 @@ impl WordView {
     /// The text position under a window point, from the last painted frame.
     fn hit(&self, position: Point<Pixels>) -> Option<TextPosition> {
         let painted = self.painted.borrow();
-        let mut best: Option<(Pixels, Pixels, &String, &Painted)> = None;
+        // The nearest; among those under the point, the smallest, as a drop
+        // cap's letter is inside the paragraph it is drawn in.
+        let mut best: Option<(Pixels, Pixels, f32, &String, &Painted)> = None;
         for (id, item) in painted.iter() {
             let bounds = item.layout.bounds();
             let dy = if position.y < bounds.top() { bounds.top() - position.y } else if position.y > bounds.bottom() { position.y - bounds.bottom() } else { px(0.) };
             let dx = if position.x < bounds.left() { bounds.left() - position.x } else if position.x > bounds.right() { position.x - bounds.right() } else { px(0.) };
-            if best.as_ref().is_none_or(|(by, bx, _, _)| (dy, dx) < (*by, *bx)) {
-                best = Some((dy, dx, id, item));
+            let area = f32::from(bounds.size.width) * f32::from(bounds.size.height);
+            if best.as_ref().is_none_or(|(by, bx, ba, _, _)| (dy, dx, area) < (*by, *bx, *ba)) {
+                best = Some((dy, dx, area, id, item));
             }
         }
-        let (_, _, id, item) = best?;
+        let (_, _, _, id, item) = best?;
         let bounds = item.layout.bounds();
         let clamped = point(position.x.clamp(bounds.left(), bounds.right().max(bounds.left())), position.y.clamp(bounds.top(), (bounds.bottom() - px(1.)).max(bounds.top())));
         let offset = index_at(item, clamped);
@@ -996,7 +1004,11 @@ impl WordView {
                 }
             }
             if let Some(effect) = look.effect {
-                flow.copies = effect_copies(effect, &mut run.color, colors.paper, size);
+                // Hollow and embossed letters show the ground under them: the
+                // run's own highlight or shading, the paragraph's or cell's
+                // fill, or the page.
+                let ground = look.background.as_deref().and_then(crate::colors::parse_hex).unwrap_or(colors.rgb);
+                flow.copies = effect_copies(effect, &mut run.color, rgb_hsla(ground), size);
             }
         }
         FlowRun { run, size, rise, line_factor, look: flow }
@@ -1138,7 +1150,14 @@ impl WordView {
             let mut letter = self.display_text(dp);
             let runs = self.text_runs(dp, &mut letter, colors);
             let gap = px(cap.gap_points as f32 * PX_PER_POINT * zoom);
-            flow = flow.drop_cap(FlowDrop { text: letter.into(), runs, lines: cap.lines.max(1) as usize, gap, in_margin: cap.in_margin });
+            // The letter's own paragraph, drawn in its place: the caret,
+            // selection and marked text in it show, and clicks find it.
+            let tiny = TextRun { len: 1, font: font(DEFAULT_FONT), color: colors.text, background_color: None, underline: None, strikethrough: None };
+            let text = FlowText::new(letter.clone(), runs.clone(), FlowAlign::Left, 1.0, tiny, px(1.)).keep(self.painted.borrow().get(&dp.id).map(|p| &p.layout));
+            if !self.measuring.get() {
+                self.building.borrow_mut().insert(dp.id.clone(), Painted { layout: text.layout().clone() });
+            }
+            flow = flow.drop_cap(FlowDrop { text: letter.into(), runs, lines: cap.lines.max(1) as usize, gap, in_margin: cap.in_margin }).drop_text(text);
         }
         let mut size = size;
         let mut line_height = line_height;
@@ -1621,12 +1640,19 @@ impl WordView {
             );
             let block = div().relative().w_full().child(element).child(report.absolute().top_0().left_0().size_full());
             match top {
-                None => blocks.push(block.into_any_element()),
+                None => {
+                    // The room floating objects keep above the block, outside its measured height.
+                    if let Some(room) = self.float_room(i) {
+                        blocks.push(div().w_full().flex_none().h(px(room)).into_any_element());
+                    }
+                    blocks.push(block.into_any_element())
+                }
                 // Over the space it counts as, moving nothing and painting nothing.
                 Some(top) => floating.push(div().absolute().left_0().top(px(top)).w_full().invisible().child(block).into_any_element()),
             }
         }
-        let content = v_flex().w_full().relative().children(blocks).children(floating);
+        let (behind, front, reach) = self.float_layers(colors, window, cx);
+        let content = v_flex().w_full().relative().min_h(px(reach)).children(behind).children(blocks).children(floating).children(front);
         let l = doc.page_layout;
         match self.mode {
             ViewMode::Page => div()
@@ -1742,7 +1768,9 @@ impl WordView {
         let doc: &RichDocument = self.editor.rich();
         let mut pictures: HashMap<String, Vec<usize>> = HashMap::new();
         if doc.format == Format::Docx {
-            for (i, picture) in doc.images.iter().enumerate() {
+            // A floating picture draws with its object (view_float.rs), not in its paragraph.
+            let floating: std::collections::HashSet<&str> = doc.floats.iter().flat_map(|f| &f.shapes).filter_map(|s| s.picture_id.as_deref()).collect();
+            for (i, picture) in doc.images.iter().enumerate().filter(|(_, p)| !floating.contains(p.id.as_str())) {
                 pictures.entry(picture.paragraph_id.clone()).or_default().push(i);
             }
         }
@@ -1944,6 +1972,11 @@ impl WordView {
             }
         }
         self.measured.borrow_mut().keys = Some(keys);
+        // The room floating objects keep above some blocks, counted on top
+        // of the blocks' heights (view_float.rs).
+        let with_floats = self.place_floats();
+        // Every object is drawn until this frame's view is known below.
+        self.sheet.floats.view = None;
         // The continuous column may be about to change width: its blocks are laid out again.
         let reframed = self.mode == ViewMode::Continuous
             && old_frame.is_some_and(|old| old != frame && !(capped(self.zoom, self.sheet.width) && self.room(Some(old), frame) >= 960.0 * self.zoom + 8.0));
@@ -1954,9 +1987,10 @@ impl WordView {
         let floated = std::mem::take(&mut self.sheet.floated);
         let revealed = self.revealed.take();
         if !changed && !resized {
+            let slots = with_floats.as_deref().unwrap_or(&self.sheet.slots);
             let top = -f32::from(self.scroll.offset().y) - self.content_top();
-            let anchor = revealed.unwrap_or_else(|| sheet::anchor_at(&self.sheet.slots, &floated, top));
-            let shift = sheet::settled_shift(&floated, &self.sheet.slots, anchor);
+            let anchor = revealed.unwrap_or_else(|| sheet::anchor_at(slots, &floated, top));
+            let shift = sheet::settled_shift(&floated, slots, anchor);
             if shift != 0.0 {
                 let mut offset = self.scroll.offset();
                 offset.y -= px(shift);
@@ -1988,6 +2022,7 @@ impl WordView {
         let bounds = self.scroll.bounds();
         let height = if bounds.size.height > px(0.) { f32::from(bounds.size.height) } else { f32::from(window.viewport_size().height) };
         let top = -f32::from(self.scroll.offset().y) - self.content_top();
+        self.sheet.floats.view = Some((top..top + height, (height * 0.5).max(200.0)));
         let near: Vec<usize> = [&self.editor.focus.paragraph_id, &self.editor.anchor.paragraph_id]
             .into_iter()
             .filter_map(|id| self.sheet.block_of.get(id.as_str()).copied())
@@ -1996,9 +2031,10 @@ impl WordView {
         // out either way of it (more, if the reveal found that too little),
         // so the text the reveal scrolls to is laid out as the reveal sees it.
         let far = if self.reveal.get() { height * self.reveal_reach.get() } else { 0.0 };
-        let plan = sheet::plan_from(&self.sheet.slots, top..top + height, (height * 0.5).max(200.0), &near, far, sheet::MEASURE_PER_FRAME, above);
+        let slots = with_floats.as_deref().unwrap_or(&self.sheet.slots);
+        let plan = sheet::plan_from(slots, top..top + height, (height * 0.5).max(200.0), &near, far, sheet::MEASURE_PER_FRAME, above);
         self.sheet.cover = plan.cover;
-        self.sheet.floated = sheet::floated(&plan.pieces, &self.sheet.slots);
+        self.sheet.floated = sheet::floated(&plan.pieces, slots);
         if plan.more {
             window.request_animation_frame();
         }

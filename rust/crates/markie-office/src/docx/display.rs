@@ -447,7 +447,7 @@ impl ListCounter {
         let level = levels.get(&ilvl)?;
         let counts = self.counts.entry(key.clone()).or_insert([None; 9]);
         let i = ilvl as usize;
-        counts[i] = Some(counts[i].map_or(level.start, |c| c + 1));
+        counts[i] = Some(counts[i].map_or(level.start, |c| c.saturating_add(1)));
         for (deeper, count) in counts.iter_mut().enumerate().skip(i + 1) {
             let restart = levels.get(&(deeper as u32)).and_then(|l| l.restart);
             if restart.is_none_or(|r| r > 0 && (r as usize) > i) {
@@ -548,15 +548,18 @@ fn roman(mut n: u32) -> String {
 }
 
 pub(crate) fn format_number(n: u32, format: &str) -> String {
+    // Letters and Roman numerals grow with the number: a file's huge number
+    // would build a mark megabytes long, so they stop at 32767.
+    let short = n.min(32767);
     match format {
         "lowerLetter" | "upperLetter" if n > 0 => {
             // a..z, then aa..zz: Word repeats the letter.
-            let letter = (b'a' + ((n - 1) % 26) as u8) as char;
-            let s: String = std::iter::repeat_n(letter, ((n - 1) / 26 + 1) as usize).collect();
+            let letter = (b'a' + ((short - 1) % 26) as u8) as char;
+            let s: String = std::iter::repeat_n(letter, ((short - 1) / 26 + 1) as usize).collect();
             if format == "upperLetter" { s.to_ascii_uppercase() } else { s }
         }
-        "lowerRoman" if n > 0 => roman(n),
-        "upperRoman" if n > 0 => roman(n).to_ascii_uppercase(),
+        "lowerRoman" if n > 0 => roman(short),
+        "upperRoman" if n > 0 => roman(short).to_ascii_uppercase(),
         "decimalZero" => format!("{n:02}"),
         "ordinal" => {
             let suffix = match (n % 10, n % 100) {

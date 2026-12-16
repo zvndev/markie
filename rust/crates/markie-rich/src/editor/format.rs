@@ -130,13 +130,18 @@ impl Editor {
             if !self.kind(p).is_some_and(|k| k.is_rich()) {
                 continue;
             }
-            for u in &self.units(p.block, p.leaf)[a..b] {
-                if let Unit::Char(_, m) = u {
+            let (mut at, mut failed) = (0, false);
+            self.leaf_runs(p.block, p.leaf, |run, n| {
+                let overlaps = at.max(a) < (at + n).min(b);
+                at += n;
+                if let (true, Some(m)) = (overlaps, run) {
                     any = true;
-                    if !pred(m) {
-                        return false;
-                    }
+                    failed = !pred(m);
                 }
+                !failed && at < b
+            });
+            if failed {
+                return false;
             }
         }
         any
@@ -298,30 +303,82 @@ impl Editor {
         self.set_block_style(BlockStyle::Paragraph);
     }
 
+    /// The selection's marks, for the toolbar: a mark is on when every
+    /// selected character has it; the link and highlight are the first
+    /// unit's when every selected character shares them, and the text
+    /// style is the first unit's. One pass over the selection, a run of
+    /// equally marked text at a time, that stops once nothing can change:
+    /// the view asks for this every frame, and building each leaf's units
+    /// cost about 100 ms for ⌘A in a 900 KB document.
+    fn selection_marks(&self) -> Marks {
+        let (from, to) = self.range();
+        // The first unit's marks, from the first rich leaf with a selected
+        // unit; the default when that unit is an atom.
+        let mut first: Option<Marks> = None;
+        let mut any = false;
+        let (mut bold, mut italic, mut strike, mut underline, mut code) = (true, true, true, true, true);
+        let (mut same_link, mut same_highlight) = (true, true);
+        let mut p = Some(Pos { offset: 0, ..from });
+        while let Some(x) = p {
+            if (x.block, x.leaf) > (to.block, to.leaf) {
+                break;
+            }
+            p = self.next_leaf(x);
+            if !self.kind(x).is_some_and(|k| k.is_rich()) {
+                continue;
+            }
+            let len = self.leaf_len(x.block, x.leaf);
+            let a = if (x.block, x.leaf) == (from.block, from.leaf) { from.offset.min(len) } else { 0 };
+            let b = if (x.block, x.leaf) == (to.block, to.leaf) { to.offset.min(len) } else { len };
+            if a >= b {
+                continue;
+            }
+            let mut at = 0;
+            let mut settled = false;
+            self.leaf_runs(x.block, x.leaf, |run, n| {
+                let (start, end) = (at.max(a), (at + n).min(b));
+                at += n;
+                if start >= end {
+                    return at < b;
+                }
+                if first.is_none() {
+                    first = Some(run.cloned().unwrap_or_default());
+                }
+                let Some(m) = run else { return at < b };
+                let f = first.as_ref().expect("set above");
+                any = true;
+                bold &= m.bold;
+                italic &= m.italic;
+                strike &= m.strike;
+                underline &= m.underline;
+                code &= m.code;
+                same_link &= f.link.is_none() || m.link == f.link;
+                same_highlight &= f.highlight.is_none() || m.highlight == f.highlight;
+                settled = !(bold || italic || strike || underline || code)
+                    && (f.link.is_none() || !same_link)
+                    && (f.highlight.is_none() || !same_highlight);
+                !settled && at < b
+            });
+            if settled {
+                break;
+            }
+        }
+        let first = first.unwrap_or_default();
+        Marks {
+            bold: any && bold,
+            italic: any && italic,
+            strike: any && strike,
+            underline: any && underline,
+            code: any && code,
+            link: first.link.clone().filter(|_| any && same_link),
+            highlight: first.highlight.clone().filter(|_| any && same_highlight),
+            text_style: first.text_style.clone(),
+        }
+    }
+
     /// The caret's or selection's state, for the toolbar.
     pub fn toolbar(&self) -> Toolbar {
-        let m = if self.has_selection() {
-            // A mark is on when every selected character has it.
-            let all = |f: &dyn Fn(&Marks) -> bool| self.selected_chars_all(|m| f(m));
-            let mut first = Marks::default();
-            if let Some((p, a, b)) = self.selected_spans().into_iter().find(|(p, a, b)| a < b && self.kind(*p).is_some_and(|k| k.is_rich())) {
-                if let Some(Unit::Char(_, m)) = self.units(p.block, p.leaf).get(a.min(b)) {
-                    first = m.clone();
-                }
-            }
-            Marks {
-                bold: all(&|m| m.bold),
-                italic: all(&|m| m.italic),
-                strike: all(&|m| m.strike),
-                underline: all(&|m| m.underline),
-                code: all(&|m| m.code),
-                link: first.link.clone().filter(|l| all(&|m| m.link.as_ref() == Some(l))),
-                highlight: first.highlight.clone().filter(|h| all(&|m| m.highlight.as_ref() == Some(h))),
-                text_style: first.text_style.clone(),
-            }
-        } else {
-            self.marks_at_caret()
-        };
+        let m = if self.has_selection() { self.selection_marks() } else { self.marks_at_caret() };
         let leaf = self.leaf(self.head);
         let style = match self.kind(self.head) {
             _ if leaf.is_some_and(|l| matches!(l.frames.last(), Some(Frame::Quote))) => Some(BlockStyle::Quote),

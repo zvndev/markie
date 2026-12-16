@@ -309,6 +309,28 @@ fn numbers_footnote_and_endnote_marks_and_reads_the_notes() {
     assert_eq!(d.notes.len(), 2);
 }
 
+/// A file may ask notes to start at any number. Counting on from the
+/// largest overflowed, and letters at a huge number built a mark hundreds of
+/// megabytes long; the start is held to 32767.
+#[test]
+fn a_huge_note_start_number_is_held_to_one_a_mark_can_show() {
+    let bytes = std::fs::read(corpus_dir().join("28-footnotes-endnotes.docx")).unwrap();
+    let mut entries = read_zip(&bytes, DEFAULT_ZIP_LIMITS).unwrap();
+    let huge = u32::MAX;
+    change_xml(&mut entries, "word/document.xml", |xml| {
+        xml.replace(
+            "<w:sectPr>",
+            &format!(r#"<w:sectPr><w:footnotePr><w:numStart w:val="{huge}"/></w:footnotePr><w:endnotePr><w:numFmt w:val="lowerLetter"/><w:numStart w:val="{huge}"/></w:endnotePr>"#),
+        )
+    });
+    let d = open(&write_zip(&entries, DEFAULT_ZIP_LIMITS).unwrap());
+    let footnotes: Vec<&str> = d.notes.iter().filter(|n| n.kind == NoteKind::Footnote).map(|n| n.mark.as_str()).collect();
+    assert_eq!(footnotes, ["32767", "32768", "32769"]);
+    let endnotes: Vec<&str> = d.notes.iter().filter(|n| n.kind == NoteKind::Endnote).map(|n| n.mark.as_str()).collect();
+    assert_eq!(endnotes.len(), 2);
+    assert!(endnotes.iter().all(|m| !m.is_empty() && m.len() < 2000 && m.chars().all(|c| c == 'g')), "letter marks stay short: {:?}", endnotes.iter().map(|m| m.len()).collect::<Vec<_>>());
+}
+
 #[test]
 fn places_inline_pictures_at_their_run() {
     let (d, _) = corpus("29-pictures-baseline.docx");

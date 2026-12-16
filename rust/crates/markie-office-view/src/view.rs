@@ -648,16 +648,19 @@ impl WordView {
     /// The text position under a window point, from the last painted frame.
     fn hit(&self, position: Point<Pixels>) -> Option<TextPosition> {
         let painted = self.painted.borrow();
-        let mut best: Option<(Pixels, Pixels, &String, &Painted)> = None;
+        // The nearest; among those under the point, the smallest, as a drop
+        // cap's letter is inside the paragraph it is drawn in.
+        let mut best: Option<(Pixels, Pixels, f32, &String, &Painted)> = None;
         for (id, item) in painted.iter() {
             let bounds = item.layout.bounds();
             let dy = if position.y < bounds.top() { bounds.top() - position.y } else if position.y > bounds.bottom() { position.y - bounds.bottom() } else { px(0.) };
             let dx = if position.x < bounds.left() { bounds.left() - position.x } else if position.x > bounds.right() { position.x - bounds.right() } else { px(0.) };
-            if best.as_ref().is_none_or(|(by, bx, _, _)| (dy, dx) < (*by, *bx)) {
-                best = Some((dy, dx, id, item));
+            let area = f32::from(bounds.size.width) * f32::from(bounds.size.height);
+            if best.as_ref().is_none_or(|(by, bx, ba, _, _)| (dy, dx, area) < (*by, *bx, *ba)) {
+                best = Some((dy, dx, area, id, item));
             }
         }
-        let (_, _, id, item) = best?;
+        let (_, _, _, id, item) = best?;
         let bounds = item.layout.bounds();
         let clamped = point(position.x.clamp(bounds.left(), bounds.right().max(bounds.left())), position.y.clamp(bounds.top(), (bounds.bottom() - px(1.)).max(bounds.top())));
         let offset = index_at(item, clamped);
@@ -982,7 +985,11 @@ impl WordView {
                 }
             }
             if let Some(effect) = look.effect {
-                flow.copies = effect_copies(effect, &mut run.color, colors.paper, size);
+                // Hollow and embossed letters show the ground under them: the
+                // run's own highlight or shading, the paragraph's or cell's
+                // fill, or the page.
+                let ground = look.background.as_deref().and_then(crate::colors::parse_hex).unwrap_or(colors.rgb);
+                flow.copies = effect_copies(effect, &mut run.color, rgb_hsla(ground), size);
             }
         }
         FlowRun { run, size, rise, line_factor, look: flow }
@@ -1124,7 +1131,14 @@ impl WordView {
             let mut letter = self.display_text(dp);
             let runs = self.text_runs(dp, &mut letter, colors);
             let gap = px(cap.gap_points as f32 * PX_PER_POINT * zoom);
-            flow = flow.drop_cap(FlowDrop { text: letter.into(), runs, lines: cap.lines.max(1) as usize, gap, in_margin: cap.in_margin });
+            // The letter's own paragraph, drawn in its place: the caret,
+            // selection and marked text in it show, and clicks find it.
+            let tiny = TextRun { len: 1, font: font(DEFAULT_FONT), color: colors.text, background_color: None, underline: None, strikethrough: None };
+            let text = FlowText::new(letter.clone(), runs.clone(), FlowAlign::Left, 1.0, tiny, px(1.)).keep(self.painted.borrow().get(&dp.id).map(|p| &p.layout));
+            if !self.measuring.get() {
+                self.building.borrow_mut().insert(dp.id.clone(), Painted { layout: text.layout().clone() });
+            }
+            flow = flow.drop_cap(FlowDrop { text: letter.into(), runs, lines: cap.lines.max(1) as usize, gap, in_margin: cap.in_margin }).drop_text(text);
         }
         let mut size = size;
         let mut line_height = line_height;

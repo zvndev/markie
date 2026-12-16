@@ -226,6 +226,8 @@ struct Line {
     end: usize,
     /// Where an empty line draws its caret.
     empty_x: Pixels,
+    /// What justification adds after each word.
+    gap: Pixels,
     pieces: Vec<Piece>,
 }
 
@@ -302,6 +304,13 @@ struct Spec {
 /// Right-to-left letters: Hebrew, Arabic, Syriac, Thaana, N'Ko and their presentation forms.
 fn is_rtl(ch: char) -> bool {
     matches!(ch as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+}
+
+/// Text whose glyphs can come back against byte order: right-to-left
+/// letters, and the controls that run what follows them right to left (the
+/// mark, embedding, override and isolate), Latin letters included.
+fn runs_backward(ch: char) -> bool {
+    is_rtl(ch) || matches!(ch, '\u{200F}' | '\u{202B}' | '\u{202E}' | '\u{2067}')
 }
 
 thread_local! {
@@ -487,7 +496,7 @@ fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
         let shrink = scale.clamp(0.01, 1.0);
         let shape_size = size * shrink;
         let mut whole = system.shape_line(shaped_text.clone(), shape_size, &runs, None);
-        let alone = piece.chars().any(is_rtl);
+        let alone = piece.chars().any(runs_backward);
         if !alone {
             finish(&system, &mut whole, &shaped_text, &spacing, scale.max(1.0), kern);
         }
@@ -535,7 +544,7 @@ fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
             let token_text = &piece[from..j];
             let trimmed = token_text.trim_end().len();
             let width = head.width();
-            let fit = if group.alone && token_text.chars().any(is_rtl) {
+            let fit = if group.alone && token_text.chars().any(runs_backward) {
                 // CoreText hangs a right-to-left word's trailing spaces left
                 // of x = 0, so the word's end is its width less their advances.
                 let font = head.runs.iter().find(|r| r.glyphs.iter().any(|g| g.index >= trimmed)).or(head.runs.last()).map(|r| r.font_id);
@@ -791,12 +800,14 @@ fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
     let line_limit = |rows: &Vec<(Vec<Token>, bool)>| (if rows.is_empty() { full - spec.first_line } else { full }) - beside(rows.len());
     // How far this line's right, centered and decimal stops let its text go.
     let mut reach = px(0.);
+    // A picture in the line: Word breaks a line on either side of one.
+    let boxed = |t: &Token| t.object.is_some_and(|i| matches!(spec.objects.get(i), Some(FlowObject::Box { .. })));
     loop {
         let limit = line_limit(&rows).max(reach);
         // One unbreakable group: tokens up to and including a break point.
         pending.clear();
-        while let Some(token) = all.next() {
-            let stop = token.breakable || token.forced;
+        while let Some(token) = all.next_if(|t| pending.is_empty() || !boxed(t)) {
+            let stop = token.breakable || token.forced || boxed(&token);
             pending.push(token);
             if stop {
                 break;
@@ -824,13 +835,26 @@ fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
                     reach = reach.max(stop - tabs.origin - shift);
                 }
             }
-            // A word wider than the line is cut across lines, except a
-            // right-to-left one: its glyphs are not in byte order, and
-            // GPUI's split assumes they are (it overflowed and panicked).
-            // That word runs past the line's end instead.
+            // A picture wider than its line is drawn as wide as the line, its
+            // shape kept, as Electron's are.
+            let room = line_limit(&rows);
+            if boxed(&token) && token.width > room && room > px(0.) {
+                let scale = room / token.width;
+                token.width = room;
+                token.fit = room;
+                token.ascent = token.ascent * scale;
+                if !matches!(spec.line, FlowLine::Exact(_)) {
+                    token.line_height = token.ascent;
+                }
+            }
+            // A word wider than the line is cut across lines, except one
+            // whose glyphs run backward (right-to-left letters, or Latin in a
+            // right-to-left control): they are not in byte order, and GPUI's
+            // split assumes they are (it overflowed and panicked). That word
+            // runs past the line's end instead.
             while x + token.fit > line_limit(&rows).max(reach) + slack
                 && token.end - token.start > 1
-                && !text[token.start..token.end].chars().any(is_rtl)
+                && !text[token.start..token.end].chars().any(runs_backward)
                 && token.line.x_for_index(1) < token.fit
             {
                 let room = line_limit(&rows).max(reach) - x;
@@ -925,7 +949,7 @@ fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
             }
         }
         let height = above + below;
-        lines.push(Line { top, height, baseline: above, start, end, empty_x, pieces });
+        lines.push(Line { top, height, baseline: above, start, end, empty_x, gap, pieces });
         top += height;
         cursor = end;
     }
@@ -1000,6 +1024,20 @@ impl FlowLayout {
         out
     }
 
+    /// Where each box object is drawn, in the window.
+    #[cfg(test)]
+    pub(crate) fn box_bounds(&self) -> Vec<Option<Bounds<Pixels>>> {
+        let laid = self.0.borrow();
+        let Some(laid) = laid.as_ref() else { return Vec::new() };
+        box_places(laid).into_iter().map(|b| b.map(|b| Bounds::new(laid.origin + b.origin, b.size))).collect()
+    }
+
+    /// Where each underline stroke is drawn: its window x from and to.
+    #[cfg(test)]
+    pub(crate) fn underlines(&self) -> Vec<(Pixels, Pixels)> {
+        self.0.borrow().as_ref().map_or_else(Vec::new, |laid| underline_strokes(laid).iter().map(|o| (o.from, o.to)).collect())
+    }
+
     /// The byte index nearest a window point.
     pub fn index_at(&self, position: Point<Pixels>) -> usize {
         let laid = self.0.borrow();
@@ -1055,6 +1093,24 @@ fn line_for(laid: &Laid, index: usize) -> Option<&Line> {
         .or(laid.lines.first())
 }
 
+/// Where each box object is drawn, from the text's top left, and how big: a
+/// picture wider than its line was made as wide as the line.
+fn box_places(laid: &Laid) -> Vec<Option<Bounds<Pixels>>> {
+    let mut boxes = Vec::new();
+    for (index, object) in laid.spec.objects.iter().enumerate() {
+        if let FlowObject::Box { width, height, .. } = object {
+            let place = laid.lines.iter().find_map(|line| {
+                line.pieces.iter().find(|p| p.object == Some(index)).map(|p| {
+                    let scale = if *width > px(0.) { p.width / *width } else { 1.0 };
+                    Bounds::new(point(p.x, line.top + p.top - p.rise), size(p.width, *height * scale))
+                })
+            });
+            boxes.push(place);
+        }
+    }
+    boxes
+}
+
 /// The element. Build one per frame; its `layout()` handle answers caret and
 /// click questions about what was painted.
 pub struct FlowText {
@@ -1062,6 +1118,8 @@ pub struct FlowText {
     layout: FlowLayout,
     /// What paints each box object, in order.
     elements: Vec<AnyElement>,
+    /// The drop cap's own paragraph, drawn in the letter's place.
+    letter: Option<(AnyElement, FlowLayout)>,
 }
 
 impl FlowText {
@@ -1081,7 +1139,7 @@ impl FlowText {
             drop: None,
             rtl: false,
         };
-        Self { spec: Rc::new(spec), layout: FlowLayout::default(), elements: Vec::new() }
+        Self { spec: Rc::new(spec), layout: FlowLayout::default(), elements: Vec::new(), letter: None }
     }
 
     /// Pictures and note marks in the lines; `elements` paint the box objects, in order.
@@ -1108,6 +1166,15 @@ impl FlowText {
         if let Some(spec) = Rc::get_mut(&mut self.spec) {
             spec.drop = Some(drop);
         }
+        self
+    }
+
+    /// The drop cap's own paragraph, laid out on its own and drawn where the
+    /// letter goes, its baseline on the letter's: its caret, selection and
+    /// marked text then show. Without it the letter is painted alone.
+    pub fn drop_text(mut self, text: FlowText) -> Self {
+        let layout = text.layout().clone();
+        self.letter = Some((text.into_any_element(), layout));
         self
     }
 
@@ -1182,7 +1249,8 @@ impl IntoElement for FlowText {
 
 impl Element for FlowText {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    /// Whether the drop cap's own paragraph was placed, and is painted for the letter.
+    type PrepaintState = bool;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1213,7 +1281,7 @@ impl Element for FlowText {
         (id, ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> bool {
         let stale = self.layout.0.borrow().as_ref().is_none_or(|l| l.wrap != Some(bounds.size.width));
         if stale {
             *self.layout.0.borrow_mut() = Some(build(&self.spec, Some(bounds.size.width), window));
@@ -1221,27 +1289,30 @@ impl Element for FlowText {
         if let Some(laid) = self.layout.0.borrow_mut().as_mut() {
             laid.origin = bounds.origin;
         }
+        // The drop cap's paragraph, its first baseline on the letter's.
+        let place = self.layout.0.borrow().as_ref().and_then(|l| l.drop.as_ref().map(|(letter, at, _)| (l.origin + *at, letter.ascent)));
+        let mut placed = false;
+        if let (Some((element, text)), Some((at, ascent))) = (self.letter.as_mut(), place) {
+            element.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
+            let baseline = text.0.borrow().as_ref().and_then(|l| l.lines.first().map(|line| line.top + line.baseline)).unwrap_or(ascent);
+            element.prepaint_at(point(at.x, at.y + ascent - baseline), window, cx);
+            placed = true;
+        }
         if self.elements.is_empty() {
-            return;
+            return placed;
         }
         // Each box object's element, laid out at the box's size and place.
         let laid = self.layout.0.borrow();
-        let Some(laid) = laid.as_ref() else { return };
-        let mut boxes = Vec::new();
-        for (index, object) in laid.spec.objects.iter().enumerate() {
-            if let FlowObject::Box { width, height, .. } = object {
-                let place = laid.lines.iter().find_map(|line| line.pieces.iter().find(|p| p.object == Some(index)).map(|p| point(p.x, line.top + p.top - p.rise)));
-                boxes.push((place, size(*width, *height)));
-            }
-        }
-        for (element, (place, area)) in self.elements.iter_mut().zip(boxes) {
+        let Some(laid) = laid.as_ref() else { return placed };
+        for (element, place) in self.elements.iter_mut().zip(box_places(laid)) {
             let Some(place) = place else { continue };
-            element.layout_as_root(area.map(AvailableSpace::Definite), window, cx);
-            element.prepaint_at(laid.origin + place, window, cx);
+            element.layout_as_root(place.size.map(AvailableSpace::Definite), window, cx);
+            element.prepaint_at(laid.origin + place.origin, window, cx);
         }
+        placed
     }
 
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), placed: &mut bool, window: &mut Window, cx: &mut App) {
         {
             let laid = self.layout.0.borrow();
             let Some(laid) = laid.as_ref() else { return };
@@ -1285,9 +1356,14 @@ impl Element for FlowText {
             if spec.runs.iter().any(|r| r.look.underline.is_some()) {
                 paint_underlines(laid, window);
             }
-            if let Some((letter, at, line_height)) = &laid.drop {
+            if let Some((letter, at, line_height)) = &laid.drop
+                && !*placed
+            {
                 let _ = letter.paint(laid.origin + *at, *line_height, TextAlign::Left, None, window, cx);
             }
+        }
+        if *placed && let Some((element, _)) = self.letter.as_mut() {
+            element.paint(window, cx);
         }
         for element in &mut self.elements {
             element.paint(window, cx);
@@ -1337,6 +1413,14 @@ struct Stroke {
 /// gaps a justified line opens) unless only words are underlined, and never
 /// under the spaces a line wraps after.
 fn paint_underlines(laid: &Laid, window: &mut Window) {
+    for o in underline_strokes(laid) {
+        stroke(&o, window);
+    }
+}
+
+/// Each line's underlines, a stroke for each stretch drawn side by side.
+fn underline_strokes(laid: &Laid) -> Vec<Stroke> {
+    let mut strokes = Vec::new();
     let spec = &laid.spec;
     let text = spec.text.as_ref();
     let mut ranges = Vec::new();
@@ -1376,28 +1460,64 @@ fn paint_underlines(laid: &Laid, window: &mut Window) {
                     spans.push((s, e));
                 }
                 for (s, e) in spans {
-                    let from = laid.origin.x + p.x + p.line.x_for_index(s - p.start);
-                    let to = laid.origin.x + p.x + p.line.x_for_index(e - p.start);
+                    let (left, mut right) = piece_span(&p.line, s - p.start, e - p.start);
+                    // A tab's stretch is wider than its glyph.
+                    if e == p.end && p.width > p.line.width() {
+                        right = right.max(p.width);
+                    }
+                    let (from, to) = (laid.origin.x + p.x + left, laid.origin.x + p.x + right);
                     let baseline = laid.origin.y + line.top + line.baseline - p.rise;
+                    // The next bytes join the stroke where they are drawn
+                    // beside it: after it in a left-to-right line, before it
+                    // in a right-to-left one, a justified space apart at most.
+                    let reach = line.gap + px(0.5);
+                    let beside = (from - o_to(&open)).abs() <= reach || (o_from(&open) - to).abs() <= reach;
                     match open.as_mut() {
-                        Some(o) if o.underline == underline && o.end == s && o.baseline == baseline => {
-                            o.to = to;
+                        Some(o) if o.underline == underline && o.end == s && o.baseline == baseline && beside => {
+                            o.from = o.from.min(from);
+                            o.to = o.to.max(to);
                             o.end = e;
                         }
                         _ => {
-                            if let Some(o) = open.take() {
-                                stroke(&o, window);
-                            }
+                            strokes.extend(open.take());
                             open = Some(Stroke { from, to, baseline, size, underline, end: e });
                         }
                     }
                 }
             }
         }
-        if let Some(o) = open.take() {
-            stroke(&o, window);
+        strokes.extend(open.take());
+    }
+    strokes
+}
+
+fn o_to(open: &Option<Stroke>) -> Pixels {
+    open.as_ref().map_or(px(f32::MIN), |o| o.to)
+}
+
+fn o_from(open: &Option<Stroke>) -> Pixels {
+    open.as_ref().map_or(px(f32::MAX), |o| o.from)
+}
+
+/// Where bytes `from..to` of a piece are drawn, from its left. Right-to-left
+/// glyphs run against byte order, so there it is the span of their glyphs,
+/// each reaching to the next one right of it.
+fn piece_span(line: &ShapedLine, from: usize, to: usize) -> (Pixels, Pixels) {
+    let mut glyphs: Vec<(Pixels, usize)> = line.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| (g.position.x, g.index))).collect();
+    if glyphs.windows(2).all(|w| w[0].1 <= w[1].1) {
+        return (line.x_for_index(from), line.x_for_index(to));
+    }
+    glyphs.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+    // CoreText hangs a right-to-left word's trailing space left of x = 0.
+    let end = glyphs.first().map_or(px(0.), |g| g.0.min(px(0.))) + line.width();
+    let mut span: Option<(Pixels, Pixels)> = None;
+    for (k, &(x, index)) in glyphs.iter().enumerate() {
+        if index >= from && index < to {
+            let right = glyphs.get(k + 1).map_or(end, |g| g.0);
+            span = Some(span.map_or((x, right), |(a, b)| (a.min(x), b.max(right))));
         }
     }
+    span.unwrap_or_default()
 }
 
 fn stroke(o: &Stroke, window: &mut Window) {

@@ -16,6 +16,9 @@ use crate::model::{Note, NoteKind, Paragraph, Run};
 use crate::xml::{XmlElement, parse_xml, xml_descendants};
 use std::collections::HashMap;
 
+/// The largest start number taken from a file, as Word's own lists allow.
+const LARGEST_START: u32 = 32767;
+
 const KINDS: [(NoteKind, &str, &str); 2] = [(NoteKind::Footnote, "footnote", "footnotes"), (NoteKind::Endnote, "endnote", "endnotes")];
 
 fn element(kind: NoteKind) -> &'static str {
@@ -42,7 +45,8 @@ impl NoteMarks {
             // The last section's own setting wins over the document's.
             let layers = [settings.as_ref().and_then(|s| word_child(Some(s), &properties)), section.and_then(|s| word_child(Some(s), &properties))];
             let format = layers.iter().rev().find_map(|l| val(word_child(*l, "numFmt"))).unwrap_or(if kind == NoteKind::Footnote { "decimal" } else { "lowerRoman" });
-            let start: u32 = layers.iter().rev().find_map(|l| val(word_child(*l, "numStart")).and_then(|v| v.parse().ok())).unwrap_or(1);
+            // Held to a number a mark can show: a file may ask for any.
+            let start: u32 = layers.iter().rev().find_map(|l| val(word_child(*l, "numStart")).and_then(|v| v.parse().ok())).unwrap_or(1).min(LARGEST_START);
             counters.insert(kind == NoteKind::Footnote, (start, format.to_string()));
         }
         for node in xml_descendants(root) {
@@ -65,7 +69,7 @@ impl NoteMarks {
             } else {
                 let (next, format) = counters.get_mut(&key.0).expect("both kinds");
                 let mark = format_number(*next, format);
-                *next += 1;
+                *next = next.saturating_add(1);
                 mark
             };
             out.marks.insert(key, mark);

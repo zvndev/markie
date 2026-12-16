@@ -419,6 +419,211 @@ def text_box(paragraphs_xml, width_in, height_in, h_align="right", v_offset_in=0
     )
 
 
+# ------------------------------------------------------ shapes and boxes ----
+# DrawingML shapes (wps), groups (wpg) and older VML drawings, written the way
+# Word writes them, for the floating-object files (ENG-9523).
+
+# Declared on each group, not in NS, so the older files' parts keep their bytes.
+WPG = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+
+
+def emu(inches):
+    return int(round(inches * EMU_PER_INCH))
+
+
+def srgb(hex_, *mods):
+    return f'<a:srgbClr val="{hex_}">{"".join(mods)}</a:srgbClr>'
+
+
+def scheme(name, *mods):
+    return f'<a:schemeClr val="{name}">{"".join(mods)}</a:schemeClr>'
+
+
+def cmod(name, val):
+    return f'<a:{name} val="{val}"/>'
+
+
+def solid(color_xml):
+    return f"<a:solidFill>{color_xml}</a:solidFill>"
+
+
+def gradient(stops, angle):
+    gs = "".join(f'<a:gs pos="{int(pos * 1000)}">{c}</a:gs>' for pos, c in stops)
+    return f'<a:gradFill flip="none" rotWithShape="1"><a:gsLst>{gs}</a:gsLst><a:lin ang="{int(angle * 60000)}" scaled="1"/></a:gradFill>'
+
+
+def outline(points=None, color_xml=None, dash=None):
+    if color_xml is None:
+        return "<a:ln><a:noFill/></a:ln>"
+    width = f' w="{int(points * 12700)}"' if points else ""
+    dash_xml = f'<a:prstDash val="{dash}"/>' if dash else ""
+    return f"<a:ln{width}>{solid(color_xml)}{dash_xml}</a:ln>"
+
+
+def preset(name, *guides):
+    av = "".join(f'<a:gd name="{n}" fmla="val {v}"/>' for n, v in guides)
+    return f'<a:prstGeom prst="{name}"><a:avLst>{av}</a:avLst></a:prstGeom>'
+
+
+def custom(w, h, *steps):
+    """steps: ("m", x, y), ("l", x, y), ("c", x1, y1, x2, y2, x, y), ("z",) in path units."""
+    out = []
+    for s in steps:
+        if s[0] == "m":
+            out.append(f'<a:moveTo><a:pt x="{s[1]}" y="{s[2]}"/></a:moveTo>')
+        elif s[0] == "l":
+            out.append(f'<a:lnTo><a:pt x="{s[1]}" y="{s[2]}"/></a:lnTo>')
+        elif s[0] == "c":
+            out.append("<a:cubicBezTo>" + "".join(f'<a:pt x="{s[i]}" y="{s[i + 1]}"/>' for i in (1, 3, 5)) + "</a:cubicBezTo>")
+        else:
+            out.append("<a:close/>")
+    return ('<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/>'
+            f'<a:pathLst><a:path w="{w}" h="{h}">{"".join(out)}</a:path></a:pathLst></a:custGeom>')
+
+
+def body_pr(anchor="t", insets=(91440, 45720, 91440, 45720), fit=False):
+    l, t, r_, b = insets
+    fit_xml = "<a:spAutoFit/>" if fit else "<a:noAutofit/>"
+    return (f'<wps:bodyPr rot="0" spcFirstLastPara="0" vertOverflow="overflow" horzOverflow="overflow" vert="horz" wrap="square" '
+            f'lIns="{l}" tIns="{t}" rIns="{r_}" bIns="{b}" numCol="1" spcCol="0" rtlCol="0" anchor="{anchor}" anchorCtr="0">'
+            f"<a:prstTxWarp prst=\"textNoShape\"><a:avLst/></a:prstTxWarp>{fit_xml}</wps:bodyPr>")
+
+
+def wsp(cx, cy, geometry, fill="<a:noFill/>", line=None, text=None, anchor="t", insets=(91440, 45720, 91440, 45720),
+        fit=False, off=(0, 0), rot=0, flip_h=False, style=None, in_group=None):
+    """A wps:wsp shape; text is WordprocessingML paragraphs for a text box."""
+    nv = f'<wps:cNvPr id="{in_group}" name="Shape {in_group}"/>' if in_group else ""
+    nv += '<wps:cNvSpPr txBox="1"/>' if text is not None else "<wps:cNvSpPr/>"
+    rot_xml = f' rot="{int(rot * 60000)}"' if rot else ""
+    flip = ' flipH="1"' if flip_h else ""
+    line_xml = outline() if line is None else line
+    sp = (f'<wps:spPr><a:xfrm{rot_xml}{flip}><a:off x="{off[0]}" y="{off[1]}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+          f"{geometry}{fill}{line_xml}</wps:spPr>")
+    txbx = f"<wps:txbx><w:txbxContent>{text}</w:txbxContent></wps:txbx>" if text is not None else ""
+    return f"<wps:wsp>{nv}{sp}{style or ''}{txbx}{body_pr(anchor, insets, fit)}</wps:wsp>"
+
+
+def shape_style(fill_idx, fill_color, line_idx, line_color):
+    """A wps:style: the theme's fill and line by index, as Word's default shape has it."""
+    return (f'<wps:style><a:lnRef idx="{line_idx}">{line_color}</a:lnRef><a:fillRef idx="{fill_idx}">{fill_color}</a:fillRef>'
+            f'<a:effectRef idx="0">{scheme("accent1")}</a:effectRef><a:fontRef idx="minor">{scheme("lt1")}</a:fontRef></wps:style>')
+
+
+def group(cx, cy, children, ch=None):
+    chx, chy = ch or (cx, cy)
+    return (f'<wpg:wgp xmlns:wpg="{WPG}"><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/>'
+            f'<a:chOff x="0" y="0"/><a:chExt cx="{chx}" cy="{chy}"/></a:xfrm></wpg:grpSpPr>{"".join(children)}</wpg:wgp>')
+
+
+def graphic(kind, inner):
+    uri = NS["wps"] if kind == "wps" else WPG
+    return f'<a:graphic><a:graphicData uri="{uri}">{inner}</a:graphicData></a:graphic>'
+
+
+WRAPS = {
+    "square": '<wp:wrapSquare wrapText="bothSides"/>',
+    "topbottom": "<wp:wrapTopAndBottom/>",
+    "none": "<wp:wrapNone/>",
+}
+
+
+def position(axis, place):
+    """place: (relativeFrom, "align", value) or (relativeFrom, inches)."""
+    tag = "positionH" if axis == "h" else "positionV"
+    if place[1] == "align":
+        return f'<wp:{tag} relativeFrom="{place[0]}"><wp:align>{place[2]}</wp:align></wp:{tag}>'
+    return f'<wp:{tag} relativeFrom="{place[0]}"><wp:posOffset>{emu(place[1])}</wp:posOffset></wp:{tag}>'
+
+
+def floating_shape(kind, inner, width_in, height_in, h, v, wrap="none", behind=False, name="Shape", size_rel=None):
+    """An anchored wps shape or wpg group in a run, inside mc:AlternateContent as Word writes it."""
+    cx, cy = emu(width_in), emu(height_in)
+    n = next_drawing_id()
+    rel = ""
+    if size_rel:
+        rel = (f'<wp14:sizeRelH relativeFrom="{size_rel[0]}"><wp14:pctWidth>{size_rel[1]}</wp14:pctWidth></wp14:sizeRelH>'
+               f'<wp14:sizeRelV relativeFrom="{size_rel[2]}"><wp14:pctHeight>{size_rel[3]}</wp14:pctHeight></wp14:sizeRelV>')
+    return (
+        f'<w:r><mc:AlternateContent><mc:Choice Requires="{kind}"><w:drawing>'
+        f'<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="{251658240 + n}" '
+        f'behindDoc="{1 if behind else 0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>'
+        f"{position('h', h)}{position('v', v)}"
+        f'<wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{WRAPS[wrap]}'
+        f'<wp:docPr id="{n}" name="{name} {n}"/><wp:cNvGraphicFramePr/>{graphic(kind, inner)}{rel}'
+        "</wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"
+    )
+
+
+def inline_shape(kind, inner, width_in, height_in, name="Shape"):
+    cx, cy = emu(width_in), emu(height_in)
+    n = next_drawing_id()
+    return (
+        f'<w:r><mc:AlternateContent><mc:Choice Requires="{kind}"><w:drawing>'
+        f'<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>'
+        f'<wp:docPr id="{n}" name="{name} {n}"/><wp:cNvGraphicFramePr/>{graphic(kind, inner)}'
+        "</wp:inline></w:drawing></mc:Choice></mc:AlternateContent></w:r>"
+    )
+
+
+VML_TEXT_BOX_TYPE = ('<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">'
+                     '<v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>')
+VML_PICTURE_TYPE = ('<v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" o:preferrelative="t" '
+                    'path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f"><v:stroke joinstyle="miter"/><v:formulas>'
+                    '<v:f eqn="if lineDrawn pixelLineWidth 0"/><v:f eqn="sum @0 1 0"/><v:f eqn="sum 0 0 @1"/><v:f eqn="prod @2 1 2"/>'
+                    '<v:f eqn="prod @3 21600 pixelWidth"/><v:f eqn="prod @3 21600 pixelHeight"/><v:f eqn="sum @0 0 1"/>'
+                    '<v:f eqn="prod @6 1 2"/><v:f eqn="prod @7 21600 pixelWidth"/><v:f eqn="sum @8 21600 0"/>'
+                    '<v:f eqn="prod @7 21600 pixelHeight"/><v:f eqn="sum @10 21600 0"/></v:formulas>'
+                    '<v:path o:extrusionok="f" gradientshapeok="t" o:connecttype="rect"/><o:lock v:ext="edit" aspectratio="t"/></v:shapetype>')
+
+
+def vml_text_box(paragraphs_xml, width_pt, height_pt, style_extra, fill, line, weight="1pt"):
+    """A text box as Word 2007 writes it: VML only, with no DrawingML copy."""
+    n = next_drawing_id()
+    return (
+        f'<w:r><w:pict>{VML_TEXT_BOX_TYPE}<v:shape id="Text Box {n}" o:spid="_x0000_s{1024 + n}" type="#_x0000_t202" '
+        f'style="position:absolute;width:{width_pt}pt;height:{height_pt}pt;z-index:{n};{style_extra}" '
+        f'fillcolor="#{fill}" strokecolor="#{line}" strokeweight="{weight}"><v:textbox inset="7.2pt,3.6pt,7.2pt,3.6pt">'
+        f"<w:txbxContent>{paragraphs_xml}</w:txbxContent></v:textbox><w10:wrap type=\"square\"/></v:shape></w:pict></w:r>"
+    )
+
+
+def vml_picture(doc, data, width_pt, height_pt, title):
+    """A picture as older Word writes it, in VML."""
+    rid = image_rid(doc, data)
+    n = next_drawing_id()
+    return (f'<w:r><w:pict>{VML_PICTURE_TYPE}<v:shape id="_x0000_i{1024 + n}" type="#_x0000_t75" '
+            f'style="width:{width_pt}pt;height:{height_pt}pt"><v:imagedata r:id="{rid}" o:title="{esc(title)}"/></v:shape></w:pict></w:r>')
+
+
+MADE_UP_CHART = "http://schemas.example.com/markie/made-up-chart"
+
+
+def chart_with_fallback(doc, data, width_in, height_in, descr):
+    """A chart in a chart type this file's readers may not know, with the
+    picture of it the file carries for them in mc:Fallback, the way Word
+    writes its newer charts. The choice names a made-up namespace, so every
+    reader, Word too, takes the fallback picture."""
+    rid = image_rid(doc, data)
+    cx, cy = emu(width_in), emu(height_in)
+    n = next_drawing_id()
+    choice = (f'<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/>'
+              f'<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{n}" name="Chart {n}"/><wp:cNvGraphicFramePr/>'
+              f'<a:graphic><a:graphicData uri="{MADE_UP_CHART}"><mkc:chart xmlns:mkc="{MADE_UP_CHART}" r:id="{rid}"/></a:graphicData></a:graphic>'
+              "</wp:inline></w:drawing>")
+    fallback = (f'<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/>'
+                f'<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{n}" name="Chart {n}" descr="{esc(descr)}"/>'
+                f'<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
+                f"{pic_graphic(rid, cx, cy, n, descr)}</wp:inline></w:drawing>")
+    return (f'<w:r><mc:AlternateContent xmlns:mkc="{MADE_UP_CHART}"><mc:Choice Requires="mkc">{choice}</mc:Choice>'
+            f"<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent></w:r>")
+
+
+def sdt_cover(blocks_xml):
+    """A cover page in a content control, as Word's Insert > Cover Page puts it."""
+    return (f'<w:sdt><w:sdtPr><w:id w:val="-1500000001"/><w:docPartObj><w:docPartGallery w:val="Cover Pages"/>'
+            f"<w:docPartUnique/></w:docPartObj></w:sdtPr><w:sdtContent>{blocks_xml}</w:sdtContent></w:sdt>")
+
+
 # --------------------------------------------------------------- styles ----
 
 THEME_2013 = {
@@ -1119,6 +1324,129 @@ def build(out):
           p(tnr("Jordan Reyes"), spacing(after=0)),
           p(tnr("Market coordinator", I)))
     files["24-letter.docx"] = d
+
+    # 25: text boxes with paragraphs of their own (ENG-9523).
+    d = Doc(styles="2013")
+    box = (p(r("Opening day", B, size(14), color("1F3864")), jc("center"))
+           + p("Saturday 3 April, from eight in the morning.", jc("center"))
+           + p(r("Bring a bag: the stalls will not hand out plastic.", I), jc("center")))
+    tint = solid(scheme("accent1", cmod("lumMod", 20000), cmod("lumOff", 80000)))
+    d.add(label("25: text boxes with their own paragraphs. A tinted box on the left, centered text; a Word 2007 box on the right."),
+          p([floating_shape("wps", wsp(emu(2.4), emu(1.3), preset("rect"), tint, outline(1.5, scheme("accent1")), box, anchor="ctr"),
+                            2.4, 1.3, ("column", 0.0), ("paragraph", 0.05), wrap="square", name="Text Box"),
+             r(prose(6))]),
+          p(prose(3, 6)),
+          p([vml_text_box(p(r("Note", B)) + p("The fish counters move to the north aisle this year.") + p("Ask at the office for a map."),
+                          170, 80, "mso-position-horizontal:right;mso-position-horizontal-relative:margin;"
+                                   "margin-top:6pt;mso-position-vertical-relative:text", "FFF2CC", "BF9000"),
+             r(prose(5, 2))]),
+          p(prose(3, 1)))
+    files["25-text-box-paragraphs.docx"] = d
+
+    # 26: shapes, a group and an inline shape (ENG-9523).
+    d = Doc(styles="2013")
+    row = [
+        ("rect", preset("rect"), gradient([(0, scheme("accent1")), (100, scheme("accent5"))], 90), outline(), 0.0),
+        ("roundRect", preset("roundRect", ("adj", 25000)), solid(scheme("accent2")), outline(1, scheme("accent2", cmod("shade", 50000))), 1.5),
+        ("ellipse", preset("ellipse"), solid(scheme("accent6")), outline(), 3.0),
+        ("homePlate", preset("homePlate"), solid(scheme("accent4")), outline(), 4.5),
+    ]
+    shapes = [floating_shape("wps", wsp(emu(1.25), emu(0.8), geom, fill, line), 1.25, 0.8, ("column", left), ("paragraph", 0.1),
+                             wrap="topbottom", name=name) for name, geom, fill, line, left in row]
+    rule = floating_shape("wps", wsp(emu(6.5), 0, preset("line"), "<a:noFill/>", outline(2, scheme("accent1"), dash="dash")),
+                          6.5, 0.0, ("column", 0.0), ("paragraph", 1.1), wrap="topbottom", name="Straight Connector")
+    d.add(label("26: shapes. A gradient rectangle, a rounded rectangle, an oval, a pentagon arrow and a dashed rule, top and bottom wrap."),
+          p(shapes + [rule, r(prose(2))]),
+          p(prose(2, 2)))
+    # A group: a frame, a wave in custom geometry and a labelled badge, mapped from its own child space.
+    wave = custom(1000, 300, ("m", 0, 150), ("c", 250, 0, 500, 300, 750, 150), ("c", 875, 75, 950, 100, 1000, 150), ("l", 1000, 300), ("l", 0, 300), ("z",))
+    children = [
+        wsp(4000, 2000, preset("rect"), solid(srgb("F2F2F2")), outline(0.75, srgb("A6A6A6")), in_group=2),
+        wsp(4000, 800, wave, solid(scheme("accent1", cmod("lumMod", 75000))), outline(), off=(0, 1200), in_group=3),
+        wsp(1600, 700, preset("ellipse"), solid(scheme("accent2")), outline(), off=(2200, 250), in_group=4,
+            text=p(r("Group", B, color("FFFFFF")), jc("center")), anchor="ctr", insets=(0, 0, 0, 0)),
+    ]
+    d.add(p([r("A group of shapes, floating on the right: "),
+             floating_shape("wpg", group(emu(2.0), emu(1.0), children, ch=(4000, 2000)), 2.0, 1.0, ("column", "align", "right"),
+                            ("paragraph", 0.0), wrap="square", name="Group"),
+             r(prose(4, 4))]),
+          p([r("A star sits on its own line, inline with the text: ")]),
+          p([inline_shape("wps", wsp(emu(0.6), emu(0.6), preset("star5"), solid(scheme("accent4")), outline(0.75, scheme("accent4", cmod("shade", 75000)))),
+                          0.6, 0.6, name="Star")], jc("center")),
+          p(prose(2, 8)))
+    files["26-shapes.docx"] = d
+
+    # 27: a cover page made of boxes and shapes, as Word's cover pages are (ENG-9523).
+    d = Doc(styles="2013")
+    band = floating_shape("wps", wsp(emu(8.5), emu(4.2), preset("rect"), solid(scheme("accent1")), outline()), 8.5, 4.2,
+                          ("page", 0.0), ("page", 0.0), behind=True, name="Rectangle", size_rel=("page", 100000, "page", 0))
+    curve = custom(2000, 400, ("m", 0, 0), ("l", 2000, 0), ("l", 2000, 160), ("c", 1500, 420, 700, 0, 0, 260), ("z",))
+    wave = floating_shape("wps", wsp(emu(8.5), emu(0.9), curve, solid(scheme("accent1", cmod("lumMod", 75000))), outline()), 8.5, 0.9,
+                          ("page", 0.0), ("page", 4.2), behind=True, name="Freeform")
+    title = (p(r("Harbor Lane", size(20), color("FFFFFF")), spacing(after=0))
+             + p(r("Spring Market Plan", B, size(40), color("FFFFFF")), spacing(after=120))
+             + p(r("Stalls, lights and the budget for the 2027 season", size(14), color("DEEAF6"))))
+    heading = floating_shape("wps", wsp(emu(6.5), emu(2.0), preset("rect"), "<a:noFill/>", outline(), title, anchor="b"), 6.5, 2.0,
+                             ("margin", 0.0), ("page", 1.6), name="Text Box")
+    year = floating_shape("wps", wsp(emu(1.9), emu(0.6), preset("homePlate"), solid(scheme("accent2")), outline(),
+                                     p(r("2027", B, size(20), color("FFFFFF")), jc("center")), anchor="ctr", insets=(0, 0, 0, 0)),
+                          1.9, 0.6, ("page", 0.0), ("page", 5.6), name="Pentagon")
+    dots = group(emu(1.2), emu(0.4), [
+        wsp(400, 400, preset("ellipse"), solid(scheme("accent1")), outline(), off=(0, 0), in_group=2),
+        wsp(400, 400, preset("ellipse"), solid(scheme("accent2")), outline(), off=(800, 0), in_group=3),
+        wsp(400, 400, preset("ellipse"), solid(scheme("accent6")), outline(), off=(1600, 0), in_group=4),
+    ], ch=(2000, 400))
+    dots_shape = floating_shape("wpg", dots, 1.2, 0.4, ("margin", "align", "right"), ("page", 5.7), name="Group")
+    # A line break in a box, as Word's cover pages have.
+    by = (p(r("Prepared by the market committee\nJordan Reyes, market coordinator", size(12), color("404040")), spacing(after=0))
+          + p(r("15 December 2026", size(12), color("7F7F7F"))))
+    byline = floating_shape("wps", wsp(emu(6.5), emu(1.0), preset("rect"), "<a:noFill/>",
+                                       outline(), by, fit=True), 6.5, 1.0, ("margin", 0.0), ("page", 9.0), name="Text Box")
+    top_rule = floating_shape("wps", wsp(emu(6.5), 0, preset("line"), "<a:noFill/>", outline(1, scheme("accent1"))), 6.5, 0.0,
+                              ("margin", 0.0), ("page", 8.9), name="Straight Connector")
+    cover = (p([band, wave, heading, year, dots_shape, top_rule, byline])
+             + p(['<w:r><w:br w:type="page"/></w:r>']))
+    # An object placed against the second page.
+    tab = floating_shape("wps", wsp(emu(1.0), emu(0.35), preset("rect"), solid(scheme("accent2")), outline(),
+                                    p(r("Plan", B, size(10), color("FFFFFF")), jc("center")), anchor="ctr", insets=(0, 0, 0, 0)),
+                         1.0, 0.35, ("page", 7.0), ("page", 0.4), name="Text Box")
+    d.add(sdt_cover(cover),
+          p([tab, r("Overview")], style="Heading1"),
+          p(prose(5)),
+          p(prose(4, 5)))
+    files["27-cover-page.docx"] = d
+
+    # 28: floating pictures in front of the text and behind it (ENG-9523).
+    d = Doc(styles="2013")
+    d.add(label("28: floating pictures. One in front of the text, one behind it in the middle of the page, one on the left with square wrap."),
+          p([d.floating(LOGO, 1.2, 1.2, wrap="none", h_offset_in=4.6, v_offset_in=0.2, descr="A made-up logo in front of the text"), r(prose(5))]),
+          p([d.floating(PHOTO, 4.5, 3.0, wrap="none", behind=True, h_from="page", h_align="center", v_from="page", v_offset_in=4.0,
+                        descr="A made-up landscape behind the text"), r(prose(6, 3))]),
+          p([d.floating(CHART, 2.2, 1.1, wrap="square", h_align="left", descr="A made-up chart on the left"), r(prose(5, 1))]),
+          p(prose(4, 6)))
+    files["28-pictures-front-behind.docx"] = d
+
+    # 29: a chart drawn from the picture the file carries for it, and an older VML picture (ENG-9523).
+    d = Doc(styles="2013")
+    d.add(label("29: a chart in a chart type the reader may not know, drawn from its fallback picture; then a picture as older Word writes it."),
+          p([chart_with_fallback(d.doc, CHART, 4.0, 2.0, "A made-up bar chart, as a picture")], jc("center")),
+          p("Figure 1: Stalls booked by week, drawn from the file's own picture of the chart.", style="Caption"),
+          p(prose(2)),
+          p([vml_picture(d.doc, LOGO, 72, 72, "A made-up logo in VML")]),
+          p(prose(2, 2)))
+    files["29-chart-fallback.docx"] = d
+
+    # 30: a Word 2007 text box, the file's only drawing besides an inline picture (ENG-9523).
+    d = Doc(styles="2010")
+    d.add(label("30: a Word 2007 text box on the right, the only floating object in the file, with no DrawingML copy; an inline picture below."),
+          p([vml_text_box(p(r("Market hours", B)) + p("Saturdays, eight until one.") + p("Closed on the first Saturday of May."),
+                          180, 76, "mso-position-horizontal:right;mso-position-horizontal-relative:margin;"
+                                   "margin-top:0;mso-position-vertical-relative:text", "DEEAF6", "2E75B6"),
+             r(prose(5, 3))]),
+          p(prose(3, 4)),
+          p([d.picture(LOGO, 0.6, 0.6, "A made-up logo")]),
+          p(prose(2, 5)))
+    files["30-vml-text-box.docx"] = d
 
     # 40: pages. Word's rules where a page breaks: widows and orphans, keep with
     # next, keep lines together, page break before, and a long table whose

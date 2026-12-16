@@ -8,7 +8,8 @@ Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit
 
 - **Fixed in phase 1:** thirteen gaps, most of which touch every Word file. Theme fonts, Word's line and paragraph spacing, list markers, table styles, indents, borders and shading, run effects, tab stops, content controls, pictures in files with a floating picture, text boxes printed twice, bold headings and link looks.
 - **Fixed in phase 2, lane P:** real pages in Page view. Text flows onto each section's paper by Word's keep rules, with headers and footers, page numbers, columns, sections on their own paper, watermarks, page borders and the page color.
-- **Still open:** floating objects (text boxes, shapes, cover pages), footnotes and nested tables, which lanes Q and R fix. Notes at the foot of their page, and objects on the page that holds their anchor, follow once those lanes land.
+- **Fixed in phase 2, lane Q:** text boxes, shapes, cover pages and floating pictures at their anchors. In Page view each sits on the page that holds its anchor.
+- **Still open:** footnotes and nested tables, which lane R fixes; notes at the foot of their page once lane R lands; objects in headers and footers.
 - **Fonts:** keep Carlito, swap the bundled Caladea for its metric-compatible 2013 build, keep Source Sans 3 for Aptos. Details in [Fonts](#fonts).
 
 ![A made-up report: LibreOffice with Word's fonts, Markie before, Markie after](word-fidelity/22-mixed-report.png)
@@ -17,7 +18,7 @@ Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit
 
 | Piece | Where | What it does |
 |---|---|---|
-| Corpus | `rust/scripts/word-fidelity/corpus.py` | Builds 28 made-up Word files, one or more per styling feature, into `rust/crates/markie-office/tests/fixtures/word-fidelity`. Deterministic: two runs give the same bytes. |
+| Corpus | `rust/scripts/word-fidelity/corpus.py` | Builds 33 made-up Word files, one or more per styling feature, into `rust/crates/markie-office/tests/fixtures/word-fidelity`. Deterministic: two runs give the same bytes. |
 | Harness | `rust/scripts/word-fidelity/harness.py run` | Draws every corpus file, and Word's own templates on this Mac, in LibreOffice and in Markie. Writes side-by-side pictures and `REPORT.md`. |
 | Before and after | `harness.py compare BEFORE AFTER` | LibreOffice, Markie before and Markie after in one picture per file. |
 | Markie's half | `rust/scripts/ios-word-fidelity.sh` and `WordFidelityOTests` (iPad branch) | Seeds the files on the simulator named by `MARKIE_SIM_DEVICE` and shoots each one at 75% zoom on light paper, with no keyboard over the page, in one launch per file. |
@@ -112,6 +113,49 @@ Editing is unchanged. Everything above is display only: the engine fills `RunDis
 
 ## Fixed in phase 2
 
+### Lane Q: floating objects (ENG-9523)
+
+| # | Gap | Word | Markie before | Hits | Fix |
+|---|---|---|---|---|---|
+| Q1 | Text boxes (rank 3) | A box at its anchor, with its fill, outline and its own paragraphs | The box's text ran on inline at the start of the paragraph that held it, with no breaks between its paragraphs | Occasional, and every cover page | `docx/drawing.rs` reads each box once, with its insets, top, middle or bottom text and its paragraphs and tables as blocks of their own. `view_float.rs` draws it. Word 2007's VML boxes too, also in a file whose only other drawing is an editable inline picture |
+| Q2 | Shapes and groups (rank 3) | Drawn at their anchor | Not drawn | Occasional, and every cover page | `docx/drawing.rs`: the common preset shapes drawn exactly (rectangles, rounded and snipped rectangles, ovals, lines, triangles, arrows, pentagons, chevrons, stars and more), any other as its box; custom geometry with its guide formulas, curves and arcs; rotation and flips; groups mapped from their own space; solid and gradient fills, lines and dashes; theme colors with Word's tints, shades and luminance |
+| Q3 | Cover pages (rank 3) | A page of boxes and shapes placed against the page, then the document on the next page | Their text in a run of short paragraphs, and with a line break in any box, no page breaks at all: every cover's objects fell on the first page | Every cover page | Objects placed against the page or its margins sit on the page that holds their anchor. With no pages yet, the text after a cover's page break starts below its lowest object. A read-only file whose breaks the strict reader refuses (a line break in a text box, a page break in a hyperlink) still shows its page breaks, read as the snapshot reads its runs |
+| Q4 | Floating pictures (rank 6) | At their anchor, in front of the text or behind it | Inline in their paragraph; a picture behind the text was left out | Occasional | Drawn at the anchor, behind or in front of the text in the file's order. The file still opens read-only |
+| Q5 | Chart and SmartArt fallbacks (rank 14) | Drawn | Not drawn | Occasional | A drawing the reader does not know (a newer chart type, an object) draws the fallback the file carries for it, where it has one |
+
+The objects take no part in the text's layout, with one exception until text wrap exists: an object the text wraps around (square, tight, through, top and bottom), and a shape inline in the text, keep room above their paragraph, so the text runs below them as top and bottom wrap has it. That room is counted on top of the blocks' measured heights (lane M's `sheet.rs`), so a block's cached height is its own. An object whose anchor block is a spacer still draws when its box is near the view. Headless tests in `view_float.rs` check that objects sit where drawing every block puts them, including after a far jump of the caret, a switch between Page and Continuous view and a zoom step taken while blocks are still being measured.
+
+Text taller than its box starts at the box's top and is hidden at its foot, as in Word, whatever the box's vertical alignment.
+
+A damaged or hostile file still opens. A guide formula with a value that is not a number fails, as an unknown formula does. An arc of more than one turn draws one turn and ends where the whole sweep ends. Every offset, size, distance and point of an object is held to Word's own 25,400,000 EMU limit (2,000 points), so the room kept above a paragraph stays finite. `tests/docx_floats_malformed.rs` checks each.
+
+New corpus files: `25-text-box-paragraphs` (a tinted box and a Word 2007 box), `26-shapes` (preset shapes, a dashed rule, a group with custom geometry, an inline star), `27-cover-page` (a made-up cover in a content control, with a line break in a box, and a tab placed against the second page), `28-pictures-front-behind`, `29-chart-fallback` (a chart in a type the reader does not know, with its fallback picture, and an older VML picture) and `30-vml-text-box` (a Word 2007 text box as the file's only floating object, beside an inline picture).
+
+Before and after on the iPad simulator, 75% zoom, light paper. The cover's and the pictures' shots are cut from the first screen: `harness.py` finds the paper by its white rows, which a page-wide band or a large picture hides.
+
+![25-text-box-paragraphs](word-fidelity/25-text-box-paragraphs.png)
+
+![26-shapes](word-fidelity/26-shapes.png)
+
+![27-cover-page](word-fidelity/27-cover-page.png)
+
+![28-pictures-front-behind](word-fidelity/28-pictures-front-behind.png)
+
+![29-chart-fallback](word-fidelity/29-chart-fallback.png)
+
+Word's own cover-page building blocks, drawn locally and not kept here, now read as covers, each on its own page.
+
+Left after lane Q, and why:
+
+- **Square, tight and through wrap.** Text runs below the object instead of beside it. Wrapping needs per-line exclusions in `flow.rs` (lane R): `FlowText` would take the boxes of the paragraph's objects as left or right exclusions over a range of lines, and the view would drop the room it keeps above the paragraph.
+- **Pages.** Lane P's real pages place each object on the page that holds its anchor in Page view (P6 below). In Continuous view the explicit page breaks still stand in for pages, and the cover rule keeps a cover readable. Objects in headers and footers need drawing.rs run over the header and footer parts.
+- **SmartArt and plain charts.** Word writes no fallback picture for either. SmartArt carries its shapes in its drawing part (`dsp:drawing`), which needs DrawingML text runs to draw; a plain chart needs a chart renderer.
+- **Text colors on objects.** White text on a mid fill, such as Word's orange, is under the 3:1 contrast that keeps a run's authored color, so it is drawn in the fill's automatic color, dark. Lane R's `ColorRule` draws authored colors exactly on Light Paper. Once it lands, text on an object should take the exact rule on every paper, one line in `view_float.rs`, since the fill under it is authored too.
+- **Theme colors in a remapped file.** DrawingML's `dk1`, `lt1`, `dk2` and `lt2` go through the file's `w:clrSchemeMapping`, but only `tx1`, `bg1`, `tx2` and `bg2` should. It differs only in a file that remaps them, such as one written for a dark page. The fix needs `ThemeResolver` in `docx/parts.rs` to keep the theme's own palette beside the mapped one.
+- **Smaller gaps.** Objects in a table cell sit against the table's top. Pictures and text boxes are drawn unrotated (shapes rotate). Shadows, glow, 3D, picture crops, pattern and picture fills, vertical text, and VML groups and freeforms are not drawn. In Continuous view, objects keep their page positions against the text column.
+
+Rank 9, the picture frame, moved to lane R.
+
 ### Lane P: pages (ENG-9525)
 
 Page view draws real pages; Continuous view stays one sheet. The design is in [Lane P's design](#lane-ps-design-pages-on-a-sheet-that-draws-only-what-is-on-screen). Each fix has an engine test in `docx_word_fidelity.rs`, pagination tests in `markie-office-view/src/pages.rs`, view tests in `page_tests.rs` and `sheet_tests.rs`, and a corpus file from 40 to 43.
@@ -123,6 +167,7 @@ Page view draws real pages; Continuous view stays one sheet. The design is in [L
 | P3 | Columns and sections (rank 7) | Two or three columns, with a line between them where set; a section on its own paper size or orientation; next page, odd page, even page and continuous breaks | One column, and the whole file on the last section's paper | Each page takes the paper of the section it starts in. Columns fill in turn, and a continuous break balances the columns above it. An odd or even break leaves a blank page where Word does, and a continuous break onto different paper starts a new page |
 | P4 | Watermarks (rank 13) | A large faint word behind each page | Not drawn | A header's text watermark (Word's VML text path) is drawn faded behind the page's text, in its font and color |
 | P5 | Page borders and page color (rank 16) | Drawn | Not drawn | Each section's page borders: measured from the page's edge or from the text, on every page, the first only or all but the first; single, double, dashed and dotted. The page color draws on Light Paper; the theme's paper keeps its own color |
+| P6 | Lane Q's objects on real pages | A cover's objects on the cover page; an object placed against the page measured from the corner of the page that holds its anchor | One sheet, with explicit page breaks standing in for pages and room kept below a cover so the text after it stays clear | Page view draws each object on the page that holds its anchor block, behind or over that page's text: against the page's corner on its section's paper, or below its paragraph's top on that page. The room an object keeps above its paragraph is part of the paragraph's flow, so pagination counts it; the room kept below a cover is dropped, since the text after its break starts the next page |
 
 New corpus files: `40-pages-keep-rules` (headings kept with their text, a paragraph kept whole, widow control on and off, page break before, a 61-row table with a header row), `41-headers-odd-even` (first, odd and even headers, a footer with PAGE and NUMPAGES, a table in a header, an appendix numbered from i with SECTIONPAGES), `42-landscape-columns` (a landscape section with a wide table between portrait ones, then three columns with a line between them after a continuous break) and `43-watermark-border-color` (a DRAFT watermark, a double page border and a page color).
 
@@ -135,7 +180,8 @@ Editing is unchanged. Pages are display only: no edit path reads them, and every
 Left after lane P, and why:
 
 - **Notes at the foot of their page.** Lane R draws footnotes at the end of the sheet. Once its notes land, a page reserves the height of the notes its lines reference and draws them at its foot.
-- **Floating objects on their page.** Lane Q places objects against the last section's page and keeps room above paragraphs for them. Once it lands, each object goes on the page that holds its anchor, measured from that page's top on its section's paper, and Page view drops that room (`view_float.rs` `pad_blocks`, `page_bottoms`). Objects in headers and footers need lane Q's `drawing.rs` run over those parts.
+- **Objects in headers and footers**, such as a logo or a DrawingML watermark, are not drawn. They need lane Q's `drawing.rs` run over the header and footer parts, with their pictures, and each page drawing its story's objects. A VML text watermark is drawn (P4).
+- **An object's left edge** is measured on the document's last section's margins, as lane Q's reader resolves a column- or margin-relative position. In a section with other margins, such an object sits off by the difference.
 - **A header or footer taller than its margin** overlaps the text. Word moves the text down to clear it.
 - **The watermark** is drawn level and centred. Word slants it at 315 degrees and honours its position.
 - **Columns of unequal width** wrap every column's text at the first column's width.
@@ -200,7 +246,7 @@ What the design keeps fixed:
 
 Rejected: holding the pages above the view fixed while they are measured. Their text would overflow or fall short of the paper until the user scrolled up, and fixing them then moves the view. Rejected: laying out every block before the first frame. It is what lane M removed: 400 ms at 500 pages.
 
-What lane Q needs to place a page-anchored object: `pages.rs` `Plan::page_of[block]` gives the page a block's first piece is on, and `Plan::locate(block, offset)` the page, column and height of any point in it. Each drawn page can hold a layer above and below its text where objects anchored to the page, the margin or the column are drawn from the page's origin, on that section's paper. Lane R's footnotes come to the foot of the page they are referenced on: a piece carries the notes its lines reference, and the page reserves their height.
+Lane Q's objects: `pages.rs` `Plan::page_of[block]` gives the page a block's first piece is on, and `Plan::locate(block, offset)` the page, column and height of any point in it. Each built page draws a layer of objects behind its text and one over it (`view_page.rs` `place_page_floats`), from the page's corner, on that section's paper. Lane R's footnotes come to the foot of the page they are referenced on: a piece carries the notes its lines reference, and the page reserves their height.
 
 Print and PDF export (`markie_export::office_pdf`) still lay the document out themselves, unchanged.
 

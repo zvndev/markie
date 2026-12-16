@@ -525,6 +525,137 @@ pub struct Picture {
     pub content_type: ImageType,
 }
 
+/// A drawing's color: six hex digits and an opacity from 0 to 1 (DOCX only).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeColor {
+    pub rgb: String,
+    pub alpha: f64,
+}
+
+/// How a shape is filled (DOCX only). Display only.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeFill {
+    Solid(ShapeColor),
+    /// Color stops from 0 to 1 along a line at `angle_degrees`: 0 runs left
+    /// to right and the angle turns clockwise, as DrawingML's `a:lin` does.
+    Gradient { angle_degrees: f64, stops: Vec<(f64, ShapeColor)> },
+}
+
+/// A shape's outline (DOCX only). Display only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeLine {
+    pub color: ShapeColor,
+    pub width_points: f64,
+    pub dashed: bool,
+}
+
+/// One step of a shape's outline, in points from the shape's top left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathStep {
+    Move(f64, f64),
+    Line(f64, f64),
+    /// Two control points, then the end point.
+    Cubic([f64; 6]),
+    Close,
+}
+
+/// One outline of a shape. A preset shape (`rect`, `ellipse`, `homePlate`)
+/// and a custom one (`a:custGeom`) both come as paths.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapePath {
+    pub steps: Vec<PathStep>,
+    pub filled: bool,
+    pub stroked: bool,
+}
+
+/// Where a text box's text sits when it is shorter than the box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextAnchor {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
+/// The text inside a text box or shape (DOCX only).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapeText {
+    /// Paragraphs and tables, as ids into the document's own lists. They are
+    /// not body blocks.
+    pub blocks: Vec<Block>,
+    /// Space between the box's edge and its text: left, top, right, bottom.
+    pub insets_points: [f64; 4],
+    pub anchor: TextAnchor,
+    /// The box grows to fit its text (`a:spAutoFit`) instead of clipping it.
+    pub grows: bool,
+}
+
+/// One drawn piece of a floating object: a shape with its fill and outline,
+/// a picture, a text box, or any of them together. Measured in points from
+/// the object's top left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnShape {
+    pub left_points: f64,
+    pub top_points: f64,
+    pub width_points: f64,
+    pub height_points: f64,
+    /// The outline is the shape's own box, so a view may draw it as one.
+    pub rectangle: bool,
+    pub paths: Vec<ShapePath>,
+    pub fill: Option<ShapeFill>,
+    pub line: Option<ShapeLine>,
+    /// A picture from `RichDocument::images`, stretched over the shape's box.
+    pub picture_id: Option<String>,
+    pub text: Option<ShapeText>,
+}
+
+/// How text makes room for a floating object (`wp:wrap*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatWrap {
+    None,
+    Square,
+    Tight,
+    Through,
+    TopAndBottom,
+}
+
+/// Where a floating object's top edge is measured from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FloatTop {
+    /// Points below the top edge of the page that holds the anchor.
+    Page(f64),
+    /// Points below the top of the paragraph that holds the anchor.
+    Paragraph(f64),
+}
+
+/// A drawing Word places at a position of its own rather than in a line of
+/// text: a text box, a shape, a group of them, a floating picture, or a
+/// chart's fallback picture (DOCX only). Display only: nothing here is ever
+/// written back, and a file that has one opens read-only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloatingObject {
+    pub id: String,
+    /// The paragraph that holds the anchor.
+    pub paragraph_id: String,
+    /// Points from the page's left edge.
+    pub left_points: f64,
+    pub top: FloatTop,
+    pub width_points: f64,
+    pub height_points: f64,
+    /// Drawn under the text (`behindDoc`) rather than over it.
+    pub behind_text: bool,
+    /// Word's stacking order (`relativeHeight`): higher draws on top.
+    pub z_order: u64,
+    pub wrap: FloatWrap,
+    /// The room Word keeps between the object and wrapped text: top, right,
+    /// bottom, left.
+    pub distance_points: [f64; 4],
+    /// In the line of text (`wp:inline`) rather than at a position: a shape or
+    /// a group drawn where its paragraph starts, as a picture is.
+    pub inline: bool,
+    pub shapes: Vec<DrawnShape>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hyperlink {
     pub id: String,
@@ -575,6 +706,9 @@ pub struct RichDocument {
     pub comments: Vec<Comment>,
     pub styles: Vec<NamedStyle>,
     pub images: Vec<Picture>,
+    /// Text boxes, shapes and floating pictures at their anchors (DOCX).
+    /// Display only. A floating picture is in `images` too, for its bytes.
+    pub floats: Vec<FloatingObject>,
     pub hyperlinks: Vec<Hyperlink>,
     pub page_breaks: Vec<PageBreak>,
     pub metadata: BTreeMap<String, String>,

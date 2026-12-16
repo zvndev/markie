@@ -15,9 +15,11 @@
 //! count settles while it paginates in the background. Once every block is
 //! measured, the pages are those drawing every block gives.
 //!
-//! For lane Q: `PageState::plan` gives each block's page (`Plan::page_of`),
-//! and `page_element` builds each page with its body at the margins, so an
-//! object anchored to the page or its margins can be drawn there.
+//! Lane Q's floating objects (view_float.rs) are drawn on the page that
+//! holds their anchor block: against that page's corner, or below their
+//! paragraph's top on it. The room an object keeps above its paragraph is
+//! part of the block's flow here, drawn as a spacer above the block's copy;
+//! the room explicit page breaks keep in Continuous view is not needed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,8 +31,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use markie_office::docx::format_page_number;
-use markie_office::model::{Block, BorderStyle, PageField, Paragraph, RichDocument, Section, Story};
+use markie_office::model::{Block, BorderStyle, FloatTop, PageField, Paragraph, RichDocument, Section, Story};
 
+use super::float::Placed;
 use super::{PageColors, WordView, rgb_hsla};
 use crate::colors::parse_hex;
 use crate::flow::FlowLayout;
@@ -259,6 +262,20 @@ pub(super) fn section_of(geometry: &[Geometry], i: usize) -> usize {
 
 /// A block's flow for pagination: its measured breaks, or an estimate's
 /// evenly spaced lines or rows.
+/// Block `i`'s flow with the room its objects keep above it (view_float.rs)
+/// on top: the room is drawn above the block's copy, and nothing at its top
+/// is dropped at a page's top.
+fn with_room(mut flow: Flow, room: f32) -> Flow {
+    if room > 0.0 {
+        flow.height += room;
+        flow.before = 0.0;
+        for cut in &mut flow.cuts {
+            *cut += room;
+        }
+    }
+    flow
+}
+
 fn flow_of(slot: &Slot) -> Flow {
     let meta = slot.meta.as_deref().cloned().unwrap_or_default();
     let mut flow = meta.flow;
@@ -367,13 +384,14 @@ impl WordView {
         let doc_was = self.sheet.doc;
         let was_page_or_sheet = self.sheet.look.is_some();
         let synced = self.sync_sheet(window);
+        let objects = self.page_floats();
         let doc_changed = doc_was != self.sheet.doc;
         if synced.changed || synced.measured {
             self.page.dirty = true;
         }
         let repaged = self.page.dirty;
         if self.page.dirty {
-            let flows: Vec<Flow> = self.sheet.slots.iter().map(flow_of).collect();
+            let flows: Vec<Flow> = self.sheet.slots.iter().enumerate().map(|(i, slot)| with_room(flow_of(slot), self.float_reserve(i))).collect();
             self.page.plan = Rc::new(pages::paginate(&flows, &self.page.geometry));
             self.page.retop();
             self.page.dirty = false;
@@ -402,6 +420,10 @@ impl WordView {
         let height = if bounds.size.height > px(0.) { f32::from(bounds.size.height) } else { f32::from(window.viewport_size().height) };
         let top = -f32::from(self.scroll.offset().y) - SURFACE_PAD;
         let spare = (height * 0.5).max(200.0);
+        if objects {
+            self.place_page_floats();
+            self.sheet.floats.view = Some((top..top + height, spare));
+        }
         let mut drawn = vec![false; plan.pages.len()];
         let tops = &self.page.tops;
         for (p, flag) in drawn.iter_mut().enumerate() {
@@ -421,6 +443,7 @@ impl WordView {
         if self.draw_all {
             drawn.iter_mut().for_each(|d| *d = true);
         }
+
         // Blocks not measured yet, off the built pages, measured hidden a batch a frame.
         let mut on_drawn = vec![false; self.sheet.slots.len()];
         for page in plan.pages.iter().zip(&drawn).filter(|(_, d)| **d).map(|(page, _)| page) {
@@ -514,7 +537,7 @@ impl WordView {
         *self.clip.borrow_mut() = None;
         *self.probe.borrow_mut() = None;
         let wrapper = div().relative().w_full().flex_none().child(element);
-        match probe {
+        let copy = match probe {
             Some(probe) => {
                 let measured = self.measured.clone();
                 let report = canvas(
@@ -527,7 +550,87 @@ impl WordView {
                 wrapper.child(report.absolute().top_0().left_0().size_full()).into_any_element()
             }
             None => wrapper.into_any_element(),
+        };
+        // The room its objects keep above it, outside the height it reports.
+        let room = self.float_reserve(i);
+        if room > 0.0 {
+            return v_flex().w_full().flex_none().child(div().flex_none().h(px(room))).child(copy).into_any_element();
         }
+        copy
+    }
+
+    /// Each object's box this frame, on the page that holds its anchor
+    /// block: x from the body's left edge, as Continuous view measures it,
+    /// and y down the pages (`PageState::tops`). An object placed against
+    /// the page is measured from that page's corner, on its section's paper.
+    fn place_page_floats(&mut self) {
+        let doc = self.editor.rich();
+        let scale = PX_PER_POINT * self.zoom;
+        let plan = &self.page.plan;
+        let mut placed = Vec::with_capacity(doc.floats.len());
+        let mut inline_at: HashMap<usize, f32> = HashMap::new();
+        for (index, float) in doc.floats.iter().enumerate() {
+            let Some(b) = self.sheet.floats.anchors.get(index).copied().flatten() else { continue };
+            let Some(&p) = plan.page_of.get(b) else { continue };
+            let Some(page) = plan.pages.get(p) else { continue };
+            let Some(paper) = self.page.papers.get(page.section) else { continue };
+            // The anchor block's first slice on that page: its column and its top.
+            let Some((region, c, piece)) = page.regions.iter().find_map(|r| {
+                r.columns.iter().enumerate().find_map(|(c, pieces)| pieces.iter().find(|x| x.block == b).map(|x| (r, c, x)))
+            }) else {
+                continue;
+            };
+            let columns = &self.page.papers.get(region.section).unwrap_or(paper).columns;
+            let column_x: f32 = columns.iter().take(c).map(|(w, gap)| w + gap).sum();
+            let column_width = columns.get(c).map_or(paper.body_width(), |x| x.0);
+            let block_top = paper.top + region.top + piece.y + piece.header - piece.from;
+            let (w, h) = (float.width_points as f32 * scale, float.height_points as f32 * scale);
+            let x = if float.inline {
+                let at = inline_at.entry(b).or_insert_with(|| column_x + self.inline_start(b, column_width));
+                let x = *at;
+                *at += w;
+                x
+            } else {
+                float.left_points as f32 * scale - paper.left
+            };
+            let y = match float.top {
+                _ if float.inline => block_top,
+                FloatTop::Page(y) => y as f32 * scale,
+                FloatTop::Paragraph(dy) => block_top + dy as f32 * scale,
+            };
+            placed.push(Placed { index, x, y: self.page.tops[p] + y, w, h });
+        }
+        let floats = &mut self.sheet.floats;
+        floats.placed = placed;
+        // Pages replace the room explicit breaks keep: only the room above paragraphs is left.
+        floats.extra = floats.reserve.clone();
+    }
+
+    /// Page `p`'s objects behind its text and over it, in the file's order.
+    fn page_floats_layers(&self, p: usize, paper: &Paper, colors: &PageColors, window: &Window, cx: &mut Context<Self>) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let floats = &self.sheet.floats;
+        let doc = self.editor.rich();
+        let plan = &self.page.plan;
+        let mut shown: Vec<&Placed> = floats
+            .placed
+            .iter()
+            .filter(|x| floats.anchors.get(x.index).copied().flatten().and_then(|b| plan.page_of.get(b)) == Some(&p))
+            .collect();
+        shown.sort_by_key(|x| {
+            let float = &doc.floats[x.index];
+            (!float.behind_text, float.z_order, x.index)
+        });
+        let scale = PX_PER_POINT * self.zoom;
+        let top = self.page.tops.get(p).copied().unwrap_or(0.0);
+        let (mut behind, mut front) = (Vec::new(), Vec::new());
+        for (rank, placed) in shown.iter().enumerate() {
+            let float = &doc.floats[placed.index];
+            // Text on an object judges its colors against what is painted under it.
+            let element = self.float_element(float, placed, &shown[..rank], colors, scale, window, cx);
+            let element = div().absolute().left(px(paper.left + placed.x)).top(px(placed.y - top)).w(px(placed.w)).h(px(placed.h)).child(element).into_any_element();
+            if float.behind_text { behind.push(element) } else { front.push(element) }
+        }
+        (behind, front)
     }
 
     /// One slice of a block, with a table's repeated header rows above it.
@@ -584,7 +687,7 @@ impl WordView {
                 let gap = c.checked_sub(1).and_then(|c| columns.get(c)).map_or(0.0, |x| x.1);
                 let mut elements = Vec::with_capacity(pieces.len());
                 for piece in pieces {
-                    let last = piece.to >= self.sheet.slots.get(piece.block).map_or(0.0, Slot::size) - 0.01;
+                    let last = piece.to >= self.sheet.slots.get(piece.block).map_or(0.0, Slot::size) + self.float_reserve(piece.block) - 0.01;
                     let report = !reported[piece.block];
                     reported[piece.block] = true;
                     elements.push(self.piece_element(piece, last, report, colors, window, cx));
@@ -640,6 +743,7 @@ impl WordView {
             }
             lines
         });
+        let (behind, front) = self.page_floats_layers(p, &paper, colors, window, cx);
         let watermark = section.and_then(|s| {
             let set = &s.headers;
             [set.default, set.first, set.even].into_iter().flatten().find_map(|i| doc.pages.stories.get(i)?.watermark.clone())
@@ -656,9 +760,11 @@ impl WordView {
             .child(div().absolute().top_0().left_0().size_full().border_1().border_color(theme.border))
             .children(borders.into_iter().flatten())
             .children(watermark.map(|w| self.watermark_element(&w, &paper, colors)))
+            .children(behind)
             .children(header.map(|h| div().absolute().top(px(paper.header)).left(px(paper.left)).w(px(body_width)).child(h)))
             .child(v_flex().absolute().top(px(paper.top)).left(px(paper.left)).w(px(body_width)).children(regions))
             .children(footer.map(|f| div().absolute().bottom(px(paper.footer)).left(px(paper.left)).w(px(body_width)).child(f)))
+            .children(front)
             .into_any_element()
     }
 

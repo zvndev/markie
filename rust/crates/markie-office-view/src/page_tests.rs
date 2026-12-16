@@ -157,3 +157,31 @@ fn a_click_and_the_caret_land_in_the_copy_of_a_split_paragraph_that_shows_them()
     let (caret, height) = window.read(|v, _| v.caret_window_point()).unwrap();
     assert!(caret.y >= below.top() - px(1.) && caret.y + height <= below.bottom() + px(1.), "caret {caret:?} in {below:?}");
 }
+
+/// Lane Q's cover page (ENG-9523) on real pages: every cover object sits on
+/// the first page, the tab placed against the second page is measured from
+/// that page's corner, and the text after the cover's break starts the next
+/// page at its top margin, with no room kept for the cover above it.
+#[::core::prelude::v1::test]
+fn a_cover_page_keeps_its_objects_on_its_own_page_and_the_text_after_it_starts_the_next() {
+    let mut app = test_app();
+    let window = open_pages(&mut app, "27-cover-page.docx");
+    window.read(|v, _| {
+        let plan = v.page.plan.clone();
+        let tops = &v.page.tops;
+        let paper = &v.page.papers[0];
+        assert_eq!((plan.page_of[0], plan.page_of[2]), (0, 1), "the cover, then the text after its break on the next page");
+        let first = plan.pages[1].regions[0].columns[0].first().unwrap();
+        assert_eq!((first.block, plan.pages[1].regions[0].top + first.y), (2, 0.0), "the text starts at the second page's top margin");
+        let floats = &v.sheet.floats;
+        assert_eq!(floats.placed.len(), 8);
+        for placed in floats.placed.iter().filter(|p| p.index < 7) {
+            assert!(placed.y >= tops[0] && placed.y + placed.h <= tops[0] + paper.height + 0.5, "cover object {} on the first page: {placed:?}", placed.index);
+        }
+        let tab = floats.placed.iter().find(|p| p.index == 7).unwrap();
+        assert!((tab.y - (tops[1] + 28.8 * crate::layout::PX_PER_POINT)).abs() < 0.5, "the tab 0.4 in below the second page's top: {} from {}", tab.y, tops[1]);
+        // Pages replace the room explicit breaks keep in Continuous view.
+        assert_eq!(floats.extra, floats.reserve);
+        assert_eq!(floats.extra[1], 0.0, "the break-only paragraph keeps no room");
+    });
+}

@@ -13,6 +13,7 @@ mod parts;
 mod review;
 mod structure;
 mod display;
+mod drawing;
 mod pages;
 
 use crate::error::{OfficeError, Result};
@@ -295,7 +296,9 @@ fn content_types(root: &XmlElement, names: &[String]) -> Result<Vec<(String, Str
 
 /// A paragraph's runs in document order, read once. Word writes a text box
 /// or shape twice, in `mc:Choice` for itself and in `mc:Fallback` for older
-/// readers, so the fallback copy is skipped. Files with either are read-only.
+/// readers, so the fallback copy is skipped. A text box's own paragraphs are
+/// not the paragraph's runs: they are drawn in the box (drawing.rs). Files
+/// with either are read-only.
 fn runs_once(paragraph: &XmlElement) -> Vec<&XmlElement> {
     let mut result = Vec::new();
     let mut stack = vec![paragraph];
@@ -304,7 +307,7 @@ fn runs_once(paragraph: &XmlElement) -> Vec<&XmlElement> {
             result.push(current);
         }
         for child in current.children.iter().rev() {
-            if !(child.local_name == "Fallback" && child.namespace == MC) {
+            if !(child.local_name == "Fallback" && child.namespace == MC) && !is_word(child, "txbxContent") {
                 stack.push(child);
             }
         }
@@ -598,6 +601,54 @@ fn join_neighbors(paragraphs: &mut [Paragraph], blocks: &[Block], tables: &[Tabl
     }
 }
 
+/// The page breaks of a read-only file, in the paragraphs the snapshot
+/// shows and over the runs it reads (`runs_once`), with offsets in their
+/// text. A break in a text box's paragraph is left out, as Word ignores it.
+fn shown_page_breaks(state: &mut State, root: &XmlElement, drawings: Option<&drawing::Drawings>) -> Vec<PageBreakInfo> {
+    let all = xml_descendants(root);
+    // Text boxes, and the copies a file keeps for other readers.
+    let boxes: Vec<(usize, usize)> = all.iter().filter(|n| is_word(n, "txbxContent") || (n.local_name == "Fallback" && n.namespace == MC)).map(|n| (n.start, n.end)).collect();
+    let mut out = Vec::new();
+    for p in all.iter().filter(|n| is_word(n, "p")) {
+        if drawings.is_some_and(|d| d.skips(p.start)) || boxes.iter().any(|(a, b)| p.start > *a && p.start < *b) {
+            continue;
+        }
+        let Some(paragraph_id) = state.identities.get(&p.start).cloned() else { continue };
+        let mut offset = 0usize;
+        for run in runs_once(p) {
+            let mut local = 0usize;
+            for child in &run.children {
+                if !(is_word(child, "br") && xml_attribute(child, "type", &child.namespace) == Some("page")) {
+                    let length = docx_inline_text(child, false).len();
+                    offset += length;
+                    local += length;
+                    continue;
+                }
+                for start in [child.start, run.start] {
+                    if !state.identities.contains_key(&start) {
+                        let fresh = state.fresh(if start == child.start { "page-break~" } else { "r~" });
+                        state.identities.insert(start, fresh);
+                    }
+                }
+                out.push(PageBreakInfo {
+                    id: state.identities[&child.start].clone(),
+                    paragraph_id: paragraph_id.clone(),
+                    run_id: state.identities[&run.start].clone(),
+                    offset,
+                    node_start: child.start,
+                    node_end: child.end,
+                    run_start: run.start,
+                    local_offset: local,
+                });
+                if out.len() >= 2000 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Body blocks in order, with content controls and custom XML unwrapped.
 /// Files that have them open read-only, so these blocks are only shown.
 fn display_blocks(container: &XmlElement) -> Vec<&XmlElement> {
@@ -622,10 +673,21 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let editable = !diagnostics.iter().any(|d| d.severity == Severity::Warning);
     let revisions = inspect_docx_revisions(&state)?;
     let hyperlinks = inspect_docx_hyperlinks(&mut state)?;
-    let page_breaks = inspect_docx_page_breaks(&mut state)?;
+    let mut page_breaks = inspect_docx_page_breaks(&mut state)?;
     let fields = scan_docx_fields(&root);
     let numbering = inspect_docx_numbering(&state)?.definitions;
     let resolver = StyleResolver::new(&state)?;
+    // Pictures, and the floating objects of a file outside the editable
+    // picture subset (drawing.rs). Display only: such files are read-only.
+    let inspected = inspect_docx_images(&state)?;
+    let drawings = if shows_drawings(&root, &inspected) { Some(drawing::read_drawings(&state, &root, resolver.theme())?) } else { None };
+    // A break outside the editable subset (a line break in a text box, a
+    // page break in a hyperlink) leaves the file read-only and the strict
+    // reader with no breaks. Its page breaks are still shown, as the
+    // paragraphs below read their runs. Display only.
+    if page_breaks.problem.is_some() {
+        page_breaks.breaks = shown_page_breaks(&mut state, &root, drawings.as_ref());
+    }
     let revision_for_run = |r: &XmlElement| revisions.ranges.iter().find(|range| r.start > range.node.start && r.end < range.node.end);
     let mut list_counts: HashMap<String, BTreeMap<u32, u32>> = HashMap::new();
     let mut paragraphs: Vec<Paragraph> = Vec::new();
@@ -647,7 +709,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             }
         }
     }
-    for p in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p")) {
+    // The copy of a text box Word wrote for other readers is not shown.
+    for p in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p") && !drawings.as_ref().is_some_and(|d| d.skips(n.start))) {
         let ppr = word_child(Some(p), "pPr");
         let style_id = val(word_child(ppr, "pStyle")).map(str::to_string);
         let in_cell = cell_layers.get(&p.start);
@@ -752,9 +815,13 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let body = word_child(Some(&root), "body").expect("body");
     // Content controls (a table of contents, a cover page) hold body blocks too.
     let body_blocks = display_blocks(body);
+    // Tables in text boxes are drawn in their box.
+    let floats = drawings.as_ref().map_or(vec![], |d| d.floats.clone());
+    let box_tables: HashSet<&str> = floats.iter().flat_map(|f| &f.shapes).flat_map(|s| s.text.iter().flat_map(|t| &t.blocks)).filter_map(|b| if let Block::Table(id) = b { Some(id.as_str()) } else { None }).collect();
     let tables: Vec<Table> = body_blocks
         .iter()
         .filter(|n| is_word(n, "tbl"))
+        .chain(all_tables.iter().filter(|t| state.identities.get(&t.start).is_some_and(|id| box_tables.contains(id.as_str()))))
         .map(|table| {
             let layout = table_layouts.get(&table.start);
             Table {
@@ -780,7 +847,10 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     // Sections, headers and footers, for Page view (pages.rs): display only.
     let pages = pages::read_page_setup(&state, &root, &body_blocks, &resolver);
     let comments = if revisions.problem.is_some() { inspect_docx_comments(&state)?.comments } else { inspect_docx_comments(&project_docx_revision_view(&state, true)?)?.comments };
-    let images = shown_docx_images(&state)?;
+    let images = match drawings {
+        Some(drawings) => drawings.images,
+        None => inspected.images,
+    };
     let doc = RichDocument {
         format: Format::Docx,
         text: paragraphs.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n"),
@@ -791,6 +861,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         comments,
         styles: read_docx_styles(&state)?,
         images: images.iter().map(|i| Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type }).collect(),
+        floats,
         hyperlinks: hyperlinks.links.iter().map(|l| Hyperlink { id: l.id.clone(), paragraph_id: l.paragraph_id.clone(), text: l.text.clone(), target: l.target.clone(), run_ids: l.run_ids.clone() }).collect(),
         page_breaks: page_breaks.breaks.iter().map(|b| PageBreak { id: b.id.clone(), paragraph_id: b.paragraph_id.clone(), run_id: b.run_id.clone(), offset: b.offset }).collect(),
         paragraphs,
@@ -1282,10 +1353,20 @@ pub fn export_docx(document: &DocxDocument) -> Result<Vec<u8>> {
 /// picture subset, every picture Word would show (read-only).
 fn shown_docx_images(state: &State) -> Result<Vec<InternalImage>> {
     let inspected = inspect_docx_images(state)?;
-    if inspected.problem.is_none() {
+    if !shows_drawings(&parse_xml(&state.source)?, &inspected) {
         return Ok(inspected.images);
     }
-    display_docx_images(state)
+    drawing::display_pictures(state)
+}
+
+/// Whether a file's drawings are read for display (drawing.rs): when it
+/// holds a picture outside the editable subset, or VML other than a plain
+/// horizontal rule (a Word 2007 text box, picture or object). Either leaves
+/// the file read-only, so an editable file keeps its picture identities.
+/// `snapshot` and `shown_docx_images` follow this one rule, so the pictures'
+/// identities match.
+fn shows_drawings(root: &XmlElement, inspected: &ImageInspection) -> bool {
+    inspected.problem.is_some() || xml_descendants(root).iter().any(|n| (is_word(n, "pict") && !is_horizontal_rule_pict(n)) || is_word(n, "object"))
 }
 
 pub fn get_docx_image_bytes(document: &DocxDocument, image_id: &str) -> Result<Vec<u8>> {

@@ -8,7 +8,7 @@
 //! to the engine once, when the input method finishes.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
@@ -20,7 +20,7 @@ use gpui_kit::component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use markie_office::model::{Block, Format, ImageType, LineRule, Paragraph, RichDocument, TextPosition};
+use markie_office::model::{Block, Format, ImageType, LineRule, NoteKind, Paragraph, RichDocument, Table, TextEffect, TextPosition};
 use markie_office::rich_document::rich_image_bytes;
 
 use crate::actions::{self, CONTEXT, WordCopy, WordCut, WordFind, WordPaste, WordRedo, WordSelectAll, WordUndo};
@@ -29,7 +29,7 @@ use crate::commands::{available_commands, menu_commands, run_command};
 use crate::editor::{Common, Outcome, Tool, WordEditor};
 use crate::icons;
 use markie_office::model::RunFormat;
-use crate::flow::{FlowAlign, FlowLayout, FlowLine, FlowRun, FlowTab, FlowTabAlign, FlowText};
+use crate::flow::{FlowAlign, FlowCopy, FlowDrop, FlowLayout, FlowLine, FlowLook, FlowObject, FlowRun, FlowStroke, FlowTab, FlowTabAlign, FlowText, FlowUnderline};
 use crate::layout::{self, Alignment, BreakHint, DEFAULT_FONT, PX_PER_POINT};
 use crate::sheet::{self, Piece, Slot};
 use crate::text;
@@ -44,6 +44,9 @@ mod frame_tests;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "sheet_tests.rs"]
 mod sheet_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "text_look_tests.rs"]
+mod text_look_tests;
 
 /// Page layout or one continuous sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +118,9 @@ type DocKey = (u64, usize, bool);
 /// What every block height depends on outside the document: zoom and mode.
 type LookKey = (u32, ViewMode);
 
+/// How deep tables inside table cells are drawn.
+pub(crate) const MAX_TABLE_DEPTH: usize = 8;
+
 /// What the view knows of each block of the sheet (sheet.rs), kept from
 /// frame to frame.
 #[derive(Default)]
@@ -132,6 +138,15 @@ struct SheetState {
     block_of: HashMap<String, usize>,
     /// The pictures on each paragraph, as indices into the document's, in order.
     pictures: HashMap<String, Vec<usize>>,
+    /// The sheet's blocks: the document's, then its footnotes' and endnotes'
+    /// paragraphs, which Word sets at the page foot and the end.
+    blocks: Vec<Block>,
+    /// The note paragraphs a separator rule is drawn above: the first footnote's and the first endnote's.
+    rules: HashSet<String>,
+    /// Paragraphs that draw a drop cap, with the drop cap's own paragraph,
+    /// which then draws nothing itself.
+    drops: HashMap<String, String>,
+    dropped: HashSet<String>,
     /// The first block in view last frame, and where it started.
     anchor: Option<(usize, f32)>,
     /// The blocks last frame measured out of the flow, and the size each counted as.
@@ -310,6 +325,82 @@ fn flow_align(alignment: Alignment) -> FlowAlign {
         Alignment::Right => FlowAlign::Right,
         Alignment::Justify => FlowAlign::Justify,
         Alignment::Left => FlowAlign::Left,
+    }
+}
+
+/// A right-to-left paragraph starts at the right: its left and right
+/// alignments are mirrored, as LibreOffice reads Word's `w:jc` there.
+fn rtl_align(alignment: Alignment) -> FlowAlign {
+    match alignment {
+        Alignment::Left => FlowAlign::Right,
+        Alignment::Right => FlowAlign::Left,
+        other => flow_align(other),
+    }
+}
+
+/// Word's underline kinds (`w:u`), in `color`.
+fn word_underline(kind: &str, color: Hsla) -> Option<FlowUnderline> {
+    use FlowStroke::*;
+    let (stroke, heavy, double, words) = match kind {
+        "none" => return None,
+        "words" => (Solid, false, false, true),
+        "double" => (Solid, false, true, false),
+        "thick" => (Solid, true, false, false),
+        "dotted" => (Dotted, false, false, false),
+        "dottedHeavy" => (Dotted, true, false, false),
+        "dash" => (Dash, false, false, false),
+        "dashedHeavy" => (Dash, true, false, false),
+        "dashLong" => (LongDash, false, false, false),
+        "dashLongHeavy" => (LongDash, true, false, false),
+        "dotDash" => (DotDash, false, false, false),
+        "dashDotHeavy" => (DotDash, true, false, false),
+        "dotDotDash" => (DotDotDash, false, false, false),
+        "dashDotDotHeavy" => (DotDotDash, true, false, false),
+        "wave" => (Wavy, false, false, false),
+        "wavyHeavy" => (Wavy, true, false, false),
+        "wavyDouble" => (Wavy, false, true, false),
+        _ => (Solid, false, false, false),
+    };
+    Some(FlowUnderline { stroke, color, heavy, double, words })
+}
+
+/// Word's text effects as LibreOffice draws them (vcl's special text): a
+/// shadow is a light gray copy down and right (black under light text); an
+/// outline is the letters drawn around in their color and filled with the
+/// paper; emboss and imprint turn black text to the paper's color over a
+/// copy down and right, or up and left. `color` is the run's, and becomes
+/// the fill.
+fn effect_copies(effect: TextEffect, color: &mut Hsla, paper: Hsla, size: Pixels) -> Vec<FlowCopy> {
+    let dark = color.l < 0.2;
+    let light = color.l > 0.9;
+    let step = (size / 20.0).max(px(1.));
+    let thin = (size / 24.0).max(px(0.75));
+    let shadow = |d: Pixels| FlowCopy { offset: point(d, d), color: if dark { hsla(0., 0., 0.75, 1.) } else { black() } };
+    let ink = *color;
+    let zero = px(0.);
+    let ring = |o: Pixels| -> Vec<FlowCopy> {
+        [(-o, -o), (o, o), (-o, zero), (-o, o), (zero, o), (zero, -o), (o, -o), (o, zero)].into_iter().map(|(x, y)| FlowCopy { offset: point(x, y), color: ink }).collect()
+    };
+    match effect {
+        TextEffect::Shadow => vec![shadow(step)],
+        TextEffect::Outline => {
+            *color = paper;
+            ring(thin)
+        }
+        TextEffect::OutlineShadow => {
+            *color = paper;
+            let mut copies = vec![shadow(step + thin)];
+            copies.extend(ring(thin));
+            copies
+        }
+        TextEffect::Emboss | TextEffect::Imprint => {
+            let d = if effect == TextEffect::Emboss { thin } else { -thin };
+            let relief = if dark || light { black() } else { hsla(0., 0., 0.75, 1.) };
+            if dark {
+                *color = paper;
+            }
+            vec![FlowCopy { offset: point(d, d), color: relief }]
+        }
     }
 }
 
@@ -800,6 +891,7 @@ impl WordView {
         }
         // Split at the selection.
         let selection = if self.composition.is_some() { None } else { self.editor.selection_in(&paragraph.id) };
+        let word = paragraph.display.word_defaults;
         let mut out = Vec::new();
         let mut at = 0;
         for (len, run, marked) in segments {
@@ -822,17 +914,17 @@ impl WordView {
                 if look.as_ref().is_some_and(|l| l.hidden) {
                     // Word does not draw hidden text; it keeps its bytes for the caret.
                     let run = TextRun { color: transparent_black(), background_color: None, underline: None, strikethrough: None, ..self.text_run(to - from, look.as_ref(), marked, false, colors) };
-                    out.push(FlowRun { run, size: px(0.1), rise, line_factor: None });
+                    out.push(FlowRun::new(run, px(0.1), rise, None));
                     continue;
                 }
                 if look.as_ref().is_some_and(|l| l.small_caps) {
                     // Lowercase letters draw as smaller capitals.
                     for (a, b, lower) in text::case_spans(&display[from..to]) {
                         let size = if lower { size * layout::SMALL_CAPS_SCALE as f32 } else { size };
-                        out.push(FlowRun { run: self.text_run(b - a, look.as_ref(), marked, selected, colors), size, rise, line_factor });
+                        out.push(self.flow_run(b - a, look.as_ref(), marked, selected, colors, (size, rise, line_factor), word));
                     }
                 } else {
-                    out.push(FlowRun { run: self.text_run(to - from, look.as_ref(), marked, selected, colors), size, rise, line_factor });
+                    out.push(self.flow_run(to - from, look.as_ref(), marked, selected, colors, (size, rise, line_factor), word));
                 }
                 if look.as_ref().is_some_and(|l| l.caps || l.small_caps) {
                     let upper = text::upper_same_length(&display[from..to]);
@@ -842,6 +934,82 @@ impl WordView {
             at += len;
         }
         out
+    }
+
+    /// A run as the flow paints it: its text run and, in a Word paragraph,
+    /// Word's spacing, scale, kerning, underline kinds and text effects.
+    /// `shape` is its size, baseline rise and single-line factor.
+    #[allow(clippy::too_many_arguments)]
+    fn flow_run(&self, len: usize, look: Option<&layout::RunLook>, marked: bool, selected: bool, colors: &PageColors, shape: (Pixels, Pixels, Option<f32>), word: bool) -> FlowRun {
+        let (size, rise, line_factor) = shape;
+        let mut run = self.text_run(len, look, marked, selected, colors);
+        let mut flow = FlowLook::default();
+        if let Some(look) = look.filter(|_| word) {
+            flow.spacing = px(look.spacing_points as f32 * PX_PER_POINT * self.zoom);
+            flow.scale = (look.scale_percent / 100.0) as f32;
+            flow.kern = look.kern;
+            if look.underline {
+                let color = match look.underline_color.as_deref().and_then(|hex| colors.authored(hex)) {
+                    Some(RunColor::Rgb(c)) => rgb_hsla(c),
+                    Some(RunColor::PageText) => colors.text,
+                    None => run.color,
+                };
+                flow.underline = word_underline(look.underline_kind.as_deref().unwrap_or("single"), color);
+                if !marked {
+                    run.underline = None;
+                }
+            }
+            if let Some(effect) = look.effect {
+                flow.copies = effect_copies(effect, &mut run.color, colors.paper, size);
+            }
+        }
+        FlowRun { run, size, rise, line_factor, look: flow }
+    }
+
+    /// What sits in a paragraph's lines without taking its bytes: its
+    /// footnote and endnote marks, and its inline pictures on the baseline.
+    /// The elements paint the pictures, in order.
+    fn flow_objects(&self, paragraph: &Paragraph, colors: &PageColors) -> (Vec<FlowObject>, Vec<AnyElement>) {
+        let zoom = self.zoom;
+        let mut objects = Vec::new();
+        let mut elements = Vec::new();
+        // Marked text moves what follows it.
+        let shift = |at: usize| match self.composition.as_ref().filter(|c| c.paragraph_id == paragraph.id) {
+            Some(c) if at >= c.end => at + c.text.len() - (c.end - c.start),
+            _ => at,
+        };
+        let (_, runs) = self.editor.shown(paragraph);
+        let mut at = 0;
+        for run in &runs {
+            if let Some(mark) = run.display.note_mark.as_deref().filter(|m| !m.is_empty()) {
+                let look = layout::run_look(run, paragraph);
+                let size = px(look.size_points as f32 * PX_PER_POINT * zoom);
+                let rise = px(look.rise_points as f32 * PX_PER_POINT * zoom);
+                let factor = look.font_family.as_deref().and_then(layout::word_single_line);
+                let flow = self.flow_run(mark.len(), Some(&look), false, false, colors, (size, rise, factor), paragraph.display.word_defaults);
+                objects.push(FlowObject::Label { at: shift(at), text: mark.to_string().into(), run: Box::new(flow) });
+            }
+            at += run.text.len();
+        }
+        for (id, offset, w, h) in self.inline_pictures(&paragraph.id) {
+            let (width, height) = (px(w as f32 * PX_PER_POINT * zoom), px(h as f32 * PX_PER_POINT * zoom));
+            objects.push(FlowObject::Box { at: shift(offset), width, height });
+            let picture = self.images.get(&id).cloned();
+            elements.push(
+                div()
+                    .size_full()
+                    .map(|d| match picture {
+                        Some(image) => d.child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Contain)),
+                        None => d.bg(colors.rule),
+                    })
+                    .into_any_element(),
+            );
+        }
+        // Boxes keep their order among themselves, as the elements do.
+        objects.sort_by_key(|o| match o {
+            FlowObject::Box { at, .. } | FlowObject::Label { at, .. } => *at,
+        });
+        (objects, elements)
     }
 
     fn text_run(&self, len: usize, look: Option<&layout::RunLook>, marked: bool, selected: bool, colors: &PageColors) -> TextRun {
@@ -896,14 +1064,15 @@ impl WordView {
     /// itself: CSS collapses adjacent vertical margins, so only the excess of
     /// this paragraph's space before is added.
     pub(crate) fn paragraph_element(&self, paragraph: &Paragraph, colors: &PageColors, collapse: Pixels) -> AnyElement {
-        self.paragraph_with_break(paragraph, colors, collapse, BreakHint::default())
+        self.paragraph_with_break(paragraph, colors, collapse, BreakHint::default(), None)
     }
 
     /// A paragraph with Electron's page-break marker inside it: the marker
     /// is a block inside the run, so a break at the end of the text leaves
     /// the marker and then an empty line before the paragraph's space after,
     /// and a break that opens the text leaves an empty line above the marker.
-    fn paragraph_with_break(&self, paragraph: &Paragraph, colors: &PageColors, collapse: Pixels, hint: BreakHint) -> AnyElement {
+    /// `drop` is the drop cap's paragraph when this paragraph draws it.
+    fn paragraph_with_break(&self, paragraph: &Paragraph, colors: &PageColors, collapse: Pixels, hint: BreakHint, drop: Option<&Paragraph>) -> AnyElement {
         let zoom = self.zoom;
         let look = layout::paragraph_look(paragraph);
         // A shaded paragraph judges its text colors against its fill.
@@ -923,7 +1092,18 @@ impl WordView {
         let multiple = look.line_multiple as f32;
         let line_height = size * multiple;
         let strut = TextRun { len: 1, font: font(DEFAULT_FONT), color: colors.text, background_color: None, underline: None, strikethrough: None };
-        let mut flow = FlowText::new(display, runs, flow_align(look.alignment), multiple, strut, size).first_line(px(look.first_line_px * zoom));
+        let rtl = paragraph.display.right_to_left;
+        let align = if rtl { rtl_align(look.alignment) } else { flow_align(look.alignment) };
+        let (objects, elements) = self.flow_objects(paragraph, colors);
+        let mut flow = FlowText::new(display, runs, align, multiple, strut, size).first_line(px(look.first_line_px * zoom)).right_to_left(rtl).objects(objects, elements);
+        if let Some(dp) = drop
+            && let Some(cap) = dp.display.drop_cap
+        {
+            let mut letter = self.display_text(dp);
+            let runs = self.text_runs(dp, &mut letter, colors);
+            let gap = px(cap.gap_points as f32 * PX_PER_POINT * zoom);
+            flow = flow.drop_cap(FlowDrop { text: letter.into(), runs, lines: cap.lines.max(1) as usize, gap, in_margin: cap.in_margin });
+        }
         let mut size = size;
         let mut line_height = line_height;
         if look.word_lines {
@@ -950,6 +1130,12 @@ impl WordView {
             if look.default_tab_points > 0.0 {
                 let scale = PX_PER_POINT * zoom;
                 flow = flow.tabs(word_tab_stops(&look.tabs, scale), px(look.default_tab_points as f32 * scale), px(look.indent_px * zoom));
+            }
+            if !paragraph.display.bar_tabs.is_empty() {
+                // Bar tabs are measured from the column's edge, as stops are.
+                let scale = PX_PER_POINT * zoom;
+                let xs = paragraph.display.bar_tabs.iter().map(|at| px(*at as f32 * scale - look.indent_px * zoom)).collect();
+                flow = flow.bars(xs, px((0.5 * scale).max(1.0)), colors.text);
             }
         }
         // Last frame's lines, when the finished spec (tabs and line rule included) is the same.
@@ -1014,21 +1200,20 @@ impl WordView {
             .into_any_element()
     }
 
-    /// Electron's picture button (`.docs-workspace .docs-word-image`): a
-    /// block that shrinks to the picture, with a 1 px border and 10 px
-    /// margins outside it. `top` is the top margin left after collapsing.
-    fn picture_element(&self, id: &str, width_points: f64, height_points: f64, top: Pixels, colors: &PageColors, cx: &mut Context<Self>) -> AnyElement {
+    /// A picture that is not in a line (anchored, or in a file without
+    /// line positions), above its paragraph's text at its own size. Word
+    /// draws no frame and leaves no margin around it; a selected picture's
+    /// outline is drawn over it, so it moves nothing (ENG-9524).
+    fn picture_element(&self, id: &str, width_points: f64, height_points: f64, colors: &PageColors, cx: &mut Context<Self>) -> AnyElement {
         let zoom = self.zoom;
         let paragraph = self.editor.rich().images.iter().find(|i| i.id == id).map(|i| i.paragraph_id.clone()).unwrap_or_default();
         let selected = self.editor.focus.paragraph_id == paragraph;
         let picture = self.images.get(id).cloned();
-        let border = px(layout::PICTURE_BORDER_PX * zoom);
         let button = div()
             .id(SharedString::from(format!("picture-{id}")))
             .flex_none()
             .max_w_full()
-            .border(border)
-            .border_color(if selected { colors.link } else { transparent_black() })
+            .relative()
             .child(
                 div()
                     .w(px(width_points as f32 * PX_PER_POINT * zoom))
@@ -1039,6 +1224,7 @@ impl WordView {
                         None => d.bg(colors.rule).child("Picture"),
                     }),
             )
+            .when(selected, |d| d.child(div().absolute().top_0().left_0().size_full().border_1().border_color(colors.link)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -1049,7 +1235,7 @@ impl WordView {
                     this.changed(window, cx);
                 }),
             );
-        h_flex().w_full().pt(top).pb(px(layout::PICTURE_MARGIN_PX * zoom)).child(button).into_any_element()
+        h_flex().w_full().child(button).into_any_element()
     }
 
     /// Electron's `::-webkit-scrollbar`: a 6 px gutter beside the page
@@ -1181,19 +1367,50 @@ impl WordView {
             .into_any_element()
     }
 
-    /// The pictures shown with a paragraph: DOCX pictures anchored to it, in order.
+    /// The pictures drawn above a paragraph's text: DOCX pictures anchored
+    /// to it that are not in its lines, in order.
     fn pictures_of(&self, id: &str) -> Vec<(String, f64, f64)> {
         let doc = self.editor.rich();
         self.sheet
             .pictures
             .get(id)
-            .map(|list| list.iter().filter_map(|&i| doc.images.get(i)).map(|i| (i.id.clone(), i.width_points, i.height_points)).collect())
+            .map(|list| list.iter().filter_map(|&i| doc.images.get(i)).filter(|i| i.inline_offset.is_none()).map(|i| (i.id.clone(), i.width_points, i.height_points)).collect())
             .unwrap_or_default()
     }
 
-    /// A paragraph shows its text unless it holds only pictures.
-    fn shows_text(paragraph: &Paragraph, has_pictures: bool) -> bool {
-        !has_pictures || !paragraph.text.is_empty() || !paragraph.runs.iter().all(|r| r.page_breaks.is_empty())
+    /// The pictures in a paragraph's lines, by the byte they sit before.
+    fn inline_pictures(&self, id: &str) -> Vec<(String, usize, f64, f64)> {
+        let doc = self.editor.rich();
+        let mut list: Vec<(String, usize, f64, f64)> = self
+            .sheet
+            .pictures
+            .get(id)
+            .map(|list| list.iter().filter_map(|&i| doc.images.get(i)).filter_map(|i| i.inline_offset.map(|at| (i.id.clone(), at, i.width_points, i.height_points))).collect())
+            .unwrap_or_default();
+        list.sort_by_key(|p| p.1);
+        list
+    }
+
+    /// A paragraph shows its text unless it holds only pictures drawn above it.
+    fn shows_text(&self, paragraph: &Paragraph) -> bool {
+        let doc = self.editor.rich();
+        let pictures = self.sheet.pictures.get(&paragraph.id).map(Vec::as_slice).unwrap_or_default();
+        let above = pictures.iter().filter_map(|&i| doc.images.get(i)).any(|i| i.inline_offset.is_none());
+        let inline = pictures.iter().filter_map(|&i| doc.images.get(i)).any(|i| i.inline_offset.is_some());
+        !above || inline || !paragraph.text.is_empty() || !paragraph.runs.iter().all(|r| r.page_breaks.is_empty())
+    }
+
+    /// Word's footnote separator: a short rule a line below the text.
+    fn note_rule(&self, colors: &PageColors) -> AnyElement {
+        let scale = PX_PER_POINT * self.zoom;
+        div()
+            .w_full()
+            .pt(px(12. * scale))
+            .h(px(24. * scale))
+            .flex()
+            .items_center()
+            .child(div().w(px(144. * scale)).h(px((0.5 * scale).max(1.0))).bg(colors.text))
+            .into_any_element()
     }
 
     /// The space a block leaves below itself, as `block_element` returns it,
@@ -1202,9 +1419,10 @@ impl WordView {
         match block {
             Block::Paragraph(id) => match self.editor.paragraph(id) {
                 None => collapse,
-                Some(paragraph) if Self::shows_text(paragraph, self.sheet.pictures.contains_key(id)) => self.after_px(paragraph),
-                // The last picture's 10 px margin.
-                Some(_) => px(layout::PICTURE_MARGIN_PX * self.zoom),
+                // A drop cap's paragraph is drawn by the next.
+                Some(_) if self.sheet.dropped.contains(id) => collapse,
+                Some(paragraph) if self.shows_text(paragraph) => self.after_px(paragraph),
+                Some(_) => px(0.),
             },
             Block::Table(id) => {
                 if self.editor.rich().tables.iter().any(|t| &t.id == id) {
@@ -1224,26 +1442,23 @@ impl WordView {
         match block {
             Block::Paragraph(id) => {
                 let Some(paragraph) = self.editor.paragraph(id) else { return (div().into_any_element(), collapse) };
-                let pictures = self.pictures_of(id);
-                let show_text = Self::shows_text(paragraph, !pictures.is_empty());
-                // Each picture's 10 px margins collapse with its neighbours':
-                // the first with the space the block above left, the next
-                // picture's or the text's with the 10 px below the last.
-                let margin = layout::PICTURE_MARGIN_PX * zoom;
-                let mut above = f32::from(collapse);
-                let mut elements = Vec::with_capacity(pictures.len());
-                for (pid, w, h) in &pictures {
-                    elements.push(self.picture_element(pid, *w, *h, px(layout::collapsed(margin, above)), colors, cx));
-                    above = margin;
+                if self.sheet.dropped.contains(id) {
+                    return (div().into_any_element(), collapse);
                 }
-                let collapse = px(above);
+                let pictures = self.pictures_of(id);
+                let show_text = self.shows_text(paragraph);
+                let elements: Vec<AnyElement> = pictures.iter().map(|(pid, w, h)| self.picture_element(pid, *w, *h, colors, cx)).collect();
+                // Pictures leave no margin: the text's space before collapses with what the block above left.
+                let collapse = if pictures.is_empty() { collapse } else { px(0.) };
+                let drop = self.sheet.drops.get(id).and_then(|d| self.editor.paragraph(d));
                 let element = v_flex()
                     .w_full()
+                    .when(self.sheet.rules.contains(id), |d| d.child(self.note_rule(colors)))
                     .children(elements)
-                    .when(show_text, |d| d.child(self.paragraph_with_break(paragraph, colors, collapse, hint)))
+                    .when(show_text, |d| d.child(self.paragraph_with_break(paragraph, colors, collapse, hint, drop)))
                     .when(!show_text && (hint.before || hint.after), |d| d.child(self.break_marker(colors)))
                     .into_any_element();
-                let after = if show_text { self.after_px(paragraph) } else { collapse };
+                let after = if show_text { self.after_px(paragraph) } else { px(0.) };
                 (element, after)
             }
             Block::Table(id) => {
@@ -1339,11 +1554,11 @@ impl WordView {
                 Piece::Draw(i) => (i, None),
                 Piece::Float(i, top) => (i, Some(top)),
             };
-            let Some(block) = doc.blocks.get(i) else { continue };
+            let Some(block) = self.sheet.blocks.get(i).cloned() else { continue };
             let hint = self.sheet.hints.get(i).copied().unwrap_or_default();
             let collapse = self.sheet.collapse.get(i).copied().unwrap_or(px(0.));
             self.measuring.set(top.is_some());
-            let (element, _) = self.block_element(block, hint, collapse, colors, window, cx);
+            let (element, _) = self.block_element(&block, hint, collapse, colors, window, cx);
             self.measuring.set(false);
             let measured = self.measured.clone();
             let report = canvas(
@@ -1410,9 +1625,14 @@ impl WordView {
         match block {
             Block::Paragraph(id) => {
                 let Some(p) = self.editor.paragraph(id) else { return 0.0 };
-                let pictures: f32 = self.pictures_of(id).iter().map(|(_, _, h)| *h as f32 * PX_PER_POINT * zoom + 2.0 * layout::PICTURE_MARGIN_PX * zoom).sum();
-                let text = if Self::shows_text(p, pictures > 0.0) { paragraph_height(p, width, f32::from(collapse)) } else { 0.0 };
+                if self.sheet.dropped.contains(id) {
+                    return 0.0;
+                }
+                let pictures: f32 = self.pictures_of(id).iter().map(|(_, _, h)| *h as f32 * PX_PER_POINT * zoom).sum();
                 let (_, line, _) = line_of(p);
+                // A picture in a line makes the line as tall as it.
+                let inline: f32 = self.inline_pictures(id).iter().map(|(_, _, _, h)| (*h as f32 * PX_PER_POINT * zoom - line).max(0.0)).sum();
+                let text = if self.shows_text(p) { paragraph_height(p, width, f32::from(collapse)) + inline } else { 0.0 };
                 text + pictures + hint.added_px(line / zoom) * zoom
             }
             Block::Table(id) => {
@@ -1468,12 +1688,43 @@ impl WordView {
             ViewMode::Continuous => (f32::from(window.viewport_size().width) - 60.0).min(960.0 * self.zoom) - 64.0 * self.zoom,
         });
         let original = self.editor.original_view;
+        // The sheet's blocks: the body, then the notes' paragraphs, each kind under its separator.
+        let mut blocks = doc.blocks.clone();
+        let mut rules = HashSet::new();
+        for kind in [NoteKind::Footnote, NoteKind::Endnote] {
+            let mut first = true;
+            for note in doc.notes.iter().filter(|n| n.kind == kind) {
+                for pid in &note.paragraph_ids {
+                    if first {
+                        rules.insert(pid.clone());
+                        first = false;
+                    }
+                    blocks.push(Block::Paragraph(pid.clone()));
+                }
+            }
+        }
+        // A drop cap's paragraph is drawn by the paragraph after it.
+        let mut drops = HashMap::new();
+        let mut dropped = HashSet::new();
+        for pair in blocks.windows(2) {
+            if let [Block::Paragraph(cap), Block::Paragraph(next)] = pair
+                && !dropped.contains(cap)
+                && self.editor.paragraph(cap).is_some_and(|p| p.display.drop_cap.is_some() && !p.text.trim().is_empty())
+                && self.editor.paragraph(next).is_some_and(|p| p.display.drop_cap.is_none())
+            {
+                drops.insert(next.clone(), cap.clone());
+                dropped.insert(cap.clone());
+            }
+        }
+        self.sheet.rules = rules;
+        self.sheet.drops = drops;
+        self.sheet.dropped = dropped;
         let mut block_of = HashMap::new();
-        let mut hints = Vec::with_capacity(doc.blocks.len());
-        let mut collapses = Vec::with_capacity(doc.blocks.len());
-        let mut slots = Vec::with_capacity(doc.blocks.len());
+        let mut hints = Vec::with_capacity(blocks.len());
+        let mut collapses = Vec::with_capacity(blocks.len());
+        let mut slots = Vec::with_capacity(blocks.len());
         let mut collapse = px(0.);
-        for (i, block) in doc.blocks.iter().enumerate() {
+        for (i, block) in blocks.iter().enumerate() {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let (id, hint) = match block {
                 Block::Paragraph(id) => {
@@ -1483,29 +1734,18 @@ impl WordView {
                         Some(p) => sheet::hash_paragraph(&mut h, p, original),
                         None => id.hash(&mut h),
                     }
-                    for &picture in self.sheet.pictures.get(id).map(Vec::as_slice).unwrap_or_default() {
-                        let picture = &doc.images[picture];
-                        (&picture.id, picture.width_points.to_bits(), picture.height_points.to_bits()).hash(&mut h);
+                    self.hash_pictures(&mut h, id);
+                    // The drop cap it draws, or that it is one drawn by the next.
+                    if let Some(p) = self.sheet.drops.get(id).and_then(|cap| self.editor.paragraph(cap)) {
+                        sheet::hash_paragraph(&mut h, p, original);
                     }
+                    (self.sheet.dropped.contains(id), self.sheet.rules.contains(id)).hash(&mut h);
                     (hint.before, hint.after).hash(&mut h);
                     (id, hint)
                 }
                 Block::Table(id) => {
                     if let Some(table) = doc.tables.iter().find(|t| &t.id == id) {
-                        sheet::hash_debug(&mut h, &table.display);
-                        for row in &table.rows {
-                            row.cells.len().hash(&mut h);
-                            for cell in &row.cells {
-                                sheet::hash_debug(&mut h, &cell.display);
-                                cell.paragraph_ids.len().hash(&mut h);
-                                for pid in &cell.paragraph_ids {
-                                    block_of.insert(pid.clone(), i);
-                                    if let Some(p) = self.editor.paragraph(pid) {
-                                        sheet::hash_paragraph(&mut h, p, original);
-                                    }
-                                }
-                            }
-                        }
+                        self.hash_table(&mut h, table, i, &mut block_of, 0);
                     }
                     (id, BreakHint::default())
                 }
@@ -1539,6 +1779,49 @@ impl WordView {
         self.sheet.hints = hints;
         self.sheet.collapse = collapses;
         self.sheet.block_of = block_of;
+        self.sheet.blocks = blocks;
+    }
+
+    /// A paragraph's pictures as its height depends on them: size and place in the line.
+    fn hash_pictures(&self, h: &mut std::collections::hash_map::DefaultHasher, id: &str) {
+        let doc = self.editor.rich();
+        for &picture in self.sheet.pictures.get(id).map(Vec::as_slice).unwrap_or_default() {
+            let picture = &doc.images[picture];
+            (&picture.id, picture.width_points.to_bits(), picture.height_points.to_bits(), picture.inline_offset).hash(h);
+        }
+    }
+
+    /// What a table's height depends on: its looks, its cells' paragraphs
+    /// and pictures, and the tables inside its cells. Every paragraph in it
+    /// is in block `block`.
+    fn hash_table(&self, h: &mut std::collections::hash_map::DefaultHasher, table: &Table, block: usize, block_of: &mut HashMap<String, usize>, depth: usize) {
+        let doc = self.editor.rich();
+        let original = self.editor.original_view;
+        sheet::hash_debug(h, &table.display);
+        for row in &table.rows {
+            row.cells.len().hash(h);
+            for cell in &row.cells {
+                sheet::hash_debug(h, &cell.display);
+                cell.paragraph_ids.len().hash(h);
+                for pid in &cell.paragraph_ids {
+                    block_of.insert(pid.clone(), block);
+                    if let Some(p) = self.editor.paragraph(pid) {
+                        sheet::hash_paragraph(h, p, original);
+                    }
+                    self.hash_pictures(h, pid);
+                }
+                cell.blocks.len().hash(h);
+                for inner in &cell.blocks {
+                    if let Block::Table(tid) = inner
+                        && depth < MAX_TABLE_DEPTH
+                        && let Some(t) = doc.tables.iter().find(|t| &t.id == tid)
+                    {
+                        tid.hash(h);
+                        self.hash_table(h, t, block, block_of, depth + 1);
+                    }
+                }
+            }
+        }
     }
 
     /// Bring the sheet up to date and pick this frame's blocks.

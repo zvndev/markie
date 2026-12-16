@@ -7,10 +7,10 @@ Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit
 ## Summary
 
 - **Fixed in phase 1:** thirteen gaps, most of which touch every Word file. Theme fonts, Word's line and paragraph spacing, list markers, table styles, indents, borders and shading, run effects, tab stops, content controls, pictures in files with a floating picture, text boxes printed twice, bold headings and link looks.
-- **Fixed in phase 2, lane P:** real pages in Page view. Text flows onto each section's paper by Word's keep rules, with headers and footers, page numbers, columns, sections on their own paper, watermarks, page borders and the page color.
+- **Fixed in phase 2, lane P:** real pages in Page view. Text flows onto each section's paper by Word's keep rules, with headers and footers, page numbers, columns, sections on their own paper, watermarks, page borders, the page color, and footnotes at the foot of their page.
 - **Fixed in phase 2, lane Q:** text boxes, shapes, cover pages and floating pictures at their anchors. In Page view each sits on the page that holds its anchor.
-- **Fixed in phase 2, lane R:** ten more. Caladea 1.002 for Cambria, the file's own colors on Light Paper, character spacing, scale and kerning, Word's underline kinds and text effects, nested tables, footnote and endnote marks with the notes at the end, pictures in the line, drop caps, bar tabs and right-to-left paragraphs.
-- **Still open:** notes at the foot of their page, and objects in headers and footers, which follow from lane P. The rest is in [Open gaps, ranked](#open-gaps-ranked).
+- **Fixed in phase 2, lane R:** ten more. Caladea 1.002 for Cambria, the file's own colors on Light Paper, character spacing, scale and kerning, Word's underline kinds and text effects, nested tables, footnote and endnote marks with their notes, pictures in the line, drop caps, bar tabs and right-to-left paragraphs.
+- **Still open:** objects in headers and footers, which follow from lane P. The rest is in [Open gaps, ranked](#open-gaps-ranked).
 - **Fonts:** Carlito for Calibri, the metric-compatible Caladea 1.002 for Cambria (bundled in phase 2), Source Sans 3 for Aptos. Details in [Fonts](#fonts).
 
 ![A made-up report: LibreOffice with Word's fonts, Markie before, Markie after](word-fidelity/22-mixed-report.png)
@@ -168,7 +168,7 @@ Ranks 4, 5, 8 to 12, 15 and 17 below, and two calls Kirby made. Each fix has an 
 | R4 | Underline kinds and colors (rank 12) | Double, thick, dotted, dashed, long dash, dot dash, dot dot dash, wavy, double wavy, the heavy kinds, words only, and `w:u`'s own color | One 1 px line in the text color | `flow.rs` draws them a tenth of the size below the baseline and about a sixteenth thick, unbroken across the gaps of a justified line, and not under the spaces a line wraps after. A stroke joins the next word where that word is drawn, so it runs under right-to-left words too. Waves are as small as LibreOffice's, about three device pixels tall |
 | R5 | Outline, shadow, emboss and engrave (rank 12) | Drawn | Plain text | Copies of the letters under them, as LibreOffice draws them: a light gray shadow down and right, hollow letters for outline, black text turned to the paper over a dark copy for emboss and engrave. Copies sit one device pixel out at body sizes |
 | R6 | Nested tables (rank 4) | A table inside a cell | Not drawn | The engine lists a cell's paragraphs and tables in order (`TableCell::blocks`); `view_word.rs` draws tables in cells, up to 8 deep |
-| R7 | Footnote and endnote marks (rank 5) | A raised mark in the text; notes at the page foot and the end | Neither drawn | `docx/notes.rs` numbers the marks as Word does: footnotes 1, 2, 3 and endnotes i, ii by default, or the file's format and start, and custom marks. A start past 32767 is held there, as is a letter or Roman mark's number, so a file cannot overflow the count or build a mark megabytes long. The marks sit in the text, and the notes are drawn at the end of the sheet under Word's short separator rule, footnotes first. Notes at the page foot come with lane P's pages |
+| R7 | Footnote and endnote marks (rank 5) | A raised mark in the text; notes at the page foot and the end | Neither drawn | `docx/notes.rs` numbers the marks as Word does: footnotes 1, 2, 3 and endnotes i, ii by default, or the file's format and start, and custom marks. A start past 32767 is held there, as is a letter or Roman mark's number, so a file cannot overflow the count or build a mark megabytes long. The marks sit in the text, and the notes are drawn at the end of the sheet under Word's short separator rule, footnotes first. In Page view lane P sets each footnote at the foot of its page (P7) |
 | R8 | Small inline pictures (ranks 8 and 9) | On the text's baseline, with no frame | Above the text, in Electron's picture button with a 1 px border and 10 px margins | A picture in a line is an object in it (`FlowObject`): it stands on the baseline and the line grows to hold it. A line can break on either side of a picture, as Word's do, and a picture wider than its line shrinks to the line, keeping its shape. An anchored picture is still drawn above its paragraph until lane Q places it, now without the frame and margins |
 | R9 | Drop caps (rank 15) | A letter as tall as the first lines, which run beside it | A paragraph of one large letter | The next paragraph draws the letter's own paragraph in the letter's place and moves its first lines in, so a caret, selection or marked text in the letter shows there and a click on the letter lands in it. A letter in the margin leaves the text in place |
 | R10 | Bar tabs and right-to-left paragraphs (rank 17) | A rule at each bar tab; a right-to-left paragraph starts at the right | Bar tabs skipped. Hebrew and Arabic words were garbled: a word's glyphs were split out of order. A debug build crashed on corpus file 37 | Bar tabs draw as rules down the paragraph. A right-to-left paragraph starts at the right, mirrors left and right alignment as LibreOffice does, and reads each line from the right. Right-to-left words are shaped whole, and each keeps its space on the side toward the next word. Latin text inside a right-to-left control (an override, embedding, isolate or mark) is shaped the same way, since its glyphs also run backward |
@@ -211,7 +211,7 @@ Tables in table cells (R6):
 
 ![33-nested-tables](word-fidelity/phase2-r/33-nested-tables.png)
 
-Footnote and endnote marks, with the notes at the end of the sheet (R7). LibreOffice puts the footnotes at the foot of its page, below this picture:
+Footnote and endnote marks, with the notes at the end of the sheet (R7), before lane P put the footnotes at the foot of their page (P7) as LibreOffice does:
 
 ![34-footnotes-endnotes](word-fidelity/phase2-r/34-footnotes-endnotes.png)
 
@@ -235,6 +235,7 @@ Page view draws real pages; Continuous view stays one sheet. The design is in [L
 | P4 | Watermarks (rank 13) | A large faint word behind each page | Not drawn | A header's text watermark (Word's VML text path) is drawn faded behind the page's text, in its font and color |
 | P5 | Page borders and page color (rank 16) | Drawn | Not drawn | Each section's page borders: measured from the page's edge or from the text, on every page, the first only or all but the first; single, double, dashed and dotted. The page color draws on Light Paper; the theme's paper keeps its own color |
 | P6 | Lane Q's objects on real pages | A cover's objects on the cover page; an object placed against the page measured from the corner of the page that holds its anchor | One sheet, with explicit page breaks standing in for pages and room kept below a cover so the text after it stays clear | Page view draws each object on the page that holds its anchor block, behind or over that page's text: against the page's corner on its section's paper, or below its paragraph's top on that page. The room an object keeps above its paragraph is part of the paragraph's flow, so pagination counts it; the room kept below a cover is dropped, since the text after its break starts the next page |
+| P7 | Footnotes at the foot of their page (rank 5) | Each footnote at the foot of the page whose line holds its mark, under a short rule; a line whose note does not fit moves to the next page with it | After the body, on the last page, as in Continuous view | Each note knows the body paragraph and byte of its first mark (`Note::reference`). The block holding the mark carries the note's height at the bottom of the mark's line, measured from its text layout once drawn (estimated from the mark's share of the text until then, or a table row's bottom). Pagination counts that room, and a separator for a page's first note, against the page's body; each page draws its notes at its foot under a 2-inch rule. Endnotes stay after the body |
 
 New corpus files: `40-pages-keep-rules` (headings kept with their text, a paragraph kept whole, widow control on and off, page break before, a 61-row table with a header row), `41-headers-odd-even` (first, odd and even headers, a footer with PAGE and NUMPAGES, a table in a header, an appendix numbered from i with SECTIONPAGES), `42-landscape-columns` (a landscape section with a wide table between portrait ones, then three columns with a line between them after a continuous break) and `43-watermark-border-color` (a DRAFT watermark, a double page border and a page color).
 
@@ -246,7 +247,8 @@ Editing is unchanged. Pages are display only: no edit path reads them, and every
 
 Left after lane P, and why:
 
-- **Notes at the foot of their page.** Lane R's footnotes and endnotes are drawn after the body, on the last pages, as in Continuous view. Word sets a footnote at the foot of the page that references it: each page should reserve the height of the notes its lines reference and draw them under a separator there, with a note that does not fit continued on the next page.
+- **A footnote longer than the room left on its page** is not continued on the next page, as Word continues it: the line moves to the next page with its whole note, and a note taller than a page runs up over the body.
+- **Footnotes on a page of columns** are drawn at the first column's width, and a note marked in a later column can sit over the end of an earlier one.
 - **Objects in headers and footers**, such as a logo or a DrawingML watermark, are not drawn. They need lane Q's `drawing.rs` run over the header and footer parts, with their pictures, and each page drawing its story's objects. A VML text watermark is drawn (P4).
 - **An object's left edge** is measured on the document's last section's margins, as lane Q's reader resolves a column- or margin-relative position. In a section with other margins, such an object sits off by the difference.
 - **A header or footer taller than its margin** overlaps the text. Word moves the text down to clear it.
@@ -258,7 +260,7 @@ Left after lane P, and why:
 
 ## Open gaps, ranked
 
-Ranked by how often it is hit, how bad it looks, and the cost. Ranks 1, 2, 7, 13 and 16 are fixed in phase 2 by lane P, and ranks 4, 5 (marks and end notes), 8 to 12, 15 and 17 by lane R; they are kept here for their numbers. Severity: 3 means content is missing or wrong, 2 means the page reads differently, 1 means a detail. Estimates are agent time, one agent unless noted.
+Ranked by how often it is hit, how bad it looks, and the cost. Ranks 1, 2, 7, 13, 16 and the page-foot notes of rank 5 are fixed in phase 2 by lane P, and ranks 4, 5 (marks and end notes), 8 to 12, 15 and 17 by lane R; they are kept here for their numbers. Severity: 3 means content is missing or wrong, 2 means the page reads differently, 1 means a detail. Estimates are agent time, one agent unless noted.
 
 | Rank | Gap | Word | Markie now | Hits | Severity | Files a fix touches | Estimate |
 |---|---|---|---|---|---|---|---|
@@ -313,7 +315,7 @@ What the design keeps fixed:
 
 Rejected: holding the pages above the view fixed while they are measured. Their text would overflow or fall short of the paper until the user scrolled up, and fixing them then moves the view. Rejected: laying out every block before the first frame. It is what lane M removed: 400 ms at 500 pages.
 
-Lane Q's objects: `pages.rs` `Plan::page_of[block]` gives the page a block's first piece is on, and `Plan::locate(block, offset)` the page, column and height of any point in it. Each built page draws a layer of objects behind its text and one over it (`view_page.rs` `place_page_floats`), from the page's corner, on that section's paper. Lane R's footnotes come to the foot of the page they are referenced on: a piece carries the notes its lines reference, and the page reserves their height.
+Lane Q's objects: `pages.rs` `Plan::page_of[block]` gives the page a block's first piece is on, and `Plan::locate(block, offset)` the page, column and height of any point in it. Each built page draws a layer of objects behind its text and one over it (`view_page.rs` `place_page_floats`), from the page's corner, on that section's paper. Lane R's footnotes sit at the foot of the page that holds their mark (P7): `Flow::notes` gives each mark's line and its note's height, and `Page::notes` and `Page::foot` where each note sits below the body. Endnotes stay body blocks at the end.
 
 Print and PDF export (`markie_export::office_pdf`) still lay the document out themselves, unchanged.
 

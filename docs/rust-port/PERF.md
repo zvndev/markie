@@ -127,6 +127,8 @@ Medians of three runs, under a load average of 10 to 18, so lower than the table
 
 After merging lane Q's floating objects (#217), three more runs under a load average of 11 to 15 gave scroll frames of 0.84 to 1.26 ms and keys of 1.6 to 2.4 ms. The fixture has no objects, so the difference from the table is the merged code's per-frame checks, or load. After merging lane R's text work (#214) as well, three runs under a load average of 15 to 20 gave scroll frames of 0.76 to 1.41 ms, keys of 1.4 to 3.1 ms, and first frames after a zoom step of 361 to 469 ms at 500 pages.
 
+Setting footnotes at the foot of their page (P7) costs nothing measurable. The builds before and after it were run in turn, three times each, under a load average of 330 to 480 from other builds: both gave scroll frames of 0.83 to 1.9 ms and first frames after a zoom step of 420 to 1,800 ms at 500 pages, the spread coming from the load. At 500 pages the best scroll frames were 0.83 ms before and 0.93 ms after in the Mac window, and 1.16 ms before and 0.90 ms after in the iPad-sized one: neither build is ahead.
+
 The first build of real pages cost 5 to 7 ms a scroll frame, at 50 pages as at 500. The row that holds a page's columns had no set minimum width, so taffy asked every paragraph on a built page for its narrowest width, and `FlowText` laid each one out unwrapped and then wrapped again, every frame: about 120 layouts a frame where Continuous view does 16. Each column's minimum width is now its width (`view_page.rs` `page_element`). A run of pages off the view is one spacer, so a frame lays out a few elements however long the document is.
 
 ## Large documents (editors 7.9)

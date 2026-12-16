@@ -190,13 +190,169 @@ fn reads_tab_stops_and_leaders() {
     assert!(paragraph(&d, "06: tabs").display.tabs.is_empty());
 }
 
+/// The text of a text box's paragraphs, in order.
+fn box_text(d: &DocxDocument, shape: &DrawnShape) -> Vec<String> {
+    let text = shape.text.as_ref().expect("a text box");
+    text.blocks.iter().map(|b| if let Block::Paragraph(id) = b { d.paragraph(id).expect("a box paragraph").text.clone() } else { "<table>".into() }).collect()
+}
+fn solid(rgb: &str) -> Option<ShapeFill> {
+    Some(ShapeFill::Solid(ShapeColor { rgb: rgb.into(), alpha: 1.0 }))
+}
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.01
+}
+
 #[test]
 fn draws_a_text_box_once_and_keeps_it_read_only() {
     // Word writes the box in mc:Choice and again in mc:Fallback.
     let (d, bytes) = corpus("20-text-box.docx");
-    let host = paragraph(&d, "At a glance");
-    assert_eq!(host.text.matches("At a glance").count(), 1, "{:?}", host.text);
+    // The box's paragraphs are its own blocks, not text in the paragraph that holds it.
+    let host = paragraph(&d, "The harbor committee");
+    assert!(!host.text.contains("At a glance"), "{:?}", host.text);
     assert!(host.text.ends_with("if the weather holds."));
+    assert_eq!(d.floats.len(), 1);
+    let float = &d.floats[0];
+    assert_eq!(float.paragraph_id, host.id);
+    assert_eq!(box_text(&d, &float.shapes[0]), ["At a glance", "Stalls: 63", "Lights: 25", "Benches: 19"]);
+    // The fallback copy's paragraphs are not shown.
+    assert_eq!(d.paragraphs.iter().filter(|p| p.text == "Stalls: 63").count(), 1);
+    // Right-aligned in the column, 2 by 1.4 inches, with its fill and outline.
+    let page = &d.page_layout;
+    assert!(near(float.left_points + float.width_points, page.width_points - page.margin_right_points));
+    assert!(near(float.width_points, 144.0) && near(float.height_points, 100.8));
+    assert_eq!((float.wrap, float.top, float.behind_text), (FloatWrap::Square, FloatTop::Paragraph(0.0), false));
+    assert_eq!(float.shapes[0].fill, solid("deeaf6"));
+    assert_eq!(float.shapes[0].line.as_ref().map(|l| (l.color.rgb.as_str(), l.width_points)), Some(("5b9bd5", 0.75)));
+    assert!(!d.can_edit);
+    assert_eq!(export(&d), bytes);
+}
+
+#[test]
+fn draws_text_boxes_with_paragraphs_of_their_own() {
+    let (d, bytes) = corpus("25-text-box-paragraphs.docx");
+    assert_eq!(d.floats.len(), 2);
+    let tinted = &d.floats[0].shapes[0];
+    assert_eq!(box_text(&d, tinted), ["Opening day", "Saturday 3 April, from eight in the morning.", "Bring a bag: the stalls will not hand out plastic."]);
+    let text = tinted.text.as_ref().unwrap();
+    assert_eq!(text.anchor, TextAnchor::Middle);
+    assert_eq!(text.insets_points, [7.2, 3.6, 7.2, 3.6]);
+    // Accent 1 of the Office 2013 theme, lighter 80%, as Word draws it.
+    assert_eq!(tinted.fill, solid("dae3f3"));
+    assert_eq!(tinted.line.as_ref().map(|l| (l.color.rgb.as_str(), l.width_points)), Some(("4472c4", 1.5)));
+    assert_eq!(d.paragraphs.iter().filter(|p| p.text.contains("Opening day")).count(), 1);
+    // A text box as Word 2007 writes it: VML only, against the right margin.
+    let older = &d.floats[1];
+    assert_eq!(box_text(&d, &older.shapes[0]), ["Note", "The fish counters move to the north aisle this year.", "Ask at the office for a map."]);
+    assert_eq!(older.shapes[0].fill, solid("fff2cc"));
+    assert_eq!(older.shapes[0].line.as_ref().map(|l| (l.color.rgb.as_str(), l.width_points)), Some(("bf9000", 1.0)));
+    let page = &d.page_layout;
+    assert!(near(older.left_points + older.width_points, page.width_points - page.margin_right_points));
+    assert_eq!((older.wrap, older.top), (FloatWrap::Square, FloatTop::Paragraph(6.0)));
+    assert!(!d.can_edit);
+    assert_eq!(export(&d), bytes);
+}
+
+#[test]
+fn draws_shapes_groups_and_inline_shapes() {
+    let (d, bytes) = corpus("26-shapes.docx");
+    assert_eq!(d.floats.len(), 7, "{:#?}", d.floats.iter().map(|f| &f.id).collect::<Vec<_>>());
+    let first = &d.floats[0].shapes[0];
+    assert!(first.rectangle);
+    let Some(ShapeFill::Gradient { angle_degrees, stops }) = &first.fill else { panic!("{:?}", first.fill) };
+    assert_eq!(*angle_degrees, 90.0);
+    assert_eq!(stops.iter().map(|(at, c)| (*at, c.rgb.as_str())).collect::<Vec<_>>(), [(0.0, "4472c4"), (1.0, "5b9bd5")]);
+    assert!(first.line.is_none());
+    // A rounded rectangle's corners are curves; a pentagon arrow has five corners.
+    let rounded = &d.floats[1].shapes[0];
+    assert!(!rounded.rectangle && rounded.paths[0].steps.iter().any(|s| matches!(s, PathStep::Cubic(_))));
+    assert_eq!(rounded.line.as_ref().map(|l| l.color.rgb.as_str()), Some("ae5a21"));
+    let arrow = &d.floats[3].shapes[0];
+    assert_eq!(arrow.paths[0].steps.len(), 6);
+    // The dashed rule is a line with no height.
+    let rule = &d.floats[4];
+    assert_eq!(rule.height_points, 0.0);
+    assert!(rule.shapes[0].line.as_ref().is_some_and(|l| l.dashed && l.width_points == 2.0));
+    assert!(!rule.shapes[0].paths[0].filled);
+    // A group maps its own child space onto its box: 2 by 1 inches from 4000 by 2000.
+    let group = &d.floats[5];
+    assert_eq!(group.shapes.len(), 3);
+    let wave = &group.shapes[1];
+    assert!(near(wave.top_points, 43.2) && near(wave.height_points, 28.8) && near(wave.width_points, 144.0));
+    assert!(wave.paths[0].steps.iter().any(|s| matches!(s, PathStep::Cubic(_))));
+    assert_eq!(box_text(&d, &group.shapes[2]), ["Group"]);
+    // An inline shape sits in its own line, at the column's edge.
+    let star = &d.floats[6];
+    assert!(star.inline && star.wrap == FloatWrap::TopAndBottom);
+    assert!(near(star.left_points, d.page_layout.margin_left_points));
+    assert_eq!(star.shapes[0].paths[0].steps.len(), 11);
+    assert!(!d.can_edit);
+    assert_eq!(export(&d), bytes);
+}
+
+#[test]
+fn a_cover_page_of_boxes_and_shapes_reads_as_a_cover() {
+    let (d, bytes) = corpus("27-cover-page.docx");
+    assert_eq!(d.floats.len(), 7);
+    let anchor = &d.floats[0].paragraph_id;
+    assert!(d.floats.iter().all(|f| &f.paragraph_id == anchor && matches!(f.top, FloatTop::Page(_))));
+    // The cover's paragraph is a body block, inside its content control, and holds no box text.
+    assert!(d.blocks.iter().any(|b| matches!(b, Block::Paragraph(id) if id == anchor)));
+    assert_eq!(d.paragraph(anchor).unwrap().text, "");
+    // The band fills the page's width, behind the text.
+    let band = &d.floats[0];
+    assert!(band.behind_text && near(band.width_points, d.page_layout.width_points) && band.top == FloatTop::Page(0.0));
+    assert_eq!(band.shapes[0].fill, solid("4472c4"));
+    let heading = &d.floats[2];
+    assert_eq!(heading.top, FloatTop::Page(115.2));
+    assert!(near(heading.left_points, d.page_layout.margin_left_points));
+    assert_eq!(box_text(&d, &heading.shapes[0]), ["Harbor Lane", "Spring Market Plan", "Stalls, lights and the budget for the 2027 season"]);
+    assert_eq!(heading.shapes[0].text.as_ref().unwrap().anchor, TextAnchor::Bottom);
+    assert!(heading.shapes[0].fill.is_none() && heading.shapes[0].line.is_none());
+    // The dots line up against the right margin.
+    let dots = &d.floats[4];
+    assert!(near(dots.left_points + dots.width_points, d.page_layout.width_points - d.page_layout.margin_right_points));
+    assert_eq!(dots.shapes.len(), 3);
+    assert!(d.floats[6].shapes[0].text.as_ref().unwrap().grows);
+    assert!(!d.can_edit);
+    assert_eq!(export(&d), bytes);
+}
+
+#[test]
+fn floating_pictures_draw_in_front_of_and_behind_the_text() {
+    let (d, bytes) = corpus("28-pictures-front-behind.docx");
+    assert_eq!(d.floats.len(), 3);
+    assert_eq!(d.images.len(), 3);
+    for float in &d.floats {
+        let id = float.shapes[0].picture_id.as_ref().expect("a picture");
+        assert!(d.images.iter().any(|i| &i.id == id));
+        assert!(!get_docx_image_bytes(&d, id).unwrap().is_empty());
+    }
+    let (front, behind, left) = (&d.floats[0], &d.floats[1], &d.floats[2]);
+    assert!(!front.behind_text && front.wrap == FloatWrap::None);
+    assert!(behind.behind_text && behind.top == FloatTop::Page(288.0));
+    assert!(near(behind.left_points, (d.page_layout.width_points - behind.width_points) / 2.0));
+    assert!(near(left.left_points, d.page_layout.margin_left_points) && left.wrap == FloatWrap::Square);
+    // The older floating file's picture behind the text is drawn too now.
+    let (older, _) = corpus("18-pictures-floating.docx");
+    assert_eq!((older.images.len(), older.floats.len()), (3, 3));
+    assert!(older.floats.iter().any(|f| f.behind_text));
+    // An editable file has no floating objects.
+    let (inline, _) = corpus("17-pictures-inline.docx");
+    assert!(inline.floats.is_empty() && inline.can_edit);
+    assert!(!d.can_edit);
+    assert_eq!(export(&d), bytes);
+}
+
+#[test]
+fn a_chart_draws_the_fallback_picture_the_file_carries() {
+    let (d, bytes) = corpus("29-chart-fallback.docx");
+    let chart = d.images.iter().find(|i| i.alt_text == "A made-up bar chart, as a picture").expect("the fallback picture");
+    assert!(near(chart.width_points, 288.0) && near(chart.height_points, 144.0));
+    assert!(!get_docx_image_bytes(&d, &chart.id).unwrap().is_empty());
+    // An older VML picture is an inline picture, drawn in its line.
+    let logo = d.images.iter().find(|i| i.id != chart.id).expect("the VML picture");
+    assert!(near(logo.width_points, 72.0));
+    assert!(d.floats.is_empty());
     assert!(!d.can_edit);
     assert_eq!(export(&d), bytes);
 }

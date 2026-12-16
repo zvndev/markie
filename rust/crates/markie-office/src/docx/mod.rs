@@ -13,6 +13,7 @@ mod parts;
 mod review;
 mod structure;
 mod display;
+mod drawing;
 
 use crate::error::{OfficeError, Result};
 use crate::model::*;
@@ -293,7 +294,9 @@ fn content_types(root: &XmlElement, names: &[String]) -> Result<Vec<(String, Str
 
 /// A paragraph's runs in document order, read once. Word writes a text box
 /// or shape twice, in `mc:Choice` for itself and in `mc:Fallback` for older
-/// readers, so the fallback copy is skipped. Files with either are read-only.
+/// readers, so the fallback copy is skipped. A text box's own paragraphs are
+/// not the paragraph's runs: they are drawn in the box (drawing.rs). Files
+/// with either are read-only.
 fn runs_once(paragraph: &XmlElement) -> Vec<&XmlElement> {
     let mut result = Vec::new();
     let mut stack = vec![paragraph];
@@ -302,7 +305,7 @@ fn runs_once(paragraph: &XmlElement) -> Vec<&XmlElement> {
             result.push(current);
         }
         for child in current.children.iter().rev() {
-            if !(child.local_name == "Fallback" && child.namespace == MC) {
+            if !(child.local_name == "Fallback" && child.namespace == MC) && !is_word(child, "txbxContent") {
                 stack.push(child);
             }
         }
@@ -624,6 +627,10 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let fields = scan_docx_fields(&root);
     let numbering = inspect_docx_numbering(&state)?.definitions;
     let resolver = StyleResolver::new(&state)?;
+    // Pictures, and the floating objects of a file outside the editable
+    // picture subset (drawing.rs). Display only: such files are read-only.
+    let inspected = inspect_docx_images(&state)?;
+    let drawings = if inspected.problem.is_some() { Some(drawing::read_drawings(&state, &root, resolver.theme())?) } else { None };
     let revision_for_run = |r: &XmlElement| revisions.ranges.iter().find(|range| r.start > range.node.start && r.end < range.node.end);
     let mut list_counts: HashMap<String, BTreeMap<u32, u32>> = HashMap::new();
     let mut paragraphs: Vec<Paragraph> = Vec::new();
@@ -645,7 +652,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             }
         }
     }
-    for p in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p")) {
+    // The copy of a text box Word wrote for other readers is not shown.
+    for p in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p") && !drawings.as_ref().is_some_and(|d| d.skips(n.start))) {
         let ppr = word_child(Some(p), "pPr");
         let style_id = val(word_child(ppr, "pStyle")).map(str::to_string);
         let in_cell = cell_layers.get(&p.start);
@@ -750,9 +758,13 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let body = word_child(Some(&root), "body").expect("body");
     // Content controls (a table of contents, a cover page) hold body blocks too.
     let body_blocks = display_blocks(body);
+    // Tables in text boxes are drawn in their box.
+    let floats = drawings.as_ref().map_or(vec![], |d| d.floats.clone());
+    let box_tables: HashSet<&str> = floats.iter().flat_map(|f| &f.shapes).flat_map(|s| s.text.iter().flat_map(|t| &t.blocks)).filter_map(|b| if let Block::Table(id) = b { Some(id.as_str()) } else { None }).collect();
     let tables: Vec<Table> = body_blocks
         .iter()
         .filter(|n| is_word(n, "tbl"))
+        .chain(all_tables.iter().filter(|t| state.identities.get(&t.start).is_some_and(|id| box_tables.contains(id.as_str()))))
         .map(|table| {
             let layout = table_layouts.get(&table.start);
             Table {
@@ -776,7 +788,10 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         .collect();
     join_neighbors(&mut paragraphs, &blocks, &tables);
     let comments = if revisions.problem.is_some() { inspect_docx_comments(&state)?.comments } else { inspect_docx_comments(&project_docx_revision_view(&state, true)?)?.comments };
-    let images = shown_docx_images(&state)?;
+    let images = match drawings {
+        Some(drawings) => drawings.images,
+        None => inspected.images,
+    };
     let doc = RichDocument {
         format: Format::Docx,
         text: paragraphs.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n"),
@@ -786,6 +801,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         comments,
         styles: read_docx_styles(&state)?,
         images: images.iter().map(|i| Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type }).collect(),
+        floats,
         hyperlinks: hyperlinks.links.iter().map(|l| Hyperlink { id: l.id.clone(), paragraph_id: l.paragraph_id.clone(), text: l.text.clone(), target: l.target.clone(), run_ids: l.run_ids.clone() }).collect(),
         page_breaks: page_breaks.breaks.iter().map(|b| PageBreak { id: b.id.clone(), paragraph_id: b.paragraph_id.clone(), run_id: b.run_id.clone(), offset: b.offset }).collect(),
         paragraphs,
@@ -1280,7 +1296,7 @@ fn shown_docx_images(state: &State) -> Result<Vec<InternalImage>> {
     if inspected.problem.is_none() {
         return Ok(inspected.images);
     }
-    display_docx_images(state)
+    drawing::display_pictures(state)
 }
 
 pub fn get_docx_image_bytes(document: &DocxDocument, image_id: &str) -> Result<Vec<u8>> {

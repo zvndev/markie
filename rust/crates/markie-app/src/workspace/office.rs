@@ -582,6 +582,7 @@ pub(super) fn file_status(untitled: bool, dirty: bool) -> (&'static str, &'stati
 
 /// The right side of the strip: `49 words · DOCX`, and a note past the
 /// first million characters (UTF-16 units, as JavaScript counts them).
+#[cfg(test)]
 pub(super) fn word_summary(text: &str, format: FormatKind) -> String {
     word_summary_counts(text.split_whitespace().count(), text.encode_utf16().count(), format)
 }

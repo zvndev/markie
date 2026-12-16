@@ -141,6 +141,17 @@ impl<F: Copy + PartialEq> KeyboardHold<F> {
     }
 }
 
+/// Whether a tap GPUI handled reached the held field's text: the caret it
+/// left sits within a line of the tap. A tap on a line puts the caret on it;
+/// a tap in the gap between two blocks puts it on the nearer one, at most a
+/// line away. A tap on a button above or beside the text leaves the caret
+/// where it was, further off. `caret_top` and `caret_bottom` are the caret's
+/// line, `slop` the least reach for a short line.
+pub(crate) fn tap_reached_caret(caret_top: f32, caret_bottom: f32, tap_y: f32, slop: f32) -> bool {
+    let reach = (caret_bottom - caret_top).max(slop);
+    tap_y >= caret_top - reach && tap_y <= caret_bottom + reach
+}
+
 /// The text a hardware key types into a focused field whose on-screen
 /// keyboard is held down: its character, unless a command, control or
 /// function modifier makes it a shortcut, or it types nothing visible.
@@ -281,6 +292,22 @@ mod tests {
         assert_eq!(typed_text(Some(""), false), None);
         assert_eq!(typed_text(Some("\n"), false), None);
         assert_eq!(typed_text(Some("\u{1b}"), false), None);
+    }
+
+    #[test]
+    fn a_tap_between_blocks_reaches_the_caret_the_editor_placed() {
+        // A heading's line, 143 to 193: a tap on it, or in the gap under it
+        // that put the caret at its end, reaches the text.
+        assert!(tap_reached_caret(143., 193., 160., 6.));
+        assert!(tap_reached_caret(143., 193., 207., 6.));
+        // A toolbar button above the heading does not.
+        assert!(!tap_reached_caret(143., 193., 90., 6.));
+        // A body line of 22 points reaches a line's height above and below.
+        assert!(tap_reached_caret(240., 262., 280., 6.));
+        assert!(!tap_reached_caret(240., 262., 300., 6.));
+        // A line with no height still reaches the slop.
+        assert!(tap_reached_caret(240., 240., 245., 6.));
+        assert!(!tap_reached_caret(240., 240., 250., 6.));
     }
 
     #[test]

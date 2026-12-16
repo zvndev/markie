@@ -203,6 +203,31 @@ final class IpadKKeyboardTests: XCTestCase {
         XCTAssertGreaterThan(app.keyboards.count, 0, "the keyboard shows")
     }
 
+    /// 1b. A tap in the gap under a heading puts the caret on the nearer
+    /// block, so it raises the keyboard too (lane B's B4 taps there). A tap
+    /// on the toolbar's empty end keeps it down.
+    func testK11TapBetweenBlocksRaisesKeyboard() throws {
+        guard let doc = fixture() else { return XCTFail("SIM_DATA is not set") }
+        launch([doc])
+        skipWelcome()
+        let seen = read("K11 open")
+        guard let heading = find("Keyboard test K", in: seen), let paragraph = find("A paragraph with", in: seen) else {
+            return XCTFail("the heading and the first paragraph were not read on screen")
+        }
+        at(1000, 90).tap()
+        step(2)
+        log("K11 toolbar tap: overlap \(overlap())")
+        XCTAssertEqual(overlap(), 0, "a tap on the toolbar's empty end leaves the keyboard down")
+
+        let gap = heading.frame.maxY + (paragraph.frame.minY - heading.frame.maxY) * 0.4
+        log("K11 gap tap at y \(Int(gap)), heading \(Int(heading.frame.minY))..\(Int(heading.frame.maxY)), paragraph from \(Int(paragraph.frame.minY))")
+        at(heading.frame.minX + 300, gap).tap()
+        step(2)
+        shot("11-1-gap-tap-raises-keyboard")
+        log("K11 gap tap: overlap \(overlap()), keyboards \(app.keyboards.count)")
+        XCTAssertGreaterThan(overlap(), 100, "a tap between the heading and the paragraph raises the keyboard")
+    }
+
     /// 2. The first-run welcome document on a fresh library raises no keyboard either.
     func testK2WelcomeRaisesNoKeyboard() throws {
         freshLibrary()

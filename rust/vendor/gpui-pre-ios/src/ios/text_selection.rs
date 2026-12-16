@@ -421,11 +421,12 @@ fn on_line(line: Bounds<Pixels>, point: Point<Pixels>) -> bool {
     point.y >= line.top() - LINE_SLOP && point.y <= line.bottom() + LINE_SLOP
 }
 
-/// Markie patch (lane K): whether the caret sits on the line under `point`,
-/// inside the editor's width, as after a tap in the text placed it there.
-/// None when there is a selection, not a caret, or the editor gives no caret
+/// Markie patch (lane K): whether the caret sits within a line of `point`,
+/// inside the editor's width, as after a tap in the text, or in the gap
+/// between two of its blocks, placed it there (`tap_reached_caret`). None
+/// when there is a selection, not a caret, or the editor gives no caret
 /// bounds.
-pub(super) fn caret_on_line_at(handler: &mut PlatformInputHandler, point: Point<Pixels>) -> Option<bool> {
+pub(super) fn caret_near_tap(handler: &mut PlatformInputHandler, point: Point<Pixels>) -> Option<bool> {
     let selection = handler.selected_text_range(false)?.range;
     if !selection.is_empty() {
         return None;
@@ -434,7 +435,15 @@ pub(super) fn caret_on_line_at(handler: &mut PlatformInputHandler, point: Point<
     let across = handler
         .element_bounds()
         .is_none_or(|bounds| point.x >= bounds.left() && point.x <= bounds.right());
-    Some(across && on_line(caret, point))
+    Some(
+        across
+            && crate::keyboard_support::tap_reached_caret(
+                f32::from(caret.top()),
+                f32::from(caret.bottom()),
+                f32::from(point.y),
+                f32::from(LINE_SLOP),
+            ),
+    )
 }
 
 /// Whether a single tap belongs to UIKit: on the selection, or on the caret.

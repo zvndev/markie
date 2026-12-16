@@ -935,13 +935,13 @@ impl IosWindowState {
 
     /// Markie patch (lane K): after GPUI has handled a tap, a keyboard held
     /// for the focused text comes up if the tap was in that text: the caret
-    /// is now on the tapped line. Where the touch started is not enough: a
-    /// scrolled editor's element can be its first screen of content.
+    /// is now within a line of the tap. Where the touch started is not
+    /// enough: a scrolled editor's element can be its first screen of content.
     fn release_hold_after_tap(&self) {
         let Some(position) = self.hold_tap.take() else { return };
         let started_in_text = self.touch_start_text.borrow().is_some();
         let in_text = self
-            .with_input_handler(|handler| text_selection::caret_on_line_at(handler, position))
+            .with_input_handler(|handler| text_selection::caret_near_tap(handler, position))
             .flatten()
             .unwrap_or(started_in_text);
         if self.text_input_view.keyboard_hold_tapped(in_text) {

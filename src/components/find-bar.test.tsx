@@ -68,9 +68,13 @@ describe("FindBar", () => {
     await user.keyboard("two");
     expect(await settled("1 of 3")).toBeInTheDocument();
 
-    const [matches, current] = target.highlight.mock.lastCall as [Match[], number];
+    // "1 of 3" is drawn by the render that picks the current match, and the
+    // pane hears about it in that render's effect, which React can run a task
+    // later. Until then the last highlight is the one before a match was
+    // picked, so wait for the pane to be told rather than reading it at once.
+    await waitFor(() => expect(target.highlight.mock.lastCall?.[1]).toBe(0));
+    const [matches] = target.highlight.mock.lastCall as [Match[], number];
     expect(matches).toHaveLength(3);
-    expect(current).toBe(0);
     expect(target.reveal).toHaveBeenCalled();
   });
 

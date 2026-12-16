@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{
-    ActiveTheme, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -137,8 +137,9 @@ struct OpenDoc {
 
 enum DocKind {
     Text { encoding: TextEncoding, bom: bool, saved: String },
-    /// An Office file the engine could not open: a placeholder.
-    Engine,
+    /// An Office file the engine could not open, or whose reader panicked:
+    /// its page says why, in place of the document.
+    Engine(office::OpenFailure),
     /// DOCX, RTF, ODT and DOC in the native Word page view.
     Office(office::OfficeDoc),
     Html,
@@ -867,12 +868,7 @@ impl Workspace {
                         self.sections.clear();
                         match office::open(&doc.path, doc.format, window, cx) {
                             Ok(office) => DocKind::Office(office),
-                            Err(message) => {
-                                // Deferred: a file passed at launch opens before the
-                                // window's notification root exists.
-                                window.defer(cx, move |window, cx| window.push_notification(message, cx));
-                                DocKind::Engine
-                            }
+                            Err(failure) => DocKind::Engine(failure),
                         }
                     }
                 };
@@ -1714,29 +1710,10 @@ impl Workspace {
 
         match (&doc.kind, self.mode) {
             (DocKind::Office(office), _) => office::render(office, doc.untitled, doc.format, self.zoom, cx),
-            (DocKind::Engine, _) => {
-                // The Office engine refused the file. Electron keeps the page
-                // and shows its reason in a red strip; the reason is in the
-                // notification, so the strip says what happened.
-                let path = doc.path.clone();
-                v_flex()
-                    .size_full()
-                    .bg(theme.background)
-                    .child(
-                        h_flex()
-                            .px(px(20.))
-                            .py(px(10.))
-                            .gap(px(12.))
-                            .text_size(px(12.))
-                            .bg(theme.muted)
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .text_color(theme.danger)
-                            .child(div().flex_1().child(format!("This {} document could not be opened. Nothing in the file was changed.", doc.format.label())))
-                            .child(Button::new("open-system").xsmall().ghost().label("Open in default app").on_click(move |_, _, cx| cx.open_with_system(&path))),
-                    )
-                    .into_any_element()
-            }
+            // The Office engine refused the file, or its reader panicked.
+            // Electron showed the reason in a red strip over an empty page
+            // and a notification; the page now says it all in one place.
+            (DocKind::Engine(failure), _) => office::render_open_failure(&doc.path, failure, cx),
             // A CSV's one pane is its table, with the file's own text a switch away.
             (DocKind::Text { saved, .. }, _) if doc.format == FormatKind::Csv => self.render_csv(doc.large.then_some(saved.len()), doc.untitled, cx),
             (DocKind::Text { .. }, Mode::Split) if doc.format == FormatKind::Markdown && !doc.large => self.render_split(cx),

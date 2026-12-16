@@ -6,6 +6,11 @@ report.
 
     python3 rust/scripts/word-fidelity/harness.py run [--out DIR] [--no-templates]
         [--only SUBSTRING] [--skip-markie] [--markie-shots DIR]
+    python3 rust/scripts/word-fidelity/harness.py compare BEFORE AFTER [--out DIR]
+        [--only SUBSTRING] [--scale 0.5] [--height PX]
+
+compare takes two run folders (Markie before and after a change) and writes
+LibreOffice, Markie before and Markie after side by side, one picture per file.
 
 Steps, each skipped when its tool is missing:
 
@@ -50,7 +55,17 @@ WORD = Path("/Applications/Microsoft Word.app/Contents/Resources")
 DPI = 144            # LibreOffice pages: 1.5 px per CSS px, as Markie at 75% zoom on a 2x screen
 STEP_POINTS = 1000   # points Markie scrolls between screens
 VISIBLE_POINTS = 1200
+MAX_SCREENS = 6       # long templates are compared on their first pages only
 ZOOM = 0.75
+
+
+LO_TIMEOUT = 90
+
+
+def write_if_changed(target, data):
+    """Keep the old file, and its time, when nothing changed, so reruns reuse its PDF."""
+    if not (target.exists() and target.read_bytes() == data):
+        target.write_bytes(data)
 
 
 def sh(cmd, **kw):
@@ -87,7 +102,7 @@ def apply_style_set(sampler, template, target):
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for info in src.infolist():
             z.writestr(info, swap.get(info.filename, src.read(info.filename)))
-    target.write_bytes(buf.getvalue())
+    write_if_changed(target, buf.getvalue())
     return target
 
 
@@ -140,7 +155,7 @@ def building_blocks(template, target, limit, page_breaks):
         for name in sorted(keep - {"[Content_Types].xml", "_rels/.rels"}):
             if name in names:
                 out.writestr(name, z.read(name))
-    target.write_bytes(buf.getvalue())
+    write_if_changed(target, buf.getvalue())
     return target
 
 
@@ -172,8 +187,18 @@ def libreoffice(files, out):
             (fonts / f.name).symlink_to(f)
     pdf_dir = out / "lo-pdf"
     pdf_dir.mkdir(parents=True, exist_ok=True)
-    sh([soffice, "--headless", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", "pdf", "--outdir", str(pdf_dir),
-        *map(str, files)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # One file per run with a time limit: a few of Word's building-block
+    # templates send LibreOffice into a loop, and one stuck file must not
+    # stall the rest. A PDF newer than its source is reused.
+    for f in files:
+        pdf = pdf_dir / (f.stem + ".pdf")
+        if pdf.exists() and pdf.stat().st_mtime >= f.stat().st_mtime:
+            continue
+        try:
+            subprocess.run([soffice, "--headless", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", "pdf", "--outdir", str(pdf_dir), str(f)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=LO_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            print(f"LibreOffice timed out on {f.name}; it gets no LibreOffice pages", file=sys.stderr)
     pages = {}
     png_dir = out / "lo-png"
     png_dir.mkdir(exist_ok=True)
@@ -208,7 +233,7 @@ def markie(files, pages, out, shots_dir):
             page_points = h / DPI * 72
         n = max(1, len(pages.get(f.stem, [])))
         height = n * page_points * 96 / 72 * ZOOM + 150
-        screens = 1 + math.ceil(max(0.0, height - VISIBLE_POINTS) / STEP_POINTS) + (1 if n > 1 else 0)
+        screens = min(MAX_SCREENS, 1 + math.ceil(max(0.0, height - VISIBLE_POINTS) / STEP_POINTS) + (1 if n > 1 else 0))
         lines.append(f"{f}\t{f.stem}\t{screens}")
     listing.write_text("\n".join(lines) + "\n")
     env = dict(os.environ, WF_STEP=str(STEP_POINTS))
@@ -326,6 +351,46 @@ def side_by_side(name, lo_pages, sheet, target):
     return canvas
 
 
+def compare(args):
+    before, after = Path(args.before).resolve(), Path(args.after).resolve()
+    out = Path(args.out).resolve() if args.out else after / "compare"
+    out.mkdir(parents=True, exist_ok=True)
+    names = sorted({p.name.rsplit("-s", 1)[0] for p in (after / "markie-shots").glob("*-s*.png")})
+    if args.only:
+        names = [n for n in names if args.only in n]
+    gap, head = 24, 64
+    for name in names:
+        lo_pages = sorted((after / "lo-png").glob(f"{name}-p*.png"), key=lambda p: int(re.search(r"-p-?(\d+)\.png$", p.name).group(1)))
+        lo = [Image.open(p).convert("RGB") for p in lo_pages]
+        sheets = [markie_sheet(before / "markie-shots", name), markie_sheet(after / "markie-shots", name)]
+        width = max([im.width for im in lo] + [s.width for s in sheets if s] + [400])
+        lo_height = sum(im.height for im in lo) + gap * max(0, len(lo) - 1)
+        height = max([lo_height] + [s.height for s in sheets if s])
+        if args.height:
+            height = min(height, args.height)
+        canvas = Image.new("RGB", (width * 3 + gap * 4, head + height + gap), (210, 214, 220))
+        draw = ImageDraw.Draw(canvas)
+        f = label_font(28)
+        labels = ["LibreOffice, with Word's fonts", "Markie before", "Markie after"]
+        for i, label in enumerate(labels):
+            draw.text((gap + i * (width + gap), 18), label, fill=(30, 30, 30), font=f)
+        y = head
+        for im in lo:
+            canvas.paste(im, (gap, y))
+            y += im.height + gap
+        for i, sheet in enumerate(sheets, start=1):
+            x = gap + i * (width + gap)
+            if sheet:
+                canvas.paste(sheet, (x, head))
+            else:
+                draw.text((x, head + 20), "(no Markie shot)", fill=(120, 0, 0), font=f)
+        canvas = canvas.crop((0, 0, canvas.width, head + height + gap))
+        if args.scale != 1:
+            canvas = canvas.resize((round(canvas.width * args.scale), round(canvas.height * args.scale)), Image.LANCZOS)
+        canvas.save(out / f"{name}.png", optimize=True)
+        print(f"wrote {out / (name + '.png')}")
+
+
 def report(out, rows, notes):
     lines = ["# Word fidelity run", "",
              "Left: LibreOffice with Word's own fonts when Word is installed (the stand-in for Word). "
@@ -382,9 +447,18 @@ def main():
     r.add_argument("--only", help="only files whose name contains this")
     r.add_argument("--skip-markie", action="store_true")
     r.add_argument("--markie-shots", help="use screenshots already taken (NAME-sN.png)")
+    c = sub.add_parser("compare")
+    c.add_argument("before")
+    c.add_argument("after")
+    c.add_argument("--out")
+    c.add_argument("--only")
+    c.add_argument("--scale", type=float, default=1.0)
+    c.add_argument("--height", type=int, help="crop to this many pixels of page, before scaling")
     args = parser.parse_args()
     if args.command == "run":
         run(args)
+    elif args.command == "compare":
+        compare(args)
 
 
 if __name__ == "__main__":

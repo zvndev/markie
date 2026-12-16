@@ -13,6 +13,7 @@ mod parts;
 mod review;
 mod structure;
 mod display;
+mod pages;
 
 use crate::error::{OfficeError, Result};
 use crate::model::*;
@@ -30,6 +31,7 @@ pub use edit::{XmlEncoding, decode_docx_xml, encode_docx_xml};
 pub use links::safe_docx_hyperlink_target;
 pub use media::{Bitmap, inspect_docx_bitmap};
 pub use structure::grapheme_boundary;
+pub use pages::format_page_number;
 
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R: &str = DOCX_R;
@@ -775,6 +777,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         })
         .collect();
     join_neighbors(&mut paragraphs, &blocks, &tables);
+    // Sections, headers and footers, for Page view (pages.rs): display only.
+    let pages = pages::read_page_setup(&state, &root, &body_blocks, &resolver);
     let comments = if revisions.problem.is_some() { inspect_docx_comments(&state)?.comments } else { inspect_docx_comments(&project_docx_revision_view(&state, true)?)?.comments };
     let images = shown_docx_images(&state)?;
     let doc = RichDocument {
@@ -783,6 +787,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         original_text: if revisions.problem.is_some() { None } else { Some(paragraphs.iter().map(|p| p.original_text.clone().unwrap_or_default()).collect::<Vec<_>>().join("\n")) },
         revisions: revisions.ranges.iter().map(|r| r.revision.clone()).collect(),
         page_layout: docx_page_layout(&root),
+        pages,
         comments,
         styles: read_docx_styles(&state)?,
         images: images.iter().map(|i| Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type }).collect(),
@@ -967,7 +972,7 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
         }
     }
     if relationships.iter().flat_map(|(_, r)| r).any(|r| !r.external && (r.kind.ends_with("/header") || r.kind.ends_with("/footer"))) {
-        diagnostics.push(Diagnostic::info("unrendered-header-footer", "Headers and footers are preserved unchanged but are not shown, edited or printed here."));
+        diagnostics.push(Diagnostic::info("unrendered-header-footer", "Headers and footers are preserved unchanged and shown in Page view, but are not edited or printed here."));
     }
     // Protection and tracked-revision settings are honored even without ranges.
     for (part, xml_root) in &roots {

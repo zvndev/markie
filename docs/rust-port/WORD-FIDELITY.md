@@ -145,6 +145,31 @@ Three lanes with separate files. Lanes R and Q can start now. Lane P starts when
 
 Waits for all three: a Kirby check against Word's own PDFs of the corpus (see [What we need from Kirby](#what-we-need-from-kirby)), and lane M's merge for lane P.
 
+### Lane P's design: pages on a sheet that draws only what is on screen
+
+Task ENG-9525. Page view draws real pages. Continuous view stays one sheet, as lane M left it.
+
+The problem: where a page breaks depends on the height of every block above it, and lane M's sheet knows most heights only as estimates until it has measured them, 48 blocks a frame.
+
+What the design keeps fixed:
+
+- **Pages have exact positions.** A page is as tall as its paper, so the sheet's height is the sum of its pages and the gaps between them, and every page's top is known without laying anything out. Only which text sits on which page waits on heights.
+- **Pagination is a pure function of the block heights.** `markie-office-view/src/pages.rs` takes each block's height, the places it may break (each line's bottom in a paragraph, each row's bottom in a table), its space before and after, and its keep rules, and returns pages of pieces: a block, the slice of it on that page, its column and its place. It runs again over the whole document whenever a height changes: about 4,000 blocks and 20,000 lines at 500 pages, well under a millisecond.
+- **Word's rules live there.** Widow and orphan control (two lines either side of a break, on unless the file turns it off), keep lines together, keep with next (a chain of them moves as one, when it fits on a page), page break before, explicit page breaks, space before dropped at the top of a page after a natural break, space after allowed to hang past the bottom, and a table's header rows repeated on each page it reaches.
+- **Measuring reports breaks too.** Each drawn or hidden block reports its height and its line or row bottoms (`sheet.rs` `Slot::cuts`). A block not measured yet counts as its estimate with evenly spaced lines.
+- **Only pages near the view are built.** A page within half a screen of the view, and the pages that hold the caret's and the anchor's blocks, are drawn with their pieces; every other page is a spacer as tall as the page. The 48-a-frame hidden measuring stays as lane M built it.
+- **A piece is its block, clipped.** A paragraph or table split across pages is drawn once per page it reaches, each copy clipped to its slice. Inside one column of one page the pieces flow, so a block drawn before it is measured pushes its neighbours down on that page only, never another page. Each copy of a split paragraph keeps its own text layout and clip, so a click finds the copy under the pointer and the caret is drawn in the copy that shows its line.
+- **The view holds still while estimates become heights.** Each frame records where the first piece on screen was drawn. When heights change and pagination runs again, the scroll moves so that block's text stays on the same pixels. Pages above the view may then hold different text, as Word's own page count settles while it paginates in the background; the text on screen does not move. Once every block is measured, pages and page numbers are final and match drawing every block.
+- **Changes that make every height an estimate** (a zoom step, a view switch, a paper change) measure the blocks above the view hidden in that frame, as lane M lays them out in the flow, so the next frame paginates them from real heights.
+- **Sections** come from the engine (`markie-office/src/docx/pages.rs`): each section's page size, margins, columns, start (next page, continuous, odd, even), title page, page number start and format, page borders, and its default, first and even headers and footers, inherited from the section before as Word does. A page takes the geometry of the section it starts in. Columns fill in turn; a continuous section break balances the columns above it.
+- **Headers and footers** are stories the engine reads from their own parts, with page number fields marked. They are drawn display only: they never reach the editor, and their text is not searchable or editable.
+
+Rejected: holding the pages above the view fixed while they are measured. Their text would overflow or fall short of the paper until the user scrolled up, and fixing them then moves the view. Rejected: laying out every block before the first frame. It is what lane M removed: 400 ms at 500 pages.
+
+What lane Q needs to place a page-anchored object: `view_page.rs` `PagePlan::page_of(block)` gives the page a block's first piece is on, and each drawn page has a layer above its text where objects anchored to the page, the margin or the column can be drawn at the page's origin. Lane R's footnotes come to the foot of the page they are referenced on: a piece carries the notes its lines reference, and the page reserves their height.
+
+Print and PDF export (`markie_export::office_pdf`) still lay the document out themselves, unchanged.
+
 ## Fonts
 
 Markie can't ship Microsoft's fonts. Measured on this Mac against Word's own copies, read in place.

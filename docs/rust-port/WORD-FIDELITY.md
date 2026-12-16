@@ -119,26 +119,64 @@ Task ENG-9524: text and fonts, ranks 4, 5, 8 to 12, 15 and 17 below, and two cal
 | R1 | Cambria's stand-in (rank 10) | Cambria | Caladea 1.001, 4.15% narrower on Basic Latin, so Word 2007 to 2010 headings wrapped early | The ChromeOS Caladea 1.002 (Apache-2.0), as wide as Cambria on every Basic Latin letter. `rust/scripts/word-fidelity/build-caladea.py` rebuilds the four files from Google's ChromiumOS mirror, checks the archive's SHA-256 and subsets them as the other fonts are cut. 64 KB, down from 73 KB |
 | R2 | Run colors on white paper | The run's own color | A color under 3:1 contrast with the page was darkened | Light Paper draws the file's own colors, as Word does on its white page (`colors.rs` `ColorRule`). The theme's paper keeps the darkening. Kirby's call |
 | R3 | Character spacing, scale and kerning (rank 11) | `w:spacing` after every character; `w:w` widens or narrows the letters; pairs kerned only where `w:kern` asks, at that size and up | Ignored, and every run kerned | `flow.rs`. Runs Word does not kern are drawn unkerned: each glyph starts where the advances before it end, since CoreText ignores the `kern` feature switch through GPUI (measured: no change). Word 2013's Title now tightens by half a point |
-| R4 | Underline kinds and colors (rank 12) | Double, thick, dotted, dashed, long dash, dot dash, dot dot dash, wavy, double wavy, the heavy kinds, words only, and `w:u`'s own color | One 1 px line in the text color | `flow.rs` draws them a tenth of the size below the baseline and about a sixteenth thick, unbroken across the gaps of a justified line, and not under the spaces a line wraps after |
-| R5 | Outline, shadow, emboss and engrave (rank 12) | Drawn | Plain text | Copies of the letters under them, as LibreOffice draws them: a light gray shadow down and right, hollow letters for outline, black text turned to the paper over a dark copy for emboss and engrave |
+| R4 | Underline kinds and colors (rank 12) | Double, thick, dotted, dashed, long dash, dot dash, dot dot dash, wavy, double wavy, the heavy kinds, words only, and `w:u`'s own color | One 1 px line in the text color | `flow.rs` draws them a tenth of the size below the baseline and about a sixteenth thick, unbroken across the gaps of a justified line, and not under the spaces a line wraps after. Waves are as small as LibreOffice's, about three device pixels tall |
+| R5 | Outline, shadow, emboss and engrave (rank 12) | Drawn | Plain text | Copies of the letters under them, as LibreOffice draws them: a light gray shadow down and right, hollow letters for outline, black text turned to the paper over a dark copy for emboss and engrave. Copies sit one device pixel out at body sizes |
 | R6 | Nested tables (rank 4) | A table inside a cell | Not drawn | The engine lists a cell's paragraphs and tables in order (`TableCell::blocks`); `view_word.rs` draws tables in cells, up to 8 deep |
 | R7 | Footnote and endnote marks (rank 5) | A raised mark in the text; notes at the page foot and the end | Neither drawn | `docx/notes.rs` numbers the marks as Word does: footnotes 1, 2, 3 and endnotes i, ii by default, or the file's format and start, and custom marks. The marks sit in the text, and the notes are drawn at the end of the sheet under Word's short separator rule, footnotes first. Notes at the page foot come with lane P's pages |
 | R8 | Small inline pictures (ranks 8 and 9) | On the text's baseline, with no frame | Above the text, in Electron's picture button with a 1 px border and 10 px margins | A picture in a line is an object in it (`FlowObject`): it stands on the baseline and the line grows to hold it. An anchored picture is still drawn above its paragraph until lane Q places it, now without the frame and margins |
 | R9 | Drop caps (rank 15) | A letter as tall as the first lines, which run beside it | A paragraph of one large letter | The letter's own paragraph draws nothing; the next one draws the letter and moves its first lines in. A letter in the margin leaves the text in place |
-| R10 | Bar tabs and right-to-left paragraphs (rank 17) | A rule at each bar tab; a right-to-left paragraph starts at the right | Bar tabs skipped. Hebrew and Arabic words were garbled: a word's glyphs were split out of order | Bar tabs draw as rules down the paragraph. A right-to-left paragraph starts at the right, mirrors left and right alignment as LibreOffice does, and reads each line from the right. Right-to-left words are shaped whole |
+| R10 | Bar tabs and right-to-left paragraphs (rank 17) | A rule at each bar tab; a right-to-left paragraph starts at the right | Bar tabs skipped. Hebrew and Arabic words were garbled: a word's glyphs were split out of order. A debug build crashed on corpus file 31 | Bar tabs draw as rules down the paragraph. A right-to-left paragraph starts at the right, mirrors left and right alignment as LibreOffice does, and reads each line from the right. Right-to-left words are shaped whole, and each keeps its space on the side toward the next word |
 
 Left, and why:
 
 - **Scale above 100%** spreads the letters apart instead of widening them, and scale below 100% draws the letters smaller, so they are shorter too. GPUI cannot stretch a glyph. Line breaks match Word, since the widths do.
 - **Right-to-left text** is ordered a word at a time: Latin words and numbers inside it keep their order, but this is not the full Unicode bidi algorithm. A caret inside a right-to-left word is placed as if the word ran left to right. A left-to-right paragraph still lays out a Hebrew phrase's words left to right.
+- **A right-to-left word wider than its line**, as in a narrow table cell, runs past the line's end instead of breaking. Cutting it needs the word shaped again in two pieces; GPUI's own cut assumes glyphs in byte order and crashed.
 - **Frames that are not drop caps** (`w:framePr` with a position) draw as normal paragraphs. They are positioned objects, like lane Q's text boxes.
 - **Underline position and thickness** are fixed fractions of the size, not each font's own; Calibri, Times New Roman and Arial all sit within a hundredth of an em of them.
 - **Emboss and engrave colors** follow LibreOffice; Word's own PDFs will say whether Word differs.
+- **A drop cap's letter** is drawn at the size the file gives it. LibreOffice instead grows the letter to fill its lines, so in corpus file 30, which sets a smaller size than that, Markie's letters are shorter than LibreOffice's. Word's own PDFs will say which Word does.
 - **The drop cap's own paragraph** has no place on screen, so a caret moved into it with the arrow keys is not drawn until it moves on.
 
 On the Mac too: the Word view is the same code, so every fix above draws on the Mac as on the iPad. Beyond Word files, one thing changed: right-to-left text in RTF and ODT files is also shaped a word at a time, which fixes the same garbling there.
 
 Electron and Caladea: Electron on `main` loads the same files, `src/assets/fonts/caladea/Caladea-*.woff2`, through `src/lib/fonts/registry.ts` and `bundled-files.generated.ts`. Those pin 1.001's SHA-256 and the OFL license, and this branch has neither them nor `docs/FONTS.md`. When the branches meet, regenerate them and record the Apache-2.0 license and version 1.002 there, and Electron draws Cambria with 1.002 as well. The download's address and SHA-256 are in `src/assets/fonts/caladea/LICENSE.txt` and in the build script.
+
+### Before and after, lane R
+
+Each picture is LibreOffice with Word's fonts on the left, Markie before lane R in the middle and Markie after on the right, drawn on the iPad simulator at 75%. Before is `rust/ipad` with lane M's view speed work. LibreOffice stands in for Word, and differs from it here in two ways: it draws no bar tabs, and it grows a drop cap's letter to fill its lines.
+
+Cambria's stand-in, Caladea 1.002 (R1). The body text now wraps at the same words as LibreOffice's Cambria:
+
+![01a-styles-word2010](word-fidelity/phase2-r/01a-styles-word2010.png)
+
+The file's own colors on Light Paper, with spacing, scale, underlines and effects (R2 to R5). The 40% lighter accent is no longer darkened:
+
+![04-run-looks](word-fidelity/phase2-r/04-run-looks.png)
+
+Character spacing, scale and kerning (R3):
+
+![25-character-spacing](word-fidelity/phase2-r/25-character-spacing.png)
+
+Underline kinds and colors, outline, shadow, emboss and engrave (R4, R5):
+
+![26-underlines-effects](word-fidelity/phase2-r/26-underlines-effects.png)
+
+Tables in table cells (R6):
+
+![27-nested-tables](word-fidelity/phase2-r/27-nested-tables.png)
+
+Footnote and endnote marks, with the notes at the end of the sheet (R7). LibreOffice puts the footnotes at the foot of its page, below this picture:
+
+![28-footnotes-endnotes](word-fidelity/phase2-r/28-footnotes-endnotes.png)
+
+Drop caps (R9). Markie draws the letter at the file's size:
+
+![30-drop-caps](word-fidelity/phase2-r/30-drop-caps.png)
+
+Bar tabs and right-to-left paragraphs (R10). The before app crashed on this file:
+
+![31-bar-tabs-rtl](word-fidelity/phase2-r/31-bar-tabs-rtl.png)
 
 ## Open gaps, ranked
 

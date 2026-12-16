@@ -76,8 +76,11 @@ pub fn run_look(run: &Run, paragraph: &Paragraph) -> RunLook {
     let link = run.hyperlink_id.is_some();
     let display = &run.display;
     let size = style.font_size_points.or(fallback.map(|(size, _)| size)).unwrap_or(DEFAULT_SIZE_POINTS);
+    // A Word file with styles says whether its headings are bold (Word 2013 on draws
+    // them plain); Electron's bold heading is only for a file with no styles.
+    let word_styled = paragraph.display.word_defaults && style.font_size_points.is_some();
     RunLook {
-        bold: style.bold.unwrap_or(fallback.is_some_and(|(_, bold)| bold)),
+        bold: style.bold.unwrap_or(!word_styled && fallback.is_some_and(|(_, bold)| bold)),
         italic: style.italic == Some(true),
         underline: match style.underline.as_deref() {
             Some("none") => false,
@@ -588,5 +591,18 @@ mod tests {
     fn invalid_colors_do_not_reach_the_page() {
         let colored = run(RunStyle { color: Some("auto".into()), ..Default::default() });
         assert_eq!(run_look(&colored, &paragraph(None)).color, None);
+    }
+
+    #[test]
+    fn word_headings_are_bold_only_when_their_style_says_so() {
+        let run = |size: Option<f64>| Run { resolved_style: Some(RunStyle { font_size_points: size, ..Default::default() }), ..run(RunStyle::default()) };
+        let mut p = paragraph(Some("Heading1"));
+        p.display.word_defaults = true;
+        // Word 2013's Heading 1 sets a size and no bold.
+        assert!(!run_look(&run(Some(16.0)), &p).bold);
+        // A Word file with no styles at all keeps the fallback heading look.
+        assert!(run_look(&run(None), &p).bold);
+        p.display.word_defaults = false;
+        assert!(run_look(&run(Some(16.0)), &p).bold);
     }
 }

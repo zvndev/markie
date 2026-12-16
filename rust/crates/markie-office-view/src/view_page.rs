@@ -451,15 +451,25 @@ impl WordView {
 
         let mut reported = vec![false; self.sheet.slots.len()];
         let mut built = 0usize;
-        let mut children: Vec<AnyElement> = Vec::with_capacity(plan.pages.len());
-        for (p, page) in plan.pages.iter().enumerate() {
-            let paper_height = self.page.page_height(page);
-            if !drawn[p] {
-                children.push(div().flex_none().w(px(self.page.papers.get(page.section).map_or(1.0, |x| x.width))).h(px(paper_height)).into_any_element());
+        let mut children: Vec<AnyElement> = Vec::new();
+        let mut p = 0;
+        while p < plan.pages.len() {
+            if drawn[p] {
+                built += plan.pages[p].pieces().count();
+                children.push(self.page_element(p, &plan.pages[p], &plan, &mut reported, colors, window, cx));
+                p += 1;
                 continue;
             }
-            built += page.pieces().count();
-            children.push(self.page_element(p, page, &plan, &mut reported, colors, window, cx));
+            // A run of pages off the view is one spacer, so a frame lays
+            // out a few elements however long the document is.
+            let start = p;
+            let mut width: f32 = 1.0;
+            while p < plan.pages.len() && !drawn[p] {
+                width = width.max(self.page.papers.get(plan.pages[p].section).map_or(1.0, |x| x.width));
+                p += 1;
+            }
+            let bottom = self.page.tops[p - 1] + self.page.page_height(&plan.pages[p - 1]);
+            children.push(div().flex_none().w(px(width)).h(px(bottom - self.page.tops[start])).into_any_element());
         }
         let seen = self.page.seen.clone();
         let sheet_top = canvas(move |bounds, _, _| seen.borrow_mut().sheet = Some(f32::from(bounds.top())), |_, _, _, _| {});
@@ -581,7 +591,9 @@ impl WordView {
                 }
                 // Word's line between columns sits in the middle of the gap, as tall as the region.
                 let line = (c > 0 && separator).then(|| div().absolute().top_0().bottom_0().left(px(-gap / 2.0)).w(px(1.0)).bg(colors.text));
-                let column = v_flex().relative().flex_none().w(px(width)).when(c > 0, |d| d.ml(px(gap))).children(line).children(elements);
+                // A set minimum width: otherwise the row measures each column's
+                // narrowest width, laying out every paragraph unwrapped each frame.
+                let column = v_flex().relative().flex_none().w(px(width)).min_w(px(width)).when(c > 0, |d| d.ml(px(gap))).children(line).children(elements);
                 column_elements.push(column.into_any_element());
             }
             regions.push(h_flex().w_full().map(|d| if separator { d.items_stretch() } else { d.items_start() }).children(column_elements).into_any_element());

@@ -270,6 +270,63 @@ impl StyleResolver {
         nodes
     }
 
+    pub(crate) fn theme(&self) -> &ThemeResolver {
+        &self.themes
+    }
+    pub(crate) fn default_paragraph_id(&self) -> Option<&str> {
+        self.default_paragraph.as_deref()
+    }
+    /// A style's definitions, base first.
+    pub(crate) fn style_chain(&self, kind: &str, id: Option<&str>) -> Vec<&XmlElement> {
+        let defs = self.definitions();
+        self.chain(kind, id).into_iter().map(|i| defs[i]).collect()
+    }
+    /// Paragraph property layers: document defaults, the table style and
+    /// the style chain. A table style's paragraph properties beat the
+    /// default paragraph style but not a named one, as in Word.
+    pub(crate) fn paragraph_layers<'a>(&'a self, id: Option<&str>, table: &[&'a XmlElement]) -> Vec<&'a XmlElement> {
+        let default_style = id.is_none() || id == self.default_paragraph.as_deref();
+        let id = id.map(str::to_string).or_else(|| self.default_paragraph.clone());
+        let defaults = word_child(word_child(self.defaults(), "pPrDefault"), "pPr");
+        let styles = self.style_chain("paragraph", id.as_deref()).into_iter().filter_map(|d| word_child(Some(d), "pPr"));
+        if default_style { defaults.into_iter().chain(styles).chain(table.iter().copied()).collect() } else { defaults.into_iter().chain(table.iter().copied()).chain(styles).collect() }
+    }
+    /// Run property layers by source: document defaults, the paragraph
+    /// style chain and the character style chain.
+    pub(crate) fn run_layers(&self, paragraph_id: Option<&str>, character_id: Option<&str>) -> (Option<&XmlElement>, Vec<&XmlElement>, Vec<&XmlElement>) {
+        let paragraph_id = paragraph_id.map(str::to_string).or_else(|| self.default_paragraph.clone());
+        let character_id = character_id.map(str::to_string).or_else(|| self.default_character.clone());
+        fn rpr(chain: Vec<&XmlElement>) -> Vec<&XmlElement> {
+            chain.into_iter().filter_map(|d| word_child(Some(d), "rPr")).collect()
+        }
+        (
+            word_child(word_child(self.defaults(), "rPrDefault"), "rPr"),
+            rpr(self.style_chain("paragraph", paragraph_id.as_deref())),
+            rpr(self.style_chain("character", character_id.as_deref())),
+        )
+    }
+    /// Paragraph spacing with a table style's paragraph properties layered in.
+    pub(crate) fn paragraph_in_table(&self, id: Option<&str>, table: &[&XmlElement]) -> ParagraphFormat {
+        let mut result = self.paragraph(id);
+        let default_style = id.is_none() || id == self.default_paragraph.as_deref();
+        if !default_style {
+            // A named paragraph style still wins over the table style.
+            let mut table_first = read_paragraph_style(word_child(word_child(self.defaults(), "pPrDefault"), "pPr"));
+            for t in table {
+                assign_paragraph(&mut table_first, &read_paragraph_style(Some(t)));
+            }
+            let defs = self.definitions();
+            for index in self.chain("paragraph", id) {
+                assign_paragraph(&mut table_first, &read_paragraph_style(word_child(Some(defs[index]), "pPr")));
+            }
+            return table_first;
+        }
+        for t in table {
+            assign_paragraph(&mut result, &read_paragraph_style(Some(t)));
+        }
+        result
+    }
+
     pub(crate) fn paragraph(&self, id: Option<&str>) -> ParagraphFormat {
         let base = read_paragraph_style(word_child(word_child(self.defaults(), "pPrDefault"), "pPr"));
         let mut result = base;
@@ -281,7 +338,15 @@ impl StyleResolver {
         result
     }
 
+    #[cfg(test)]
     pub(crate) fn run(&self, paragraph_id: Option<&str>, character_id: Option<&str>, direct: &RunStyle, direct_props: Option<&XmlElement>, text: &str) -> RunStyle {
+        self.run_with(&[], paragraph_id, character_id, direct, direct_props, text)
+    }
+
+    /// `table` is the run properties a table style gives this cell, whole
+    /// table first: they sit between the document defaults and the
+    /// paragraph style, as Word layers them.
+    pub(crate) fn run_with(&self, table: &[&XmlElement], paragraph_id: Option<&str>, character_id: Option<&str>, direct: &RunStyle, direct_props: Option<&XmlElement>, text: &str) -> RunStyle {
         let default_props = word_child(word_child(self.defaults(), "rPrDefault"), "rPr");
         let mut result = read_docx_run_style(default_props);
         let mut layers: Vec<Option<&XmlElement>> = vec![default_props];
@@ -289,8 +354,8 @@ impl StyleResolver {
         let paragraph_id = paragraph_id.map(str::to_string).or_else(|| self.default_paragraph.clone());
         let character_id = character_id.map(str::to_string).or_else(|| self.default_character.clone());
         let chain: Vec<usize> = self.chain("paragraph", paragraph_id.as_deref()).into_iter().chain(self.chain("character", character_id.as_deref())).collect();
-        for index in chain {
-            let props = word_child(Some(defs[index]), "rPr");
+        let styles = chain.into_iter().map(|index| word_child(Some(defs[index]), "rPr"));
+        for props in table.iter().map(|t| Some(*t)).chain(styles) {
             let style = read_docx_run_style(props);
             layers.push(props);
             // Bold/italic toggle in named styles, but are absolute in direct formatting.
@@ -541,6 +606,20 @@ fn transform_color(rgb: &str, tint: Option<&str>, shade: Option<&str>) -> Option
     Some(channels.iter().map(|c| format!("{:02x}", crate::model::js_round((c + m).clamp(0.0, 1.0) * 255.0) as u8)).collect())
 }
 
+/// `w:themeFontLang/@w:val` names the language of Latin text. Word draws Latin
+/// text in the theme's `a:latin` face when that language is written in the
+/// Latin script, which is what nearly every Word file declares (`en-US`).
+/// Vietnamese picks the theme's `Viet` face instead, and a non-Latin language
+/// here is unusual enough that it stays unresolved rather than guessed.
+fn latin_script_language(tag: &str) -> bool {
+    const LATIN: &[&str] = &[
+        "af", "ca", "cs", "cy", "da", "de", "en", "es", "et", "eu", "fi", "fil", "fo", "fr", "fy", "ga", "gd", "gl", "hr", "hu", "id", "is", "it", "lb",
+        "lt", "lv", "ms", "mt", "nb", "nl", "nn", "no", "pl", "pt", "rm", "ro", "sk", "sl", "sq", "sv", "sw", "tr", "zu",
+    ];
+    let primary = tag.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    LATIN.contains(&primary.as_str())
+}
+
 #[derive(Clone, Debug, Default)]
 struct FontAuthority {
     literal: Option<String>,
@@ -554,6 +633,8 @@ pub(crate) struct ThemeRun {
 }
 
 pub(crate) struct ThemeResolver {
+    /// `w:defaultTabStop` in points (half an inch when unset).
+    default_tab_points: f64,
     latin_theme_known: bool,
     latin_fonts: HashMap<&'static str, Option<String>>,
     mapped_colors: HashMap<&'static str, Option<String>>,
@@ -569,7 +650,8 @@ impl ThemeResolver {
         let mappings: Vec<&XmlElement> = settings.as_ref().map_or(vec![], |s| s.children.iter().filter(|n| is_word(n, "clrSchemeMapping")).collect());
         let languages: Vec<&XmlElement> = settings.as_ref().map_or(vec![], |s| s.children.iter().filter(|n| is_word(n, "themeFontLang")).collect());
         let settings_known = settings_absent || settings.is_some();
-        let latin_theme_known = settings_known && languages.len() <= 1 && val(languages.first().copied()).is_none();
+        let language = val(languages.first().copied());
+        let latin_theme_known = settings_known && languages.len() <= 1 && language.is_none_or(latin_script_language);
         let mut latin_fonts = HashMap::new();
         for kind in ["major", "minor"] {
             let family = drawing_child(fonts, &format!("{kind}Font"));
@@ -604,7 +686,25 @@ impl ThemeResolver {
             let value = if settings_known && mappings.len() <= 1 { slot.and_then(|s| palette.get(s).cloned().flatten()) } else { None };
             mapped_colors.insert(*token, value);
         }
-        ThemeResolver { latin_theme_known, latin_fonts, mapped_colors }
+        let default_tab_points = settings
+            .as_ref()
+            .and_then(|s| s.children.iter().find(|n| is_word(n, "defaultTabStop")))
+            .and_then(|n| val(Some(n)))
+            .and_then(super::display::twips_points)
+            .filter(|p| *p >= 1.0 && *p <= 1584.0)
+            .unwrap_or(36.0);
+        ThemeResolver { default_tab_points, latin_theme_known, latin_fonts, mapped_colors }
+    }
+
+    /// Word's stop interval for tabs past the last custom stop.
+    pub(crate) fn default_tab_points(&self) -> f64 {
+        self.default_tab_points
+    }
+
+    /// A scheme color by its WordprocessingML token (`accent1`, `text1`), tinted or shaded.
+    pub(crate) fn scheme_color(&self, token: &str, tint: Option<&str>, shade: Option<&str>) -> Option<String> {
+        let rgb = self.mapped_colors.get(token).cloned().flatten()?;
+        transform_color(&rgb, tint, shade)
     }
 
     fn color(&self, node: &XmlElement) -> Option<String> {

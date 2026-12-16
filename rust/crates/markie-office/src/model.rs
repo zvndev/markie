@@ -69,6 +69,171 @@ pub struct RunPageBreak {
     pub offset: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Superscript,
+    Subscript,
+}
+
+/// How Word draws a run beyond the properties Markie edits (DOCX only).
+/// Display only: it is never written back, so a file still saves its
+/// original bytes unless the user edits it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunDisplay {
+    pub strike: bool,
+    pub double_strike: bool,
+    /// Highlighter, or run shading when there is no highlight: six hex digits.
+    pub background: Option<String>,
+    pub vertical: Option<VerticalAlign>,
+    /// `w:position`: text raised (positive) or lowered, in points.
+    pub raise_points: f64,
+    pub caps: bool,
+    pub small_caps: bool,
+    /// `w:vanish`: Word does not draw it.
+    pub hidden: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderStyle {
+    Single,
+    Double,
+    Dotted,
+    Dashed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Border {
+    pub style: BorderStyle,
+    pub width_points: f64,
+    /// Gap between the border and the text.
+    pub space_points: f64,
+    /// Six hex digits; `None` is automatic (the text color).
+    pub color: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Borders {
+    pub top: Option<Border>,
+    pub left: Option<Border>,
+    pub bottom: Option<Border>,
+    pub right: Option<Border>,
+    /// Between paragraphs that share a border group, or inside a table.
+    pub between: Option<Border>,
+    pub vertical: Option<Border>,
+}
+
+impl Borders {
+    pub fn is_empty(&self) -> bool {
+        *self == Borders::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Indent {
+    pub left_points: f64,
+    pub right_points: f64,
+    /// Positive for a first-line indent, negative for a hanging one.
+    pub first_line_points: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineRule {
+    Exact(f64),
+    AtLeast(f64),
+}
+
+/// Where text after a tab lines up against its stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAlign {
+    Left,
+    Center,
+    Right,
+    /// The first decimal point sits on the stop.
+    Decimal,
+}
+
+/// The characters Word repeats across a tab's space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabLeader {
+    Dot,
+    Hyphen,
+    Underscore,
+    Heavy,
+    MiddleDot,
+}
+
+/// A custom tab stop, measured from the left edge of the text column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabStop {
+    pub position_points: f64,
+    pub align: TabAlign,
+    pub leader: Option<TabLeader>,
+}
+
+/// A list marker as Word draws it: the level's own text and number format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListMarker {
+    pub text: String,
+    pub font_family: Option<String>,
+    pub bold: Option<bool>,
+    pub color: Option<String>,
+    pub size_points: Option<f64>,
+}
+
+/// How Word draws a paragraph beyond the properties Markie edits (DOCX
+/// only). Display only, like `RunDisplay`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParagraphDisplay {
+    /// `None` when no layer sets an indent: lists then keep the page view's own.
+    pub indent: Option<Indent>,
+    pub borders: Borders,
+    /// Fill behind the paragraph, six hex digits.
+    pub shading: Option<String>,
+    /// Exact and minimum line heights; `auto` stays in `line_spacing_multiple`.
+    pub line: Option<LineRule>,
+    /// Space between paragraphs of one style is dropped.
+    pub contextual_spacing: bool,
+    pub page_break_before: bool,
+    pub marker: Option<ListMarker>,
+    /// Contextual spacing drops the space shared with a same-style neighbor.
+    pub drop_before: bool,
+    pub drop_after: bool,
+    /// Neighbors with the same borders and shading share one box.
+    pub joins_previous: bool,
+    pub joins_next: bool,
+    /// Word's own defaults apply where nothing is set: single lines and no
+    /// space after, rather than the page view's 1.4 lines and 8 pt.
+    pub word_defaults: bool,
+    /// Custom tab stops, left to right, after style and direct layers merge.
+    pub tabs: Vec<TabStop>,
+    /// The document's default stop interval (`w:defaultTabStop`); 0 when the
+    /// file is not a Word file.
+    pub default_tab_points: f64,
+}
+
+/// How Word draws a table cell (DOCX only). Display only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CellDisplay {
+    pub borders: Borders,
+    pub shading: Option<String>,
+    /// Grid columns this cell spans (`w:gridSpan`).
+    pub span: u32,
+    /// Continues the cell above (`w:vMerge` without `restart`).
+    pub merged_up: bool,
+    pub vertical_align: Option<String>,
+}
+
+/// How Word draws a table (DOCX only). Display only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableDisplay {
+    /// `w:tblGrid` column widths.
+    pub grid_points: Vec<f64>,
+    pub alignment: Option<String>,
+    pub indent_points: f64,
+    /// Cell margins: top, left, bottom, right.
+    pub cell_margins_points: [f64; 4],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     /// Session identity, preserved across edits; reopening starts a new session.
@@ -82,6 +247,8 @@ pub struct Run {
     pub hyperlink_id: Option<String>,
     pub target: Option<String>,
     pub page_breaks: Vec<RunPageBreak>,
+    /// Display-only looks (DOCX).
+    pub display: RunDisplay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +274,8 @@ pub struct Paragraph {
     pub original_text: Option<String>,
     pub original_runs: Option<Vec<Run>>,
     pub revision_ids: Vec<String>,
+    /// Display-only looks (DOCX).
+    pub display: ParagraphDisplay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,19 +305,23 @@ pub const DEFAULT_PAGE_LAYOUT: PageLayout = PageLayout {
     margin_left_points: 72.0,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableCell {
     /// Ids into `RichDocument::paragraphs`.
     pub paragraph_ids: Vec<String>,
+    /// Display-only looks (DOCX).
+    pub display: CellDisplay,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableRow {
     pub cells: Vec<TableCell>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Table {
     pub id: String,
     pub rows: Vec<TableRow>,
+    /// Display-only looks (DOCX).
+    pub display: TableDisplay,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

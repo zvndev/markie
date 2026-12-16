@@ -151,6 +151,7 @@ fn run(id: String, value: &str, style: &RunStyle, can_edit: bool) -> Result<Run>
         hyperlink_id: None,
         target: None,
         page_breaks: vec![],
+        display: RunDisplay::default(),
     })
 }
 
@@ -209,11 +210,11 @@ fn layout_blocks(paragraphs: &[Paragraph], input: Option<&Vec<BlockInput>>, can_
                         for index in cell {
                             ids.push(take(*index)?);
                         }
-                        cells.push(TableCell { paragraph_ids: ids });
+                        cells.push(TableCell { paragraph_ids: ids, ..Default::default() });
                     }
                     table_rows.push(TableRow { cells });
                 }
-                tables.push(Table { id: id.clone(), rows: table_rows });
+                tables.push(Table { id: id.clone(), rows: table_rows, ..Default::default() });
                 blocks.push(Block::Table(id));
             }
         }

@@ -881,6 +881,51 @@ async fn doc_bench(handle: AnyWindowHandle, workspace: &Entity<Workspace>, execu
     eprintln!("markie-doc-bench mode {mode} bytes {}", len(cx));
     eprintln!("markie-doc-bench reopen_first_frame_ms {open_ms:.2}");
     eprintln!("markie-doc-bench reopen_editable_ms {editable_ms:.2} typed_landed {starts_x}");
+    // In View: ⌘A in the rich editor, from the keystroke to the end of the
+    // frame showing it, then 30 frames scrolled with everything selected,
+    // after the same 30 with nothing selected. Each frame read the whole
+    // selection's marks for the toolbar, about 280 ms at 900 KB in a debug
+    // build, until `Editor::toolbar` read them in place.
+    let select_all = cx
+        .update_window(handle, |_, window, cx| {
+            if workspace.read(cx).mode != super::Mode::View {
+                return None;
+            }
+            let rich = workspace.read(cx).rich.clone();
+            rich.read(cx).focus_handle().clone().focus(window, cx);
+            frame(window, cx);
+            let scrolled = |window: &mut Window, cx: &mut App| -> Vec<f64> {
+                let frames = (1..=30)
+                    .map(|i| {
+                        let t = Instant::now();
+                        rich.update(cx, |r, cx| r.set_scroll_y(i as f32 * 120., cx));
+                        frame(window, cx);
+                        ms(t)
+                    })
+                    .collect();
+                rich.update(cx, |r, cx| r.set_scroll_y(0., cx));
+                frame(window, cx);
+                frames
+            };
+            // The same frames with nothing selected, to compare.
+            let plain = scrolled(window, cx);
+            let t = Instant::now();
+            window.dispatch_keystroke(key("cmd-a"), cx);
+            frame(window, cx);
+            let select = ms(t);
+            let selected = rich.read(cx).editor.has_selection();
+            let held = scrolled(window, cx);
+            window.dispatch_keystroke(key("left"), cx);
+            frame(window, cx);
+            Some((select, selected, plain, held))
+        })
+        .ok()
+        .flatten();
+    if let Some((select, selected, plain, held)) = select_all {
+        eprintln!("markie-doc-bench select_all_ms {select:.2} selected {selected}");
+        spread("rich_scroll_frame_ms", &plain);
+        spread("select_all_scroll_frame_ms", &held);
+    }
     // Typing: 30 characters at the start, then 30 at the end, one frame each.
     let typing = |at_end: bool, cx: &mut AsyncApp| {
         let before = len(cx);

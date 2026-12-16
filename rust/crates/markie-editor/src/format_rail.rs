@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{PromptKind, RichView};
-use markie_rich::editor::{BlockStyle, Editor, ListKind, MarkKind};
+use markie_rich::editor::{BlockStyle, Editor, ListKind, MarkKind, Toolbar};
 
 /// What a rail button shows.
 #[derive(Clone, Copy)]
@@ -86,7 +86,13 @@ pub(crate) const ADVANCED: [(RailKey, &str, Face); 4] = [
 
 /// `railActiveStates`, read from the editor's toolbar state.
 pub(crate) fn is_active(e: &Editor, key: RailKey) -> bool {
-    let t = e.toolbar();
+    is_active_in(&e.toolbar(), key)
+}
+
+/// The same, from a toolbar state read once for the whole rail: the rail
+/// draws every frame, and a selection over a large document makes each
+/// reading cost a pass over it.
+fn is_active_in(t: &Toolbar, key: RailKey) -> bool {
     match key {
         RailKey::H1 => t.style == Some(BlockStyle::Heading(1)),
         RailKey::H2 => t.style == Some(BlockStyle::Heading(2)),
@@ -212,8 +218,9 @@ impl RichView {
         // `secondary` is surface-2, a step lighter in dark and darker in light.
         let (surface, border) = (theme.muted, theme.border);
         let mut col = div().id("format-rail-col").size_full().flex().flex_col().items_center().py(px(8.)).gap(px(2.)).overflow_y_scroll();
+        let state = self.editor.toolbar();
         for (key, title, face) in COMMON {
-            let active = is_active(&self.editor, key);
+            let active = is_active_in(&state, key);
             col = col.child(self.rail_button(key, title, face, active, cx));
         }
         col = col.child(div().flex_1());

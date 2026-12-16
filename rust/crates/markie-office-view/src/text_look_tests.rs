@@ -156,7 +156,7 @@ fn inline_pictures_shrink_to_their_line_and_wrap() {
         let edge = bounds(&window, &id).unwrap().right() + px(0.5);
         let rects = window.read(|v, _| {
             let len = v.editor.paragraph(&id).unwrap().text.len();
-            v.painted.borrow().get(&id).unwrap().layout.selection_rects(0..len)
+            v.painted.borrow().get(&id).unwrap().layout().selection_rects(0..len)
         });
         assert!(!rects.is_empty() && rects.iter().all(|r| r.right() <= edge), "{id}: {rects:?} within {edge:?}");
     }
@@ -236,7 +236,7 @@ fn a_drop_cap_is_drawn_beside_the_first_lines_of_the_next_paragraph() {
     let (at, _) = caret.expect("the caret in the letter's paragraph is drawn");
     assert!(letter.contains(&point(at.x - px(1.), at.y + px(1.))), "the caret {at:?} is at the letter {letter:?}");
     // iOS draws a selection and its handles from these rectangles.
-    let rects = window.read(|v, _| v.painted.borrow().get(&cap).unwrap().layout.selection_rects(0..1));
+    let rects = window.read(|v, _| v.painted.borrow().get(&cap).unwrap().layout().selection_rects(0..1));
     assert!(rects.len() == 1 && letter.contains(&rects[0].center()), "the letter's selection {rects:?} is on the letter {letter:?}");
     // A letter in the margin leaves the text where it is.
     let margin = paragraph(&window, "ost of the notes");

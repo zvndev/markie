@@ -183,6 +183,19 @@ impl Painted {
     pub(crate) fn layout(&self) -> &FlowLayout {
         &self.copies[0].0
     }
+
+    /// The boxes a byte range's selection fills, in each copy, clipped to
+    /// the part of it on screen: iOS draws its handles and menu by them.
+    fn selection_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        self.visible()
+            .flat_map(|(layout, shown)| {
+                layout.selection_rects(range.clone()).into_iter().filter_map(move |rect| {
+                    let rect = rect.intersect(&shown);
+                    (rect.size.height > px(0.)).then_some(rect)
+                })
+            })
+            .collect()
+    }
 }
 
 /// How far a point is from a box, vertically first.
@@ -3190,7 +3203,7 @@ impl EntityInputHandler for WordView {
         return self.ios_selection_rects(range);
         let Some(painted) = self.focus_painted() else { return Vec::new() };
         let display = self.focus_display();
-        painted.layout.selection_rects(text::utf16_range_to_utf8(&display, range))
+        painted.selection_rects(text::utf16_range_to_utf8(&display, range))
     }
 
     /// iOS sets the selection inside the focus paragraph: a long press, a

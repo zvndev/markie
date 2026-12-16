@@ -141,6 +141,27 @@ pub fn install_panic_hook() {
 
 // ── Reveal Crash Log ──
 
+/// Help › Reveal Crash Log and, on the Mac, Reveal Native Crash Report,
+/// shown over `window`.
+pub fn bind_reveal_actions(window: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::App) {
+    on_reveal::<RevealCrashLog>(window, reveal_crash_log, cx);
+    #[cfg(target_os = "macos")]
+    on_reveal::<RevealNativeCrashReport>(window, reveal_native_crash_report, cx);
+}
+
+/// Run `reveal` over `window` when `A` is dispatched. A menu click or a key
+/// reaches an app-level action through the active window, and GPUI runs the
+/// handler while that window is being updated, so updating it from the
+/// handler fails and nothing happens (iPad lane J found it; the Mac did the
+/// same). The update waits for the dispatch to end.
+fn on_reveal<A: gpui_kit::Action>(window: gpui_kit::AnyWindowHandle, reveal: fn(&mut gpui_kit::Window, &mut gpui_kit::App), cx: &mut gpui_kit::App) {
+    cx.on_action(move |_: &A, cx| {
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| reveal(window, cx));
+        });
+    });
+}
+
 /// `revealCrashLog`: an empty-state dialog when nothing was ever logged,
 /// otherwise the file selected in Finder.
 pub fn reveal_crash_log(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
@@ -261,5 +282,49 @@ pub fn trace_input(message: impl FnOnce() -> String) {
     if *ON.get_or_init(|| std::env::var("MARKIE_RS_DEBUG_INPUT").is_ok_and(|v| v == "1")) {
         let t = START.get_or_init(std::time::Instant::now).elapsed();
         eprintln!("markie-rs input {:>9.3}s {}", t.as_secs_f64(), message());
+    }
+}
+
+/// Help › Reveal Crash Log, dispatched through a window as a menu click or
+/// a key is, reaches its reveal. Only a stand-in reveal runs: no Finder,
+/// no prompt, no window on screen (GPUI's test windows are headless).
+#[cfg(test)]
+mod reveal_tests {
+    use super::{RevealCrashLog, RevealNativeCrashReport, on_reveal};
+    use gpui_kit::{App, Context, IntoElement, Render, Window, div};
+    use gpui_scene::TestAppContext;
+    use std::cell::Cell;
+
+    struct Blank;
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    thread_local! {
+        static REVEALED: Cell<usize> = const { Cell::new(0) };
+        static DIRECT_UPDATE_FAILED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    #[gpui_scene::test]
+    fn reveal_runs_after_a_window_dispatch(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Blank);
+        let any = window.into();
+        cx.update(|cx| {
+            on_reveal::<RevealCrashLog>(any, |_, _| REVEALED.with(|r| r.set(r.get() + 1)), cx);
+            // What the handler did before: update the window straight away.
+            cx.on_action(move |_: &RevealNativeCrashReport, cx: &mut App| {
+                let failed = any.update(cx, |_, _, _| ()).is_err();
+                DIRECT_UPDATE_FAILED.with(|f| f.set(Some(failed)));
+            });
+        });
+        cx.dispatch_action(any, RevealCrashLog);
+        cx.run_until_parked();
+        assert_eq!(REVEALED.with(Cell::get), 1, "the reveal ran once, after the dispatch");
+        // Why it waits: inside the dispatch the window is lent out, so a
+        // direct update fails and the reveal never ran.
+        cx.dispatch_action(any, RevealNativeCrashReport);
+        assert_eq!(DIRECT_UPDATE_FAILED.with(Cell::get), Some(true), "a direct update inside the dispatch fails");
     }
 }

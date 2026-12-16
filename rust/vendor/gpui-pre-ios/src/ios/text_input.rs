@@ -300,6 +300,8 @@ define_class!(
         fn insert_text(&self, text: &NSString) {
             let text = text.to_string();
             let started = std::time::Instant::now();
+            // Markie patch (ENG-9513): a tap still held by UIKit lands first.
+            self.ivars().window.with_window(IosWindowState::release_lifted_tap);
             // Markie patch (lane H): Return and Tab from the on-screen
             // keyboard are those keys (window.rs `type_key`), and type nothing,
             // as on the Mac; unless an input method is composing, or the text
@@ -313,6 +315,7 @@ define_class!(
         }
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {
+            self.ivars().window.with_window(IosWindowState::release_lifted_tap);
             // Markie patch (lane H): the on-screen Delete is the Backspace key
             // first, as on the Mac, so the editors' Backspace bindings run
             // (list and quote markup, cells). What GPUI leaves is deleted here.
@@ -437,6 +440,7 @@ define_class!(
         }
         #[unsafe(method(setMarkedText:selectedRange:))]
         fn set_marked_text(&self, text: Option<&NSString>, selection: NSRange) {
+            self.ivars().window.with_window(IosWindowState::release_lifted_tap);
             let text = text.map(|text| text.to_string()).unwrap_or_default();
             let selection = checked_range(selection.location, selection.length, text.encode_utf16().count());
             self.edit(|handler| handler.replace_and_mark_text_in_range(None, &text, selection));

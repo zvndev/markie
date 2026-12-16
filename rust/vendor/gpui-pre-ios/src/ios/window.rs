@@ -433,6 +433,11 @@ pub(crate) struct IosWindowState {
     touch_start_text: RefCell<Option<text_selection::TextHit>>,
     /// A touch that began on the selection or a handle: UIKit's, not GPUI's.
     uikit_touch: Cell<Option<TouchId>>,
+    /// Markie patch (ENG-9513): the touch GPUI has, until its end reaches
+    /// the view, and the one whose end went to GPUI early for a key
+    /// (`release_lifted_tap`), so its late end is dropped.
+    gpui_touch_object: RefCell<Option<Retained<UITouch>>>,
+    released_tap: Cell<Option<TouchId>>,
     /// Markie patch (lane G): the touch GPUI has (when and where it began),
     /// where and when GPUI's last tap ended, and whether the current touch
     /// continues it into a double or triple tap.
@@ -678,6 +683,8 @@ impl IosWindow {
             loupe: Cell::new(None),
             touch_start_text: RefCell::new(None),
             uikit_touch: Cell::new(None),
+            gpui_touch_object: RefCell::new(None),
+            released_tap: Cell::new(None),
             gpui_touch: Cell::new(None),
             last_gpui_tap: Cell::new(None),
             multi_tap: Cell::new(false),
@@ -846,7 +853,41 @@ impl IosWindowState {
         // GPUI timestamps delivery itself. Replaying UIKit's historical coalesced
         // samples here would make them appear simultaneous and distort fling velocity.
         let id = touch_id(touch);
+        // Markie patch (ENG-9513): this touch's end already went to GPUI
+        // (`release_lifted_tap`). A touch that begins is a new one at the
+        // same address, so it goes through.
+        if self.released_tap.get() == Some(id) {
+            match touch.phase() {
+                objc2_ui_kit::UITouchPhase::Began => self.released_tap.set(None),
+                objc2_ui_kit::UITouchPhase::Ended | objc2_ui_kit::UITouchPhase::Cancelled => {
+                    self.released_tap.set(None);
+                    return;
+                }
+                _ => return,
+            }
+        }
         self.handle_touch_sample(touch, id);
+    }
+
+    /// Markie patch (ENG-9513): hands GPUI the end of its tap before a typed
+    /// key, if the finger has lifted but UIKit still holds the end back.
+    /// UIKit's text gestures keep a lifted finger from the view while they
+    /// may still recognize (`delaysTouchesEnded`), up to about 0.3 s, and
+    /// GPUI makes its tap, and moves the caret, only on that end. A key typed
+    /// in the wait went to the old caret: the first letter landed where the
+    /// caret had been and the rest where the tap was. The hold itself stays,
+    /// so a double tap still reaches GPUI as one burst and counts as one.
+    pub(super) fn release_lifted_tap(&self) {
+        let Some(touch) = self.gpui_touch_object.borrow().clone() else {
+            return;
+        };
+        if touch.phase() != objc2_ui_kit::UITouchPhase::Ended {
+            return;
+        }
+        let id = touch_id(&touch);
+        super::trace::trace!("tap at {:?} released for a key", touch.locationInView(Some(&self.view)));
+        self.handle_touch_sample(&touch, id);
+        self.released_tap.set(Some(id));
     }
 
     fn handle_touch_sample(&self, touch: &UITouch, id: TouchId) {
@@ -894,6 +935,15 @@ impl IosWindowState {
             return;
         }
         self.track_gpui_tap(id, &event);
+        match event.phase {
+            TouchPhase::Started => {
+                *self.gpui_touch_object.borrow_mut() = Some(objc2::Message::retain(touch));
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.gpui_touch_object.borrow_mut().take();
+            }
+            _ => {}
+        }
         self.input_callback
             .with(|callback| callback(PlatformInput::Touch(event)));
     }
@@ -1740,6 +1790,9 @@ pub(super) fn presses_for_uikit(
 ) -> Option<Retained<NSSet<UIPress>>> {
     let window = window.0.borrow().upgrade();
     let main_thread = main_thread_marker()?;
+    if let (Some(window), PressPhase::Began) = (&window, &phase) {
+        window.release_lifted_tap();
+    }
     let mut passed = Vec::new();
     for press in presses.iter() {
         let pass = match (&window, press.key(main_thread)) {

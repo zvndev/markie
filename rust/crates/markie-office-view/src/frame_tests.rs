@@ -220,12 +220,32 @@ fn zoom_cost() {
     });
     draw(&mut app, &window);
     draw(&mut app, &window);
+    // The test app draws a frame of its own when an update notifies the
+    // view, which `draw` does not time: a change is timed by the clock from
+    // before the update to after the first frame `draw` runs, with the most
+    // blocks any frame on the way laid out.
+    let total = window.read(|v, _| v.sheet.slots.len());
+    let change = |app: &mut TestApp, window: &mut TestAppWindow<WordView>, f: &mut dyn FnMut(&mut WordView, &mut Window, &mut Context<WordView>)| {
+        let start = Instant::now();
+        window.update(|v, window, cx| {
+            v.most_drawn = 0;
+            f(v, window, cx);
+        });
+        let update = start.elapsed();
+        let own = draw(app, window);
+        let first = ms(start.elapsed());
+        let laid = window.read(|v, _| v.most_drawn);
+        let next = ms(draw(app, window));
+        let third = ms(draw(app, window));
+        format!(
+            "first frame {first:.1} ms ({laid} of {total} blocks laid out; the update {:.1} ms, draw's own frame {:.1} ms), then {next:.1} ms, {third:.1} ms",
+            ms(update),
+            ms(own)
+        )
+    };
     for zoom in [1.25, 1.0, 1.25, 0.9, 1.0] {
-        window.update(|view, _, _| view.set_zoom(zoom));
-        let first = ms(draw(&mut app, &window));
-        let next = ms(draw(&mut app, &window));
-        let third = ms(draw(&mut app, &window));
-        println!("zoom {zoom}: first frame {first:.1} ms, then {next:.1} ms, {third:.1} ms");
+        let line = change(&mut app, &mut window, &mut |view, _, _| view.set_zoom(zoom));
+        println!("zoom {zoom}: {line}");
     }
     // Changes whose estimates are not scaled heights lay out every block
     // for one frame, wherever the view is: a mode switch, and in a column
@@ -239,14 +259,11 @@ fn zoom_cost() {
             draw(&mut app, &window);
         }
         for mode in [ViewMode::Continuous, ViewMode::Page] {
-            window.update(|v, _, cx| {
+            let line = change(&mut app, &mut window, &mut |v, _, cx| {
                 v.mode = mode;
                 cx.notify();
             });
-            let first = ms(draw(&mut app, &window));
-            let next = ms(draw(&mut app, &window));
-            let third = ms(draw(&mut app, &window));
-            println!("{label}, switch to {mode:?}: first frame {first:.1} ms, then {next:.1} ms, {third:.1} ms");
+            println!("{label}, switch to {mode:?}: {line}");
         }
     }
     window.update(|v, _, cx| {
@@ -258,13 +275,11 @@ fn zoom_cost() {
     }
     // 1180 px less the tool panel leaves the column narrower than 960 px.
     for open in [true, false] {
-        window.update(|v, window, cx| {
+        let line = change(&mut app, &mut window, &mut |v, window, cx| {
             if open { v.open_tool(crate::editor::Tool::Find, window, cx) } else { v.tool = None }
             cx.notify();
         });
-        let first = ms(draw(&mut app, &window));
-        let next = ms(draw(&mut app, &window));
-        println!("at the start, continuous, tool panel {}: first frame {first:.1} ms, then {next:.1} ms", if open { "opened" } else { "closed" });
+        println!("at the start, continuous, tool panel {}: {line}", if open { "opened" } else { "closed" });
     }
 }
 

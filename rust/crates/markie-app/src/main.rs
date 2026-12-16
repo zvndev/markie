@@ -443,21 +443,7 @@ fn main() {
             // iPad simulator tests: launch probes (ios/probe.rs). Debug builds only.
             #[cfg(target_os = "ios")]
             ios::probe::run(window_handle.into(), cx);
-            cx.on_action(move |_: &logs::RevealCrashLog, cx| {
-                // iPad: GPUI runs this while the window is being updated (it
-                // dispatches through the active window), so the update must
-                // wait for that to end or it does nothing.
-                #[cfg(target_os = "ios")]
-                cx.defer(move |cx| {
-                    let _ = window_handle.update(cx, |_, window, cx| logs::reveal_crash_log(window, cx));
-                });
-                #[cfg(not(target_os = "ios"))]
-                let _ = window_handle.update(cx, |_, window, cx| logs::reveal_crash_log(window, cx));
-            });
-            #[cfg(target_os = "macos")]
-            cx.on_action(move |_: &logs::RevealNativeCrashReport, cx| {
-                let _ = window_handle.update(cx, |_, window, cx| logs::reveal_native_crash_report(window, cx));
-            });
+            logs::bind_reveal_actions(window_handle, cx);
             workspace::account::handle_open_urls(open_urls::hand_back_links(&launch_links), cx);
             for link in open_urls::deep_links(&launch_links) {
                 deeplinks::deliver(link, window_handle, workspace.clone(), cx);

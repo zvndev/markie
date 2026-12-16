@@ -74,7 +74,7 @@ What each column means:
 All times in ms. What they show:
 
 - **Source and plain text: as fast as the Mac at every size.** Opening is the same or quicker, keys and scroll frames stay under 2.5 ms, and the worst key (about 20 ms at 50 and 100 MB) is ⌘A or ⌘↓ across the whole file. A typed character costs 0.1 to 1.3 ms. Row 7.9 holds on iPad.
-- **Rich: close to the Mac.** Frames cost 5.5 to 7.4 ms against the Mac's 3.3 to 5.1, inside a 120 Hz frame. The whole-document text map lane G added for iOS (`ios_map`) costs 0.1 ms a typed character at 900 KB, so it needs no change. ⌘A on 900 KB drew one 210 ms frame (see "Found, not fixed").
+- **Rich: close to the Mac.** Frames cost 5.5 to 7.4 ms against the Mac's 3.3 to 5.1, inside a 120 Hz frame. The whole-document text map lane G added for iOS (`ios_map`) costs 0.1 ms a typed character at 900 KB, so it needs no change. ⌘A on 900 KB drew one 210 ms frame. [ENG-9513](https://gocircular.dev/s/vgbdje6) brought it to 14 to 16 ms (see "Fixed since").
 - **Word documents are slow, and it is not the iPad's doing.** The Word view clones the document and builds every block of it on every frame (`markie-office-view`'s `render_sheet`), so a frame costs about 47 ms at 50 pages and about 490 ms at 500. That is shared code, so the Mac should pay the same, though PERF.md never measured it. Office files are lane J's area, so it is listed under "Gaps left" and not fixed here.
 
 ## Every row
@@ -179,10 +179,23 @@ Every key in [the Mac table](../AUDIT-EDITORS.md#codemirrors-basic-setup-against
 - Spell check marks show in every paragraph: both misspellings in the fixture's two paragraphs get Markie's red dotted underline in View and in Source, as on the Mac (`h-rich-1-open`). UIKit adds no second set.
 - Dragging a picture out is not built on the Mac either, so the iPad matches.
 
-## Found, not fixed
+## Fixed since
 
-- ⌘A in a 900 KB rich document drew one 210 ms frame on iPad; every other key there took about 7 ms. The UIKit side (the selection sync) took under 0.5 ms, so the cost is in GPUI's frame, most likely drawing a selection over the whole document, which is shared code. It may cost the same on the Mac, which could not be timed here without driving its screen. Profiling it is about 0.25 day.
-- In `testHSaveWalk`, typing right after an outside change put the first letter at the paragraph's end and the rest at the end of the title. It happened once, with the "changed on disk" strip appearing mid-typing; it needs its own look (0.25 to 0.5 day) and may be the test typing while the strip moved the page.
+Both were found by lane H and left open, then fixed in [ENG-9513](https://gocircular.dev/s/vgbdje6).
+
+- Typing right after a tap could split. In `testHSaveWalk`, the first letter typed after an outside change landed at the paragraph's end and the rest at the end of the title. It was not the test. UIKit's text gestures held back the finger's lift while they could still recognize a double tap or a tap and drag, up to about 0.3 s. GPUI makes its tap, and moves the caret, only on that lift, so a key typed inside the wait went to the old caret. The "changed on disk" strip moved the page during the wait, so the tap then landed on the title. Now a typed key or text first hands GPUI the end of a tap UIKit still holds, if the finger has lifted (`gpui_ios`'s `release_lifted_tap`). UIKit's hold stays otherwise, because it is what delivers a double tap to GPUI as one burst. Releasing every lift at once was tried first and broke lane G's double tap in 4 of 6 runs. The Mac gets clicks straight from AppKit, so it cannot hit this.
+
+  `testNTypeAfterOutsideChange` repeats the walk at seven waits around the 1 s disk poll and checks " Mine." lands whole, in one place. Before the fix, 2 of 7 rounds split it. After, 14 of 14 rounds over two runs were whole, and the trace shows the held tap released in 13 of them. Lane G's `SelectionGTests`, G6's double and triple tap included, lane C's selection tests and this lane's tests pass on the same build.
+
+- ⌘A in a 900 KB rich document drew one 210 ms frame on iPad. The fix is in shared code, so the Mac is fixed too. The cost was not the selection's drawing. The toolbar and the format rail read the selection's marks (bold, link and the rest) about seven times a frame, and each read copied every character of the document with its marks, about 100 ms a read. They now read the marks in place, in one pass that stops once the answer is settled (`markie-rich`'s `selection_marks`).
+
+  | ⌘A frame, 900 KB rich | Before | After |
+  |---|---|---|
+  | iPad simulator, debug build (`ios-perf-large.sh`) | 402 ms | 14.1 and 16.4 ms |
+  | Mac, debug build (hidden-window scene bench) | 275 ms | 25 to 31 ms, as a plain frame |
+  | Mac, release build (hidden-window scene bench) | 148 to 155 ms | 20.5 to 21.7 ms, as a plain frame |
+
+  Lane H measured 210 ms on a lighter-loaded machine; the before and after above were taken back to back on the same one. Every frame with the whole document selected cost as much as the ⌘A frame before the fix, so scrolling a full selection was slow too; it now costs a plain frame.
 
 ## How to run it
 
@@ -195,5 +208,6 @@ xcrun simctl install <udid> target/ipad-spike/MarkieRS.app
 MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-uitest-all.sh <out-dir>               # every lane's tests, H1 to H7 among them
 MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-uitest-editors.sh <out-dir>            # H1 to H7
 MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-uitest-editors.sh <out-dir> testHSourceKeys testHRichWalk testHCsvWalk testHSaveWalk
+MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-uitest-editors.sh <out-dir> testNTypeAfterOutsideChange   # ENG-9513, about 4 min
 MARKIE_SIM_DEVICE="Markie iPad H" scripts/ios-perf-large.sh <out-dir> <fixtures...>
 ```

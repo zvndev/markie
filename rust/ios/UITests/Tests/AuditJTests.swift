@@ -138,8 +138,8 @@ final class AuditJTests: XCTestCase {
         app.typeKey("n", modifierFlags: [.command, .alternate])
         step(5)
         shot("k07-5-second-window")
-        at(25, 191).tap()      // Recent, in the second window
-        step(2)
+        // A new window lands on Recent (welcome.rs, open_launch_page); a tap
+        // on the rail's clock here would close it again.
         at(110, 330).tap()     // the first card: Everything.wd
         step(4)
         shot("k07-6-wd-in-second-window")
@@ -287,5 +287,55 @@ final class AuditJTests: XCTestCase {
         let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
         shot("k19-2-after-link")
         XCTAssertEqual(safari.state, .runningForeground, "the web link opens in Safari")
+    }
+
+    /// ENG-9513: Darkmown trust belongs to the text, not the window. Trusted
+    /// in the first window, the same .wd opens trusted in a second one, and
+    /// Revoke trust there takes it back. GPUI draws no accessibility tree,
+    /// so the test reads the preview's own trace (MARKIE_RS_DEBUG_WD, which
+    /// on iPad also goes to the container's tmp/markie-wd-trace.log): each
+    /// frame the preview builds says whether it is trusted.
+    func testK20DarkmownTrustInEveryWindow() {
+        let trace = (env["SIM_DATA"]! as NSString).appendingPathComponent("tmp/markie-wd-trace.log")
+        try? FileManager.default.removeItem(atPath: trace)
+        func lines() -> [Substring] {
+            ((try? String(contentsOfFile: trace, encoding: .utf8)) ?? "").split(separator: "\n")
+        }
+        /// Previews built so far: one per window that shows the .wd.
+        func previews() -> Int { lines().filter { $0.contains("preview frame created") }.count }
+        /// The trust of the newest frame a preview built, in any window.
+        func lastFrameTrusted() -> Bool? {
+            guard let last = lines().last(where: { $0.contains("frame shows") }) else { return nil }
+            return last.contains("trusted=true")
+        }
+        launch("Everything.wd", extra: ["MARKIE_RS_DEBUG_WD": "1"])
+        XCTAssertEqual(previews(), 1)
+        XCTAssertEqual(lastFrameTrusted(), false, "the .wd opens untrusted")
+        at(955, 134).tap()     // Trust this document
+        step(3)
+        XCTAssertEqual(lastFrameTrusted(), true, "Trust rebuilds the frame trusted")
+        // A second window, then the .wd again from the Recent page it opens on.
+        app.typeKey("n", modifierFlags: [.command, .alternate])
+        step(5)
+        shot("k20-1-second-window-on-recent")
+        // A new window lands on Recent (welcome.rs, open_launch_page).
+        at(110, 330).tap()     // the first card: Everything.wd
+        step(5)
+        shot("k20-2-wd-trusted-in-second-window")
+        // Only the second window's own preview proves anything: the first
+        // window's frame was trusted already.
+        XCTAssertEqual(previews(), 2, "the second window built its own preview")
+        XCTAssertEqual(lastFrameTrusted(), true, "the second window shows the same text trusted")
+        at(976, 134).tap()     // Revoke trust, in the second window
+        step(3)
+        shot("k20-3-wd-revoked-in-second-window")
+        XCTAssertEqual(lastFrameTrusted(), false, "Revoke trust in the second window takes it back")
+        // iPadOS brings the second scene back at every later launch; close it,
+        // as IpadAKeysMenusWindowsTests.testA5NewWindow does.
+        app.terminate()
+        app.launchEnvironment["MARKIE_UITEST_ACTIONS"] = "one-window@3"
+        app.launch()
+        step(6)
+        app.terminate()
     }
 }

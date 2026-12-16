@@ -7,7 +7,8 @@ Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit
 ## Summary
 
 - **Fixed in phase 1:** thirteen gaps, most of which touch every Word file. Theme fonts, Word's line and paragraph spacing, list markers, table styles, indents, borders and shading, run effects, tab stops, content controls, pictures in files with a floating picture, text boxes printed twice, bold headings and link looks.
-- **Still open:** real pages, headers and footers, floating objects (text boxes, shapes, cover pages), footnotes, nested tables and columns. Pages, headers and footers wait on lane M.
+- **Fixed in phase 2, lane P:** real pages in Page view. Text flows onto each section's paper by Word's keep rules, with headers and footers, page numbers, columns, sections on their own paper, watermarks, page borders and the page color.
+- **Still open:** floating objects (text boxes, shapes, cover pages), footnotes and nested tables, which lanes Q and R fix. Notes at the foot of their page, and objects on the page that holds their anchor, follow once those lanes land.
 - **Fonts:** keep Carlito, swap the bundled Caladea for its metric-compatible 2013 build, keep Source Sans 3 for Aptos. Details in [Fonts](#fonts).
 
 ![A made-up report: LibreOffice with Word's fonts, Markie before, Markie after](word-fidelity/22-mixed-report.png)
@@ -109,9 +110,42 @@ Run effects (F7). Character spacing, underline styles and outline are rank 11 an
 
 Editing is unchanged. Everything above is display only: the engine fills `RunDisplay`, `ParagraphDisplay`, `TableDisplay` and `CellDisplay`, and no edit path reads them. An untouched or reverted file still saves its original bytes, which the corpus test checks for all 28 files.
 
+## Fixed in phase 2
+
+### Lane P: pages (ENG-9525)
+
+Page view draws real pages; Continuous view stays one sheet. The design is in [Lane P's design](#lane-ps-design-pages-on-a-sheet-that-draws-only-what-is-on-screen). Each fix has an engine test in `docx_word_fidelity.rs`, pagination tests in `markie-office-view/src/pages.rs`, view tests in `page_tests.rs` and `sheet_tests.rs`, and a corpus file from 40 to 43.
+
+| # | Gap | Word | Markie before | Fix |
+|---|---|---|---|---|
+| P1 | Real pages (rank 1) | Text flows onto pages of the section's size, with widow and orphan control, keep with next, keep lines together, page break before, and a table's header rows repeated on each page | One long sheet; a page break was a dashed rule | `pages.rs` paginates the measured blocks by Word's rules. `view_page.rs` draws each page on its paper; a paragraph or table split across pages is drawn on each page it reaches, clipped to its slice. Corpus files 40 to 43 break into as many pages as LibreOffice draws: 7, 6, 3 and 2 |
+| P2 | Headers and footers (rank 2) | Default, first-page and even-page headers and footers, with PAGE, NUMPAGES and SECTIONPAGES, each section's page number start and format | Not drawn | `docx/pages.rs` reads them from their own parts, each section taking the ones it does not set from the section before, as Word does. Each page draws the one Word picks for it, with its numbers in the section's format (an appendix numbered i, ii reads "page i of ii"). Display only: they are not edited, searched or printed |
+| P3 | Columns and sections (rank 7) | Two or three columns, with a line between them where set; a section on its own paper size or orientation; next page, odd page, even page and continuous breaks | One column, and the whole file on the last section's paper | Each page takes the paper of the section it starts in. Columns fill in turn, and a continuous break balances the columns above it. An odd or even break leaves a blank page where Word does, and a continuous break onto different paper starts a new page |
+| P4 | Watermarks (rank 13) | A large faint word behind each page | Not drawn | A header's text watermark (Word's VML text path) is drawn faded behind the page's text, in its font and color |
+| P5 | Page borders and page color (rank 16) | Drawn | Not drawn | Each section's page borders: measured from the page's edge or from the text, on every page, the first only or all but the first; single, double, dashed and dotted. The page color draws on Light Paper; the theme's paper keeps its own color |
+
+New corpus files: `40-pages-keep-rules` (headings kept with their text, a paragraph kept whole, widow control on and off, page break before, a 61-row table with a header row), `41-headers-odd-even` (first, odd and even headers, a footer with PAGE and NUMPAGES, a table in a header, an appendix numbered from i with SECTIONPAGES), `42-landscape-columns` (a landscape section with a wide table between portrait ones, then three columns with a line between them after a continuous break) and `43-watermark-border-color` (a DRAFT watermark, a double page border and a page color).
+
+Speed, from lane M's benchmarks on a 500-page document ([PERF.md](PERF.md#word-documents-eng-9512)): a scroll frame costs 0.7 to 1 ms and a key 1.3 to 1.9 ms, under what one long sheet cost. A zoom step at the end of the document costs 334 to 437 ms for one frame, as before, then 2 to 3 ms. Pagination runs over the whole document whenever a height changes, about 1 ms at 500 pages.
+
+Headless tests (`sheet_tests.rs`) check that the view holds still while estimates become heights, in the benchmark file at 40 pages: once the first screen is drawn, the text on it stays on the same pixels. They check that every corpus file, and the benchmark file at 12 and 200 pages after a far jump, a zoom step, a view switch or a paper change taken while blocks are still being measured, ends where drawing every block puts it, page breaks included. A click and the caret in a paragraph split across two pages land in the copy that shows them.
+
+Editing is unchanged. Pages are display only: no edit path reads them, and every corpus file still saves its original bytes. Print and PDF export (`markie_export::office_pdf`) still lay the document out themselves, unchanged.
+
+Left after lane P, and why:
+
+- **Notes at the foot of their page.** Lane R draws footnotes at the end of the sheet. Once its notes land, a page reserves the height of the notes its lines reference and draws them at its foot.
+- **Floating objects on their page.** Lane Q places objects against the last section's page and keeps room above paragraphs for them. Once it lands, each object goes on the page that holds its anchor, measured from that page's top on its section's paper, and Page view drops that room (`view_float.rs` `pad_blocks`, `page_bottoms`). Objects in headers and footers need lane Q's `drawing.rs` run over those parts.
+- **A header or footer taller than its margin** overlaps the text. Word moves the text down to clear it.
+- **The watermark** is drawn level and centred. Word slants it at 315 degrees and honours its position.
+- **Columns of unequal width** wrap every column's text at the first column's width.
+- **A page break inside a paragraph** breaks after the whole paragraph, so text after the break in that paragraph stays on the page before. The page counts of the corpus are unaffected.
+- **The first frame after a far jump** into blocks not measured yet can split a paragraph or a table at estimated lines. The next frame settles it.
+- **Line numbers, a page's vertical alignment, gutters and mirrored margins** (`w:lnNumType`, `w:vAlign`, `w:gutter`, `w:mirrorMargins`) are kept in the file but not drawn.
+
 ## Open gaps, ranked
 
-Ranked by how often it is hit, how bad it looks, and the cost. Severity: 3 means content is missing or wrong, 2 means the page reads differently, 1 means a detail. Estimates are agent time, one agent unless noted.
+Ranked by how often it is hit, how bad it looks, and the cost. Ranks 1, 2, 7, 13 and 16 are fixed in phase 2, lane P, and kept here for their numbers. Severity: 3 means content is missing or wrong, 2 means the page reads differently, 1 means a detail. Estimates are agent time, one agent unless noted.
 
 | Rank | Gap | Word | Markie now | Hits | Severity | Files a fix touches | Estimate |
 |---|---|---|---|---|---|---|---|
@@ -154,7 +188,7 @@ The problem: where a page breaks depends on the height of every block above it, 
 What the design keeps fixed:
 
 - **Pages have exact positions.** A page is as tall as its paper, so the sheet's height is the sum of its pages and the gaps between them, and every page's top is known without laying anything out. Only which text sits on which page waits on heights.
-- **Pagination is a pure function of the block heights.** `markie-office-view/src/pages.rs` takes each block's height, the places it may break (each line's bottom in a paragraph, each row's bottom in a table), its space before and after, and its keep rules, and returns pages of pieces: a block, the slice of it on that page, its column and its place. It runs again over the whole document whenever a height changes: about 4,000 blocks and 20,000 lines at 500 pages, well under a millisecond.
+- **Pagination is a pure function of the block heights.** `markie-office-view/src/pages.rs` takes each block's height, the places it may break (each line's bottom in a paragraph, each row's bottom in a table), its space before and after, and its keep rules, and returns pages of pieces: a block, the slice of it on that page, its column and its place. It runs again over the whole document whenever a height changes: about 4,000 blocks and 20,000 lines at 500 pages, about a millisecond in a release build.
 - **Word's rules live there.** Widow and orphan control (two lines either side of a break, on unless the file turns it off), keep lines together, keep with next (a chain of them moves as one, when it fits on a page), page break before, explicit page breaks, space before dropped at the top of a page after a natural break, space after allowed to hang past the bottom, and a table's header rows repeated on each page it reaches.
 - **Measuring reports breaks too.** Each drawn or hidden block reports its height and its line or row bottoms (`sheet.rs` `Slot::cuts`). A block not measured yet counts as its estimate with evenly spaced lines.
 - **Only pages near the view are built.** A page within half a screen of the view, and the pages that hold the caret's and the anchor's blocks, are drawn with their pieces; every other page is a spacer as tall as the page. The 48-a-frame hidden measuring stays as lane M built it.
@@ -166,7 +200,7 @@ What the design keeps fixed:
 
 Rejected: holding the pages above the view fixed while they are measured. Their text would overflow or fall short of the paper until the user scrolled up, and fixing them then moves the view. Rejected: laying out every block before the first frame. It is what lane M removed: 400 ms at 500 pages.
 
-What lane Q needs to place a page-anchored object: `view_page.rs` `PagePlan::page_of(block)` gives the page a block's first piece is on, and each drawn page has a layer above its text where objects anchored to the page, the margin or the column can be drawn at the page's origin. Lane R's footnotes come to the foot of the page they are referenced on: a piece carries the notes its lines reference, and the page reserves their height.
+What lane Q needs to place a page-anchored object: `pages.rs` `Plan::page_of[block]` gives the page a block's first piece is on, and `Plan::locate(block, offset)` the page, column and height of any point in it. Each drawn page can hold a layer above and below its text where objects anchored to the page, the margin or the column are drawn from the page's origin, on that section's paper. Lane R's footnotes come to the foot of the page they are referenced on: a piece carries the notes its lines reference, and the page reserves their height.
 
 Print and PDF export (`markie_export::office_pdf`) still lay the document out themselves, unchanged.
 

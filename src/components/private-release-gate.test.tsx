@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PrivateReleaseGate } from "./private-release-gate";
-import { emit, installBridge } from "@/test/mock-bridge";
+import { emit, installBridge, listenerCount } from "@/test/mock-bridge";
 import { adoptAuthToken } from "@/lib/auth-client";
 
 vi.mock("./sign-in", () => ({ SignInForm: ({ onDone, allowGoogle }: { onDone: () => void; allowGoogle?: boolean }) => <button onClick={onDone} data-google={allowGoogle === false ? "off" : "on"}>Existing Markie sign-in</button> }));
@@ -33,6 +33,11 @@ describe("private renderer bootstrap gate", () => {
     installBridge({ privateReleaseAuthOrigin: locked.authOrigin, privateReleaseStatus: async () => locked, privateReleaseAuthorize: authorize });
     render(<PrivateReleaseGate><p>Document shell</p></PrivateReleaseGate>);
     expect(await screen.findByRole("button", { name: "Existing Markie sign-in" })).toHaveAttribute("data-google", "on");
+    // The gate starts listening for the deep link in an effect, and React can
+    // run that effect a task after the commit that draws the sign-in button.
+    // A link emitted in that gap reaches no listener and is lost, so wait for
+    // the listener before sending one.
+    await waitFor(() => expect(listenerCount("onDeepLink")).toBe(1));
     emit("onDeepLink", "markie://auth?token=forged&state=bad");
     expect(adoptAuthToken).not.toHaveBeenCalled(); expect(authorize).not.toHaveBeenCalled();
     emit("onDeepLink", "markie://auth?token=google-token&state=good");

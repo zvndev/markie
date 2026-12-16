@@ -24,7 +24,7 @@ use markie_office::model::{Block, Format, ImageType, LineRule, Paragraph, RichDo
 use markie_office::rich_document::rich_image_bytes;
 
 use crate::actions::{self, CONTEXT, WordCopy, WordCut, WordFind, WordPaste, WordRedo, WordSelectAll, WordUndo};
-use crate::colors::{RunColor, display_run_color};
+use crate::colors::{ColorRule, RunColor, paint_color};
 use crate::commands::{available_commands, menu_commands, run_command};
 use crate::editor::{Common, Outcome, Tool, WordEditor};
 use crate::icons;
@@ -176,9 +176,16 @@ pub(crate) struct PageColors {
     pub selection: Hsla,
     pub rule: Hsla,
     pub rgb: [u8; 3],
+    /// Light Paper draws authored colors as Word does; other paper keeps them readable.
+    pub color_rule: ColorRule,
 }
 
 impl PageColors {
+    /// An authored run, border or marker color as this paper paints it.
+    pub(crate) fn authored(&self, hex: &str) -> Option<RunColor> {
+        paint_color(hex, self.rgb, self.color_rule)
+    }
+
     /// The colors on a shaded paragraph or cell: authored colors are judged
     /// against the fill, and automatic text turns white on a dark fill, as
     /// Word draws it.
@@ -754,6 +761,9 @@ impl WordView {
                 selection: hsla(0.58, 0.9, 0.55, 0.28),
                 rule: rgb(0xd0d4da).into(),
                 rgb: [255, 255, 255],
+                // Kirby's call (ENG-9524): white paper draws the document's
+                // own colors, as Word does on its white page.
+                color_rule: ColorRule::AsAuthored,
             },
             PaperTone::Theme => PageColors {
                 paper: theme.background,
@@ -763,6 +773,7 @@ impl WordView {
                 selection: theme.selection,
                 rule: theme.border,
                 rgb: hsla_rgb(theme.background),
+                color_rule: ColorRule::Readable,
             },
         }
     }
@@ -845,7 +856,7 @@ impl WordView {
             None => colors,
         };
         let color = match look.and_then(|l| l.color.as_deref()) {
-            Some(hex) => match display_run_color(hex, colors.rgb) {
+            Some(hex) => match colors.authored(hex) {
                 Some(RunColor::Rgb(c)) => rgb_hsla(c),
                 _ => colors.text,
             },
@@ -986,7 +997,7 @@ impl WordView {
             .marker_color
             .as_deref()
             .or(first.as_ref().and_then(|f| f.color.as_deref()))
-            .and_then(|hex| match display_run_color(hex, colors.rgb) {
+            .and_then(|hex| match colors.authored(hex) {
                 Some(RunColor::Rgb(c)) => Some(rgb_hsla(c)),
                 _ => None,
             })

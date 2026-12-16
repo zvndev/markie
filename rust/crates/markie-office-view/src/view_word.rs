@@ -10,7 +10,7 @@ use gpui_kit::*;
 use markie_office::model::{Border, BorderStyle, Table, TableCell};
 
 use super::{PageColors, WordView, rgb_hsla};
-use crate::colors::{RunColor, display_run_color, parse_hex};
+use crate::colors::{RunColor, parse_hex};
 use crate::layout::{ParagraphLook, PX_PER_POINT};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,7 +36,7 @@ fn width(border: Option<&Border>, zoom: f32) -> Pixels {
 }
 
 fn border_color(border: &Border, colors: &PageColors) -> Hsla {
-    match border.color.as_deref().map(|hex| display_run_color(hex, colors.rgb)) {
+    match border.color.as_deref().map(|hex| colors.authored(hex)) {
         Some(Some(RunColor::Rgb(c))) => rgb_hsla(c),
         _ => colors.text,
     }

@@ -267,8 +267,10 @@ fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
     out
 }
 
-/// How wide a tab at `at` (from the left indent) is, and its leader.
-fn tab_advance(tabs: &FlowTabs, tab: &Tab, at: Pixels, hanging: bool) -> (Pixels, Option<char>) {
+/// How wide a tab at `at` (from the left indent) is, its leader, and, for a
+/// right, centered or decimal stop, where the stop is: Word keeps the text
+/// that lines up on such a stop on its line, even past the right margin.
+fn tab_advance(tabs: &FlowTabs, tab: &Tab, at: Pixels, hanging: bool) -> (Pixels, Option<char>, Option<Pixels>) {
     let column = at + tabs.origin;
     let slack = px(0.5);
     let custom = tabs.stops.iter().find(|s| s.x > column + slack).copied();
@@ -293,7 +295,8 @@ fn tab_advance(tabs: &FlowTabs, tab: &Tab, at: Pixels, hanging: bool) -> (Pixels
         FlowTabAlign::Right => stop.x - tab.after,
         FlowTabAlign::Decimal => stop.x - tab.decimal.unwrap_or(tab.after),
     };
-    ((target - column).max(px(0.)), stop.leader)
+    let aligned = (stop.align != FlowTabAlign::Left).then_some(stop.x);
+    ((target - column).max(px(0.)), stop.leader, aligned)
 }
 
 fn split_token(token: Token, room: Pixels, text: &str) -> (Token, Token) {
@@ -333,8 +336,10 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
     let full = wrap.unwrap_or(px(f32::MAX));
     // The first line is narrower by a first-line indent and wider by a hanging one.
     let line_limit = |rows: &Vec<(Vec<Token>, bool)>| if rows.is_empty() { full - spec.first_line } else { full };
+    // How far this line's right, centered and decimal stops let its text go.
+    let mut reach = px(0.);
     loop {
-        let limit = line_limit(&rows);
+        let limit = line_limit(&rows).max(reach);
         // One unbreakable group: tokens up to and including a break point.
         pending.clear();
         while let Some(token) = all.next() {
@@ -353,26 +358,32 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
         if !row.is_empty() && x + group_fit > limit + slack {
             rows.push((std::mem::take(&mut row), false));
             x = px(0.);
+            reach = px(0.);
         }
         for mut token in pending.drain(..) {
             if let (Some(tabs), Some(tab)) = (&spec.tabs, token.tab.as_mut()) {
                 let first = rows.is_empty();
-                let at = x + if first { spec.first_line } else { px(0.) };
-                let (width, leader) = tab_advance(tabs, tab, at, first && spec.first_line < px(0.));
+                let shift = if first { spec.first_line } else { px(0.) };
+                let (width, leader, aligned) = tab_advance(tabs, tab, x + shift, first && spec.first_line < px(0.));
                 token.width = width;
                 tab.leader = leader;
+                if let Some(stop) = aligned {
+                    reach = reach.max(stop - tabs.origin - shift);
+                }
             }
-            while x + token.fit > line_limit(&rows) + slack && token.end - token.start > 1 && token.line.x_for_index(1) < token.fit {
-                let room = line_limit(&rows) - x;
+            while x + token.fit > line_limit(&rows).max(reach) + slack && token.end - token.start > 1 && token.line.x_for_index(1) < token.fit {
+                let room = line_limit(&rows).max(reach) - x;
                 if room <= px(0.) && !row.is_empty() {
                     rows.push((std::mem::take(&mut row), false));
                     x = px(0.);
+                    reach = px(0.);
                     continue;
                 }
                 let (head, tail) = split_token(token, room.max(px(0.)), text);
                 row.push(head);
                 rows.push((std::mem::take(&mut row), false));
                 x = px(0.);
+                reach = px(0.);
                 token = tail;
             }
             x += token.width;
@@ -381,6 +392,7 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
             if forced {
                 rows.push((std::mem::take(&mut row), true));
                 x = px(0.);
+                reach = px(0.);
             }
         }
     }
@@ -678,36 +690,37 @@ mod tests {
     #[test]
     fn a_tab_with_no_stops_reaches_the_next_default_stop() {
         let tabs = stops(&[], 0.);
-        assert_eq!(tab_advance(&tabs, &tab(0., None), px(10.), false), (px(38.), None));
+        assert_eq!(tab_advance(&tabs, &tab(0., None), px(10.), false), (px(38.), None, None));
         // A tab right on a stop goes on to the next one.
-        assert_eq!(tab_advance(&tabs, &tab(0., None), px(48.), false), (px(48.), None));
+        assert_eq!(tab_advance(&tabs, &tab(0., None), px(48.), false), (px(48.), None, None));
     }
 
     #[test]
     fn stops_line_text_up_left_centered_right_and_on_the_decimal_point() {
         let tabs = stops(&[(96., FlowTabAlign::Left, None), (312., FlowTabAlign::Center, None), (480., FlowTabAlign::Right, Some('.')), (576., FlowTabAlign::Decimal, None)], 0.);
-        assert_eq!(tab_advance(&tabs, &tab(40., None), px(20.), false), (px(76.), None));
-        assert_eq!(tab_advance(&tabs, &tab(40., None), px(100.), false), (px(192.), None));
-        // A right stop ends the text on the stop, and its leader fills the gap.
-        assert_eq!(tab_advance(&tabs, &tab(30., None), px(320.), false), (px(130.), Some('.')));
-        assert_eq!(tab_advance(&tabs, &tab(50., Some(20.)), px(500.), false), (px(56.), None));
+        assert_eq!(tab_advance(&tabs, &tab(40., None), px(20.), false), (px(76.), None, None));
+        assert_eq!(tab_advance(&tabs, &tab(40., None), px(100.), false), (px(192.), None, Some(px(312.))));
+        // A right stop ends the text on the stop, and its leader fills the gap. The
+        // line may run to the stop even when the stop sits past the margin.
+        assert_eq!(tab_advance(&tabs, &tab(30., None), px(320.), false), (px(130.), Some('.'), Some(px(480.))));
+        assert_eq!(tab_advance(&tabs, &tab(50., Some(20.)), px(500.), false), (px(56.), None, Some(px(576.))));
     }
 
     #[test]
     fn stops_count_from_the_column_edge_and_default_stops_follow_the_last_custom_one() {
         // The left indent sits 48 px in, so a stop at 96 is 48 px past the line's start.
         let tabs = stops(&[(96., FlowTabAlign::Left, None)], 48.);
-        assert_eq!(tab_advance(&tabs, &tab(0., None), px(0.), false), (px(48.), None));
-        assert_eq!(tab_advance(&tabs, &tab(0., None), px(60.), false), (px(36.), None));
+        assert_eq!(tab_advance(&tabs, &tab(0., None), px(0.), false), (px(48.), None, None));
+        assert_eq!(tab_advance(&tabs, &tab(0., None), px(60.), false), (px(36.), None, None));
     }
 
     #[test]
     fn a_hanging_indent_is_a_stop_for_the_first_line() {
         // Indent 72 px with a 72 px hang: "2025" ends 30 px into the hang, and the tab takes the text to the indent.
         let tabs = stops(&[(200., FlowTabAlign::Left, None)], 72.);
-        assert_eq!(tab_advance(&tabs, &tab(0., None), px(-42.), true), (px(42.), None));
+        assert_eq!(tab_advance(&tabs, &tab(0., None), px(-42.), true), (px(42.), None, None));
         // Text already past the stop gets no width from a right stop.
         let right = stops(&[(100., FlowTabAlign::Right, None)], 0.);
-        assert_eq!(tab_advance(&right, &tab(80., None), px(50.), false), (px(0.), None));
+        assert_eq!(tab_advance(&right, &tab(80., None), px(50.), false), (px(0.), None, Some(px(100.))));
     }
 }

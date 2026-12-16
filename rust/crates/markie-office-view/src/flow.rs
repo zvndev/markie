@@ -348,7 +348,9 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
             break;
         }
         let group_fit = pending.iter().rev().skip(1).map(|t| t.width).fold(px(0.), |a, b| a + b) + pending.last().map_or(px(0.), |t| t.fit);
-        if !row.is_empty() && x + group_fit > limit {
+        // Text after a right stop at the margin ends exactly on the limit; rounding must not wrap it.
+        let slack = if row.iter().any(|t| t.tab.is_some()) { px(1.) } else { px(0.) };
+        if !row.is_empty() && x + group_fit > limit + slack {
             rows.push((std::mem::take(&mut row), false));
             x = px(0.);
         }
@@ -360,7 +362,7 @@ fn build(spec: &Spec, wrap: Option<Pixels>, window: &mut Window) -> Laid {
                 token.width = width;
                 tab.leader = leader;
             }
-            while x + token.fit > line_limit(&rows) && token.end - token.start > 1 && token.line.x_for_index(1) < token.fit {
+            while x + token.fit > line_limit(&rows) + slack && token.end - token.start > 1 && token.line.x_for_index(1) < token.fit {
                 let room = line_limit(&rows) - x;
                 if room <= px(0.) && !row.is_empty() {
                     rows.push((std::mem::take(&mut row), false));

@@ -73,12 +73,13 @@ pub fn heading_level(paragraph: &Paragraph) -> usize {
 pub fn run_look(run: &Run, paragraph: &Paragraph) -> RunLook {
     let style = run.resolved_style.as_ref().unwrap_or(&run.style);
     let fallback = heading_fallback(paragraph.style_id.as_deref());
-    let link = run.hyperlink_id.is_some();
     let display = &run.display;
     let size = style.font_size_points.or(fallback.map(|(size, _)| size)).unwrap_or(DEFAULT_SIZE_POINTS);
     // A Word file with styles says whether its headings are bold (Word 2013 on draws
-    // them plain); Electron's bold heading is only for a file with no styles.
+    // them plain) and how its links look (the Hyperlink style; a table of contents'
+    // entries are plain). Electron's looks are only for a file with no styles.
     let word_styled = paragraph.display.word_defaults && style.font_size_points.is_some();
+    let link = run.hyperlink_id.is_some() && !word_styled;
     RunLook {
         bold: style.bold.unwrap_or(!word_styled && fallback.is_some_and(|(_, bold)| bold)),
         italic: style.italic == Some(true),
@@ -604,5 +605,21 @@ mod tests {
         assert!(run_look(&run(None), &p).bold);
         p.display.word_defaults = false;
         assert!(run_look(&run(Some(16.0)), &p).bold);
+    }
+
+    #[test]
+    fn a_styled_word_link_looks_the_way_its_style_says() {
+        let mut entry = run(RunStyle::default());
+        entry.hyperlink_id = Some("toc".into());
+        entry.resolved_style = Some(RunStyle { font_size_points: Some(11.0), ..Default::default() });
+        let mut p = paragraph(Some("TOC1"));
+        p.display.word_defaults = true;
+        // A table of contents entry has no Hyperlink style, so Word draws it plain.
+        let look = run_look(&entry, &p);
+        assert!(!look.underline && !look.link);
+        entry.resolved_style = Some(RunStyle { font_size_points: Some(11.0), underline: Some("single".into()), color: Some("0563C1".into()), ..Default::default() });
+        let look = run_look(&entry, &p);
+        assert!(look.underline);
+        assert_eq!(look.color.as_deref(), Some("0563C1"));
     }
 }

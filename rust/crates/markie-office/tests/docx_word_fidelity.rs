@@ -189,3 +189,26 @@ fn reads_tab_stops_and_leaders() {
     // A paragraph with no stops of its own keeps only the default interval.
     assert!(paragraph(&d, "06: tabs").display.tabs.is_empty());
 }
+
+#[test]
+fn draws_a_text_box_once_and_keeps_it_read_only() {
+    // Word writes the box in mc:Choice and again in mc:Fallback.
+    let (d, bytes) = corpus("20-text-box.docx");
+    let host = paragraph(&d, "At a glance");
+    assert_eq!(host.text.matches("At a glance").count(), 1, "{:?}", host.text);
+    assert!(host.text.ends_with("if the weather holds."));
+    assert!(!d.can_edit);
+    assert_eq!(export(&d), bytes);
+}
+
+#[test]
+fn a_table_styles_header_row_and_first_column_do_not_cancel_bold() {
+    // Grid Table 4 sets bold in its header row, first column and total row; a corner cell is in two.
+    let (d, _) = corpus("11-table-styles.docx");
+    let bold = |text: &str| run(&d, text).resolved_style.as_ref().and_then(|s| s.bold);
+    assert_eq!(bold("Lane"), Some(true));
+    assert_eq!(bold("Stalls"), Some(true));
+    assert_eq!(bold("North"), Some(true));
+    assert_eq!(bold("Total"), Some(true));
+    assert_eq!(bold("14"), None);
+}

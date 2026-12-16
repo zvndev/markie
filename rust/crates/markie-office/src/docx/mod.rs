@@ -291,6 +291,25 @@ fn content_types(root: &XmlElement, names: &[String]) -> Result<Vec<(String, Str
     Ok(result)
 }
 
+/// A paragraph's runs in document order, read once. Word writes a text box
+/// or shape twice, in `mc:Choice` for itself and in `mc:Fallback` for older
+/// readers, so the fallback copy is skipped. Files with either are read-only.
+fn runs_once(paragraph: &XmlElement) -> Vec<&XmlElement> {
+    let mut result = Vec::new();
+    let mut stack = vec![paragraph];
+    while let Some(current) = stack.pop() {
+        if is_word(current, "r") {
+            result.push(current);
+        }
+        for child in current.children.iter().rev() {
+            if !(child.local_name == "Fallback" && child.namespace == MC) {
+                stack.push(child);
+            }
+        }
+    }
+    result
+}
+
 fn allowed_children(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "document" => &["body"],
@@ -634,7 +653,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         let table_run: &[&XmlElement] = in_cell.map_or(&[], |c| c.1.as_slice());
         let inherited = if in_cell.is_some() { resolver.paragraph_in_table(style_id.as_deref(), table_paragraph) } else { resolver.paragraph(style_id.as_deref()) };
         let pending_paragraph = revisions.ranges.iter().any(|r| r.paragraph_start == p.start);
-        let all_runs: Vec<&XmlElement> = xml_descendants(p).into_iter().filter(|n| is_word(n, "r")).collect();
+        let all_runs: Vec<&XmlElement> = runs_once(p);
         let read_run = |state: &mut State, r: &XmlElement, original: bool| -> Run {
             if !state.identities.contains_key(&r.start) {
                 let id = state.fresh("r~");

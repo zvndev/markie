@@ -354,11 +354,25 @@ impl StyleResolver {
         let paragraph_id = paragraph_id.map(str::to_string).or_else(|| self.default_paragraph.clone());
         let character_id = character_id.map(str::to_string).or_else(|| self.default_character.clone());
         let chain: Vec<usize> = self.chain("paragraph", paragraph_id.as_deref()).into_iter().chain(self.chain("character", character_id.as_deref())).collect();
-        let styles = chain.into_iter().map(|index| word_child(Some(defs[index]), "rPr"));
-        for props in table.iter().map(|t| Some(*t)).chain(styles) {
+        let style_layers: Vec<Option<&XmlElement>> = chain.into_iter().map(|index| word_child(Some(defs[index]), "rPr")).collect();
+        let table_layers: Vec<Option<&XmlElement>> = table.iter().map(|t| Some(*t)).collect();
+        // Bold and italic toggle in named styles, and are absolute in direct formatting.
+        // A table style's parts (whole table, bands, header row, first column) are one
+        // style: the most specific part wins, so a corner cell is not flipped twice.
+        let table_styles: Vec<RunStyle> = table_layers.iter().map(|props| read_docx_run_style(*props)).collect();
+        let toggles = std::iter::once((table_styles.iter().rev().find_map(|s| s.bold), table_styles.iter().rev().find_map(|s| s.italic)))
+            .chain(style_layers.iter().map(|props| read_docx_run_style(*props)).map(|s| (s.bold, s.italic)));
+        for (bold, italic) in toggles {
+            if bold == Some(true) {
+                result.bold = Some(!result.bold.unwrap_or(false));
+            }
+            if italic == Some(true) {
+                result.italic = Some(!result.italic.unwrap_or(false));
+            }
+        }
+        for props in table_layers.iter().chain(&style_layers).copied() {
             let style = read_docx_run_style(props);
             layers.push(props);
-            // Bold/italic toggle in named styles, but are absolute in direct formatting.
             if style.underline.is_some() {
                 result.underline = style.underline.clone();
             }
@@ -370,12 +384,6 @@ impl StyleResolver {
             }
             if style.font_size_points.is_some() {
                 result.font_size_points = style.font_size_points;
-            }
-            if style.bold == Some(true) {
-                result.bold = Some(!result.bold.unwrap_or(false));
-            }
-            if style.italic == Some(true) {
-                result.italic = Some(!result.italic.unwrap_or(false));
             }
         }
         macro_rules! direct {

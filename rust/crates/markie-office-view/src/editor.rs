@@ -11,8 +11,15 @@
 //! Every offset here is a UTF-8 byte offset into `Paragraph::text`, on a
 //! grapheme boundary. The view converts to UTF-16 only at the platform edge.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_STRUCTURE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_structure_generation() -> u64 {
+    NEXT_STRUCTURE_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 use markie_office::docx::inspect_docx_bitmap;
 use markie_office::model::*;
@@ -24,13 +31,20 @@ use markie_office::rich_document::{
 use crate::text::{next_boundary, prev_boundary, snap_back};
 
 const UNDO_LIMIT: usize = 100;
+const TEXT_EDIT_LOG_LIMIT: usize = 64;
 
 /// Pictures larger than this are refused before decoding, as in Electron.
 pub const MAX_PICTURE_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Clone)]
-struct Snapshot {
-    doc: OfficeDocument,
+enum HistoryState {
+    Snapshot(OfficeDocument),
+    /// An in-place DOCX run-text edit: `inverse` restores the prior run text
+    /// and `revision` restores `doc.revision`.
+    TextDelta { inverse: Vec<TextEdit>, revision: u64 },
+}
+
+struct HistoryEntry {
+    state: HistoryState,
     anchor: TextPosition,
     focus: TextPosition,
     generation: u64,
@@ -116,10 +130,22 @@ pub struct WordEditor {
     generation: u64,
     next_generation: u64,
     saved_generation: u64,
+    /// Monotonic counter bumped on structural changes (anything other than an
+    /// in-place DOCX run-text edit). Used to keep paragraph lookup and sheet
+    /// caches valid across ordinary typing.
+    structure_generation: u64,
+    /// Monotonic counter for in-place run-text edits (including delta undo/redo).
+    text_seq: u64,
+    /// Recent `(text_seq, changed_paragraph_indices)` entries for incremental
+    /// view updates; cleared on structural changes.
+    text_edits: VecDeque<(u64, Vec<usize>)>,
+    /// Lazily cached `(word_count, utf16_len)` of `doc.text`, updated in O(1)
+    /// across in-place run-text edits and invalidated on structural changes.
+    stats: Cell<Option<(usize, usize)>>,
     pub anchor: TextPosition,
     pub focus: TextPosition,
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
     /// Review: edits inside a paragraph become tracked text changes.
     pub tracking: bool,
     pub review_author: String,
@@ -221,6 +247,10 @@ impl WordEditor {
             generation: 0,
             next_generation: 1,
             saved_generation: 0,
+            structure_generation: fresh_structure_generation(),
+            text_seq: 0,
+            text_edits: VecDeque::new(),
+            stats: Cell::new(None),
             anchor: start.clone(),
             focus: start,
             undo: Vec::new(),
@@ -250,6 +280,44 @@ impl WordEditor {
     /// and undo and redo bring an earlier one back.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Monotonic counter for structural changes (blocks, formatting, tables,
+    /// pictures, breaks, or snapshot undo/redo). Unchanged across in-place
+    /// run-text edits.
+    pub fn structure_generation(&self) -> u64 {
+        self.structure_generation
+    }
+
+    /// Monotonic sequence number for in-place run-text edits.
+    pub fn text_seq(&self) -> u64 {
+        self.text_seq
+    }
+
+    /// Paragraph indices changed by in-place run-text edits since `since_seq`,
+    /// or `None` if history wrapped or a structural edit intervened.
+    pub fn paragraphs_changed_since(&self, since_seq: u64) -> Option<Vec<usize>> {
+        if since_seq == self.text_seq {
+            return Some(Vec::new());
+        }
+        if since_seq > self.text_seq {
+            return None;
+        }
+        let needed = (self.text_seq - since_seq) as usize;
+        if needed > self.text_edits.len() {
+            return None;
+        }
+        let start = self.text_edits.len() - needed;
+        if self.text_edits.get(start).is_none_or(|(seq, _)| *seq != since_seq + 1) {
+            return None;
+        }
+        let mut changed = Vec::new();
+        for (_, indices) in self.text_edits.iter().skip(start) {
+            changed.extend_from_slice(indices);
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        Some(changed)
     }
 
     pub fn rich(&self) -> &RichDocument {
@@ -295,7 +363,7 @@ impl WordEditor {
 
     pub fn paragraph_index(&self, id: &str) -> Option<usize> {
         let paragraphs = &self.doc.paragraphs;
-        let key = (self.generation, paragraphs.as_ptr() as usize, paragraphs.len());
+        let key = (self.structure_generation, paragraphs.as_ptr() as usize, paragraphs.len());
         let mut index = self.index.borrow_mut();
         if index.key != Some(key) {
             index.map.clear();
@@ -312,18 +380,32 @@ impl WordEditor {
         self.paragraph_index(id).map(|i| &self.doc.paragraphs[i])
     }
 
-    /// The text and runs as shown: the original text in the Original view.
-    pub fn shown(&self, paragraph: &Paragraph) -> (String, Vec<Run>) {
+    /// The text as shown without cloning runs.
+    pub fn shown_text_str<'a>(&self, paragraph: &'a Paragraph) -> &'a str {
+        if self.original_view && paragraph.original_runs.is_some() {
+            paragraph.original_text.as_deref().unwrap_or(&paragraph.text)
+        } else {
+            &paragraph.text
+        }
+    }
+
+    /// The runs as shown without cloning.
+    pub fn shown_runs<'a>(&self, paragraph: &'a Paragraph) -> &'a [Run] {
         if self.original_view
             && let Some(runs) = &paragraph.original_runs
         {
-            return (paragraph.original_text.clone().unwrap_or_else(|| paragraph.text.clone()), runs.clone());
+            return runs;
         }
-        (paragraph.text.clone(), paragraph.runs.clone())
+        &paragraph.runs
+    }
+
+    /// The text and runs as shown: the original text in the Original view.
+    pub fn shown(&self, paragraph: &Paragraph) -> (String, Vec<Run>) {
+        (self.shown_text_str(paragraph).to_string(), self.shown_runs(paragraph).to_vec())
     }
 
     fn shown_text(&self, id: &str) -> String {
-        self.paragraph(id).map(|p| self.shown(p).0).unwrap_or_default()
+        self.paragraph(id).map(|p| self.shown_text_str(p).to_string()).unwrap_or_default()
     }
 
     pub fn is_collapsed(&self) -> bool {
@@ -366,8 +448,8 @@ impl WordEditor {
     fn clamp(&self, position: &TextPosition) -> TextPosition {
         match self.paragraph(&position.paragraph_id) {
             Some(p) => {
-                let text = self.shown(p).0;
-                TextPosition { paragraph_id: p.id.clone(), offset: snap_back(&text, position.offset) }
+                let text = self.shown_text_str(p);
+                TextPosition { paragraph_id: p.id.clone(), offset: snap_back(text, position.offset) }
             }
             None => TextPosition { paragraph_id: self.doc.paragraphs.first().map(|p| p.id.clone()).unwrap_or_default(), offset: 0 },
         }
@@ -389,7 +471,7 @@ impl WordEditor {
 
     pub fn select_all(&mut self) {
         let (Some(first), Some(last)) = (self.doc.paragraphs.first(), self.doc.paragraphs.last()) else { return };
-        let end = self.shown(last).0.len();
+        let end = self.shown_text_str(last).len();
         self.anchor = TextPosition { paragraph_id: first.id.clone(), offset: 0 };
         self.focus = TextPosition { paragraph_id: last.id.clone(), offset: end };
     }
@@ -423,7 +505,7 @@ impl WordEditor {
             }
             if index > 0 {
                 let prev = &self.doc.paragraphs[index - 1];
-                return TextPosition { paragraph_id: prev.id.clone(), offset: self.shown(prev).0.len() };
+                return TextPosition { paragraph_id: prev.id.clone(), offset: self.shown_text_str(prev).len() };
             }
         }
         from.clone()
@@ -447,7 +529,7 @@ impl WordEditor {
     pub fn move_to_document_edge(&mut self, end: bool, extend: bool) {
         let paragraph = if end { self.doc.paragraphs.last() } else { self.doc.paragraphs.first() };
         let Some(paragraph) = paragraph else { return };
-        let offset = if end { self.shown(paragraph).0.len() } else { 0 };
+        let offset = if end { self.shown_text_str(paragraph).len() } else { 0 };
         let target = TextPosition { paragraph_id: paragraph.id.clone(), offset };
         self.set_caret(target, extend);
     }
@@ -456,13 +538,21 @@ impl WordEditor {
 
     fn perform(&mut self, next: OfficeDocument, after: Option<TextRange>) {
         let prior = std::mem::replace(&mut self.doc, next);
-        self.undo.push(Snapshot { doc: prior, anchor: self.anchor.clone(), focus: self.focus.clone(), generation: self.generation });
+        self.undo.push(HistoryEntry {
+            state: HistoryState::Snapshot(prior),
+            anchor: self.anchor.clone(),
+            focus: self.focus.clone(),
+            generation: self.generation,
+        });
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
         self.generation = self.next_generation;
         self.next_generation += 1;
+        self.structure_generation = fresh_structure_generation();
+        self.text_edits.clear();
+        self.stats.set(None);
         if let Some(range) = after {
             self.anchor = range.anchor;
             self.focus = range.focus;
@@ -470,6 +560,50 @@ impl WordEditor {
         self.anchor = self.clamp(&self.anchor);
         self.focus = self.clamp(&self.focus);
         self.error = None;
+    }
+
+    fn record_text_patch(&mut self, changed_paragraphs: Vec<usize>, word_delta: isize, utf16_delta: isize) {
+        self.text_seq += 1;
+        if self.text_edits.len() >= TEXT_EDIT_LOG_LIMIT {
+            self.text_edits.pop_front();
+        }
+        self.text_edits.push_back((self.text_seq, changed_paragraphs));
+        if let Some((words, utf16)) = self.stats.get() {
+            self.stats.set(Some(((words as isize + word_delta) as usize, (utf16 as isize + utf16_delta) as usize)));
+        }
+    }
+
+    fn apply_text_edits(&mut self, edits: &[TextEdit], after: Option<TextRange>) -> Result<(), String> {
+        let use_in_place = matches!(&self.doc, OfficeDocument::Docx(d) if !d.edits_invalidate_derived(edits));
+        if use_in_place {
+            let OfficeDocument::Docx(docx) = &mut self.doc else { unreachable!() };
+            if let Some(patch) = docx.replace_text_in_place(edits).map_err(message)? {
+                self.undo.push(HistoryEntry {
+                    state: HistoryState::TextDelta { inverse: patch.inverse, revision: patch.previous_revision },
+                    anchor: self.anchor.clone(),
+                    focus: self.focus.clone(),
+                    generation: self.generation,
+                });
+                if self.undo.len() > UNDO_LIMIT {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+                self.generation = self.next_generation;
+                self.next_generation += 1;
+                self.record_text_patch(patch.changed_paragraphs, patch.word_delta, patch.utf16_delta);
+            }
+            if let Some(range) = after {
+                self.anchor = range.anchor;
+                self.focus = range.focus;
+            }
+            self.anchor = self.clamp(&self.anchor);
+            self.focus = self.clamp(&self.focus);
+            self.error = None;
+            return Ok(());
+        }
+        let next = replace_rich_text(&self.doc, edits).map_err(message)?;
+        self.perform(next, after);
+        Ok(())
     }
 
     fn reject(&mut self, reason: impl Into<String>) {
@@ -482,17 +616,37 @@ impl WordEditor {
         if !self.can_mutate() {
             return;
         }
-        let Some(snapshot) = (if from_undo { self.undo.pop() } else { self.redo.pop() }) else { return };
-        let current = Snapshot {
-            doc: std::mem::replace(&mut self.doc, snapshot.doc),
+        let Some(entry) = (if from_undo { self.undo.pop() } else { self.redo.pop() }) else { return };
+        let current_state = match entry.state {
+            HistoryState::Snapshot(doc) => {
+                let prior = std::mem::replace(&mut self.doc, doc);
+                self.structure_generation = fresh_structure_generation();
+                self.text_edits.clear();
+                self.stats.set(None);
+                HistoryState::Snapshot(prior)
+            }
+            HistoryState::TextDelta { inverse, revision } => {
+                let OfficeDocument::Docx(docx) = &mut self.doc else { return };
+                match docx.restore_text_in_place(&inverse, revision) {
+                    Ok(Some(patch)) => {
+                        self.record_text_patch(patch.changed_paragraphs, patch.word_delta, patch.utf16_delta);
+                        HistoryState::TextDelta { inverse: patch.inverse, revision: patch.previous_revision }
+                    }
+                    Ok(None) => HistoryState::TextDelta { inverse, revision: self.doc.revision },
+                    Err(_) => return,
+                }
+            }
+        };
+        let current = HistoryEntry {
+            state: current_state,
             anchor: self.anchor.clone(),
             focus: self.focus.clone(),
             generation: self.generation,
         };
         if from_undo { self.redo.push(current) } else { self.undo.push(current) }
-        self.generation = snapshot.generation;
-        self.anchor = self.clamp(&snapshot.anchor);
-        self.focus = self.clamp(&snapshot.focus);
+        self.generation = entry.generation;
+        self.anchor = self.clamp(&entry.anchor);
+        self.focus = self.clamp(&entry.focus);
         self.error = None;
     }
 
@@ -589,8 +743,7 @@ impl WordEditor {
             }
         }
         if !edits.is_empty() {
-            let next = replace_rich_text(&self.doc, &edits).map_err(|error| error.message)?;
-            self.perform(next, None);
+            self.apply_text_edits(&edits, None)?;
         }
         Ok(count)
     }
@@ -624,12 +777,12 @@ impl WordEditor {
     }
 
     fn replace_in_paragraph(&mut self, paragraph_id: &str, start: usize, end: usize, text: &str) -> bool {
-        let Some(paragraph) = self.paragraph(paragraph_id).cloned() else { return false };
         let caret = |offset: usize| {
             let p = TextPosition { paragraph_id: paragraph_id.to_string(), offset };
             TextRange { anchor: p.clone(), focus: p }
         };
         if self.tracking {
+            let Some(paragraph) = self.paragraph(paragraph_id).cloned() else { return false };
             let images = self.doc.images.iter().any(|i| i.paragraph_id == paragraph_id);
             if paragraph.runs.len() != 1
                 || paragraph.original_runs.as_ref().is_some_and(|r| r.len() > 1)
@@ -655,23 +808,28 @@ impl WordEditor {
             }
             return self.apply_then(vec![Operation::TrackParagraphText { paragraph_id: paragraph_id.into(), text: next, author }], Some(caret(start + text.len())));
         }
-        if !paragraph.revision_ids.is_empty() {
+        let input = {
+            let Some(paragraph) = self.paragraph(paragraph_id) else { return false };
+            if !paragraph.revision_ids.is_empty() {
+                None
+            } else {
+                Some(paragraph_input(paragraph, start, end, text))
+            }
+        };
+        let Some(input) = input else {
             self.reject("This paragraph has tracked changes. Accept or reject them, or turn on paragraph text tracking, before editing it.");
             return false;
-        }
-        match paragraph_input(&paragraph, start, end, text) {
+        };
+        match input {
             Ok((edits, after)) if edits.is_empty() => {
                 let range = caret(after);
                 self.select(range.anchor, range.focus);
                 true
             }
-            Ok((edits, after)) => match replace_rich_text(&self.doc, &edits) {
-                Ok(next) => {
-                    self.perform(next, Some(caret(after)));
-                    true
-                }
-                Err(error) => {
-                    self.reject(error.message);
+            Ok((edits, after)) => match self.apply_text_edits(&edits, Some(caret(after))) {
+                Ok(()) => true,
+                Err(reason) => {
+                    self.reject(reason);
                     false
                 }
             },
@@ -1243,8 +1401,21 @@ impl WordEditor {
         self.apply(vec![Operation::DeleteComment { comment_id: id.into() }])
     }
 
+    fn text_stats(&self) -> (usize, usize) {
+        if let Some(stats) = self.stats.get() {
+            return stats;
+        }
+        let stats = (self.doc.text.split_whitespace().count(), self.doc.text.encode_utf16().count());
+        self.stats.set(Some(stats));
+        stats
+    }
+
     pub fn word_count(&self) -> usize {
-        self.doc.text.split_whitespace().count()
+        self.text_stats().0
+    }
+
+    pub fn text_utf16_len(&self) -> usize {
+        self.text_stats().1
     }
 }
 

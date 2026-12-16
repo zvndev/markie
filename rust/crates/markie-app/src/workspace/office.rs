@@ -583,14 +583,17 @@ pub(super) fn file_status(untitled: bool, dirty: bool) -> (&'static str, &'stati
 /// The right side of the strip: `49 words · DOCX`, and a note past the
 /// first million characters (UTF-16 units, as JavaScript counts them).
 pub(super) fn word_summary(text: &str, format: FormatKind) -> String {
-    let words = text.split_whitespace().count();
+    word_summary_counts(text.split_whitespace().count(), text.encode_utf16().count(), format)
+}
+
+fn word_summary_counts(words: usize, utf16_len: usize, format: FormatKind) -> String {
     let format = match format {
         FormatKind::Docx => "DOCX",
         FormatKind::Rtf => "RTF",
         FormatKind::Odt => "ODT",
         _ => "DOC",
     };
-    let long = text.encode_utf16().count() > 1024 * 1024;
+    let long = utf16_len > 1024 * 1024;
     format!("{words} words · {format}{}", if long { " · First 1M characters searchable" } else { "" })
 }
 
@@ -610,7 +613,7 @@ fn status_strip(office: &OfficeDoc, untitled: bool, format: FormatKind, cx: &mut
     let (label, detail) = file_status(untitled, view.editor.is_dirty());
     let line = super::doc_toolbar::status_line(label, detail);
     let detail = super::ui::device_words(detail);
-    let summary = word_summary(&view.editor.rich().text, format);
+    let summary = word_summary_counts(view.editor.word_count(), view.editor.text_utf16_len(), format);
     h_flex()
         .id("office-status")
         .flex_none()

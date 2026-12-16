@@ -106,6 +106,43 @@ cargo test -p markie-office-view --release --lib zoom_cost -- --ignored --nocapt
 cargo test -p markie-office-view --release --lib type_cost -- --ignored --nocapture
 ```
 
+### Real pages in Page view (ENG-9525)
+
+Date: 2026-12-16, branch `rs/word-pages`. Page view now draws real pages (see [WORD-FIDELITY.md](WORD-FIDELITY.md#lane-p-pages-eng-9525)): pagination runs over every block whenever a height changes, and each page near the view is built with its slices of blocks, header and footer. The benchmarks above are unchanged and open Word files in Page view, so they time the new pages.
+
+- **A scroll frame costs 0.7 to 0.8 ms** at 50 and 500 pages, in both windows. Continuous view, on the same branch under the same load, cost 1.4 to 2.4 ms.
+- **A key costs 1.3 to 1.7 ms.** Opening the 500-page file costs 168 to 179 ms; the view then measures the rest 48 blocks a frame, at about 4 ms a frame, over 87 frames.
+- **A zoom step at the end of the 500-page file** still lays out every block in one frame, 271 to 437 ms. The frame after it now costs 2 to 4 ms, not 34 to 56: the pages are exact after that one frame.
+- **A switch to Page view** lays out the blocks above the view in its first frame and paginates the rest as they are measured: 16 ms at the start of the file, 280 to 305 ms at the end.
+- **A typed character** costs 12.7 to 13.2 ms at 50 pages and 114 to 125 ms at 500. The edit in `markie-office`, as the test times it, is all but 0.9 to 1.4 ms of it at either length.
+
+Medians of three runs, under a load average of 10 to 18, so lower than the tables above, which ran under 60 to 960. All times are ms.
+
+| Window | Document | Open | Scroll frame | Key | First frame after a zoom step |
+|---|---|---|---|---|---|
+| Mac | 50 pages | 27 | 0.78 | 1.62 | 34 |
+| Mac | 500 pages | 169 | 0.80 | 1.53 | 351 |
+| iPad-sized | 50 pages | 37 | 0.72 | 1.32 | 41 |
+| iPad-sized | 500 pages | 179 | 0.77 | 1.65 | 406 |
+
+After merging lane Q's floating objects (#217), three more runs under a load average of 11 to 15 gave scroll frames of 0.84 to 1.26 ms and keys of 1.6 to 2.4 ms. The fixture has no objects, so the difference from the table is the merged code's per-frame checks, or load. After merging lane R's text work (#214) as well, three runs under a load average of 15 to 20 gave scroll frames of 0.76 to 1.41 ms, keys of 1.4 to 3.1 ms, and first frames after a zoom step of 361 to 469 ms at 500 pages.
+
+Setting footnotes at the foot of their page (P7) costs nothing measurable. The builds before and after it were run in turn, three times each, under a load average of 330 to 480 from other builds: both gave scroll frames of 0.83 to 1.9 ms and first frames after a zoom step of 420 to 1,800 ms at 500 pages, the spread coming from the load. At 500 pages the best scroll frames were 0.83 ms before and 0.93 ms after in the Mac window, and 1.16 ms before and 0.90 ms after in the iPad-sized one: neither build is ahead.
+
+After the review fixes on #221, one run under a load average of 7 gave scroll frames of 0.92 to 1.15 ms, keys of 1.5 to 2.7 ms and first frames after a zoom step of 420 to 425 ms at 500 pages, in line with the runs above.
+
+A long table split across pages used to cost a frame per page it reached. Each built page laid out the whole table and clipped it to its slice, and a caret in the table built every page the table reached. The new benchmark `long_table_cost` opens a table of 1200 rows of 8 one-line cells, 49 pages, in Page view, with the caret in it. Each built page now lays out only the rows its slice shows, and only the page that shows the caret's line is built with the pages near the view. Release build, under a load average of 6 to 9:
+
+| Long table, iPad-sized window | Before | After |
+|---|---|---|
+| Frame at the top, caret in the first row | 5,365 ms, 470,401 text layouts | 14.1 ms, 400 text layouts |
+| Frame at the top, caret in row 600 | 5,449 ms, 470,401 text layouts | 19.6 ms, 600 text layouts |
+| Scroll frame in the middle | 5,430 ms | 21.7 ms |
+
+Before is the same tree with fix 5 switched off, three frames each; after is 20 frames each and 60 scroll frames. What a frame still costs is the cells on screen: about 0.035 ms a text layout. A table is measured once, by one copy that lays out every row, and again only when its content or the look changes.
+
+The first build of real pages cost 5 to 7 ms a scroll frame, at 50 pages as at 500. The row that holds a page's columns had no set minimum width, so taffy asked every paragraph on a built page for its narrowest width, and `FlowText` laid each one out unwrapped and then wrapped again, every frame: about 120 layouts a frame where Continuous view does 16. Each column's minimum width is now its width (`view_page.rs` `page_element`). A run of pages off the view is one spacer, so a frame lays out a few elements however long the document is.
+
 ## Large documents (editors 7.9)
 
 Date: 2026-11-28, branch `t3/markie-rs-large-file-speed` (from `t3/markie-rs-perf-79`), against Electron Markie 0.9.7 (main e8440384 on Electron 42.11.18). Three runs of each, medians. The first timed run, on branch `t3/markie-rs-perf-79` before these fixes, is the "Before" column.

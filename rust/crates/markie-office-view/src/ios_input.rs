@@ -189,7 +189,7 @@ mod imp {
                 }
                 let Some(item) = painted.get(&id) else { continue };
                 let shown = self.ios_display(&id);
-                out.extend(item.layout.selection_rects(text::utf16_range_to_utf8(&shown, part)));
+                out.extend(item.selection_rects(text::utf16_range_to_utf8(&shown, part)));
             }
             out
         }
@@ -204,7 +204,7 @@ mod imp {
             let position = self.ios_position(range.start)?;
             let painted = self.painted.borrow();
             let item = painted.get(&position.paragraph_id)?;
-            let (start, line_height) = item.layout.caret(position.offset);
+            let (start, line_height) = item.caret(position.offset);
             Some(Bounds::from_corners(start, point(start.x + px(1.), start.y + line_height)))
         }
 

@@ -390,7 +390,8 @@ fn effect_copies(effect: TextEffect, color: &mut Hsla, paper: Hsla, size: Pixels
     let dark = color.l < 0.2;
     let light = color.l > 0.9;
     let step = (size / 20.0).max(px(1.));
-    let thin = (size / 24.0).max(px(0.75));
+    // LibreOffice draws an outline's copies one device pixel out.
+    let thin = (size / 40.0).max(px(0.5));
     let shadow = |d: Pixels| FlowCopy { offset: point(d, d), color: if dark { hsla(0., 0., 0.75, 1.) } else { black() } };
     let ink = *color;
     let zero = px(0.);

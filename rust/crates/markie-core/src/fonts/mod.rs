@@ -316,6 +316,28 @@ pub fn office_font_families(font_name: &str, embedded_alias: Option<&str>) -> Ve
     out
 }
 
+/// Word's own font names the registry has no stand-in for, painted on
+/// screen with the nearest bundled face (docs/rust-port/WORD-FIDELITY.md):
+/// Calibri Light is Calibri's light cut, and Aptos, Word's default since
+/// 2023, has no metric-compatible open font, so Source Sans 3 draws it.
+/// Screen only: exported files and the Markdown registry keep their stacks.
+const WORD_SCREEN_STAND_INS: &[(&str, &str)] = &[
+    ("calibri light", "carlito"),
+    ("aptos", "source-sans"),
+    ("aptos display", "source-sans"),
+    ("aptos narrow", "source-sans"),
+    ("aptos light", "source-sans"),
+    ("aptos semibold", "source-sans"),
+    ("aptos extrabold", "source-sans"),
+    ("aptos black", "source-sans"),
+];
+
+fn word_screen_stand_in(name: &str) -> Option<&'static BundledFamily> {
+    let name = name.trim().to_lowercase();
+    let (_, id) = WORD_SCREEN_STAND_INS.iter().find(|(n, _)| *n == name)?;
+    REGISTRY.bundled.iter().find(|f| f.id == *id)
+}
+
 /// The first family of [`office_font_families`] this computer can paint: the
 /// embedded alias, the real font when installed, else the stand-in, else the
 /// name itself (the text system then falls back as it always did).
@@ -328,7 +350,7 @@ pub fn office_native_family(font_name: &str, embedded_alias: Option<&str>) -> Op
     }
     let name = font_name.trim();
     if is_installed(name) == Some(false)
-        && let Some(sub) = substitute_for(name)
+        && let Some(sub) = substitute_for(name).or_else(|| word_screen_stand_in(name))
     {
         return Some(native::native_name(&sub.id).unwrap_or_else(|| sub.family.clone()));
     }
@@ -459,6 +481,13 @@ mod tests {
         set_installed_families(["Georgia".to_string()]);
         assert_eq!(office_native_family("Georgia", None).as_deref(), Some("Georgia"));
         assert_eq!(office_native_family("Cambria", None).as_deref(), Some("Caladea"));
+        if is_installed("Aptos") == Some(false) {
+            assert_eq!(office_native_family("Aptos", None).as_deref(), Some(native::native_name("source-sans").as_deref().unwrap_or("Source Sans 3")));
+            assert_eq!(substitute_for("Aptos"), None, "the Markdown registry keeps no Aptos stand-in");
+        }
+        if is_installed("Calibri Light") == Some(false) {
+            assert_eq!(office_native_family("Calibri Light", None).as_deref(), Some(native::native_name("carlito").as_deref().unwrap_or("Carlito")));
+        }
         assert_eq!(office_native_family("Brand Sans", None).as_deref(), Some("Brand Sans"), "no stand-in: the name itself");
         // A document's own embedded copy comes first, under its private name.
         assert_eq!(office_native_family("Cambria", Some("Markie Doc 1 Cambria")).as_deref(), Some("Markie Doc 1 Cambria"));

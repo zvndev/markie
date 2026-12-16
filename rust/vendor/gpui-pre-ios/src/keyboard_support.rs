@@ -152,6 +152,26 @@ pub(crate) fn tap_reached_caret(caret_top: f32, caret_bottom: f32, tap_y: f32, s
     tap_y >= caret_top - reach && tap_y <= caret_bottom + reach
 }
 
+/// Whether a tap GPUI handled below the last line reached the text: the
+/// caret now sits on the document's last line (`last_line_top` is the top
+/// of the line the document ends on), as a tap in the empty page under a
+/// short document leaves it, and the tap is under that line but not past
+/// the bottom of the editor's area (`area_bottom`, when known). A tap on a
+/// footer under the text leaves the caret where it was, so it counts only
+/// if the caret was on the last line already. Notes raises its keyboard for
+/// such a tap.
+pub(crate) fn tap_below_last_line(
+    caret_top: f32,
+    caret_bottom: f32,
+    last_line_top: f32,
+    tap_y: f32,
+    area_bottom: Option<f32>,
+) -> bool {
+    (caret_top - last_line_top).abs() <= 1.
+        && tap_y > caret_bottom
+        && area_bottom.is_none_or(|bottom| tap_y <= bottom)
+}
+
 /// The text a hardware key types into a focused field whose on-screen
 /// keyboard is held down: its character, unless a command, control or
 /// function modifier makes it a shortcut, or it types nothing visible.
@@ -308,6 +328,19 @@ mod tests {
         // A line with no height still reaches the slop.
         assert!(tap_reached_caret(240., 240., 245., 6.));
         assert!(!tap_reached_caret(240., 240., 250., 6.));
+    }
+
+    #[test]
+    fn a_tap_under_the_last_line_reaches_the_text() {
+        // A short document's last line is 225 to 253; the editor ends at 1376.
+        assert!(tap_below_last_line(225., 253., 225., 649., Some(1376.)));
+        // Not with the caret on an earlier line (a tap on a footer leaves it there).
+        assert!(!tap_below_last_line(160., 190., 225., 649., Some(1376.)));
+        // Not above the caret's line, nor past the editor.
+        assert!(!tap_below_last_line(225., 253., 225., 240., Some(1376.)));
+        assert!(!tap_below_last_line(225., 253., 225., 1380., Some(1376.)));
+        // With no editor bounds, the whole space under the line.
+        assert!(tap_below_last_line(225., 253., 225., 1380., None));
     }
 
     #[test]

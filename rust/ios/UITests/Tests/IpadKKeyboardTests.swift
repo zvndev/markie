@@ -477,6 +477,119 @@ final class IpadKKeyboardTests: XCTestCase {
         XCTAssertTrue(lines.contains { $0.contains("Qx") && $0.contains("ine 002") }, "they went in at the tap, on line 002: \(lines)")
     }
 
+    /// A second Markdown document in Markie's folder, for a test to open by
+    /// a tap rather than a launch argument.
+    @discardableResult
+    func extraFixture(_ name: String, _ text: String) -> String? {
+        guard let folder = simData?.appendingPathComponent("Documents/Markie") else { return nil }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent(name)
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+        return url.path
+    }
+
+    /// 14. A document opened by a tap, on a Search result, opens with the
+    /// keyboard down, though the Search field had it up. The tap's own
+    /// handling holds the keyboard for the new editor; the tap must not end
+    /// that hold as a tap outside the text would.
+    func testK14SearchResultTapOpensWithoutKeyboard() throws {
+        guard let doc = fixture() else { return XCTFail("SIM_DATA is not set") }
+        extraFixture("searchable-k.md", "# Searchable target K\n\nA document lane K opens from a Search result.\n")
+        launch([doc])
+        skipWelcome()
+        XCTAssertEqual(overlap(), 0, "the first document opened without the keyboard")
+        at(25, 137).tap()   // Search, under New in the rail
+        step(2)
+        app.typeText("Searchable target")
+        step(3)
+        shot("14-0-search-results")
+        XCTAssertGreaterThan(overlap(), 100, "the Search field had the keyboard up")
+        let seen = read("K14 results")
+        // The result row, under RESULTS: its file name, or its first lines.
+        guard let results = find("RESULTS", in: seen),
+              let hit = seen.first(where: { $0.frame.minY > results.frame.maxY && ($0.text.localizedCaseInsensitiveContains("searchable-k") || $0.text.contains("lane K opens")) })
+        else { return XCTFail("no Search result for the second document") }
+        at(hit.frame.midX, hit.frame.midY).tap()
+        step(3)
+        shot("14-1-opened-from-search")
+        log("K14 opened: overlap \(overlap()), keyboards \(app.keyboards.count), trace \(traceLines().filter { $0.contains("keyboard hold") || $0.hasPrefix("keyboard overlap") || $0.hasPrefix("tap check") }.suffix(6))")
+        let opened = read("K14 opened")
+        XCTAssertNil(find("RESULTS", in: opened), "the Search panel closed")
+        XCTAssertNotNil(opened.first { $0.text.contains("Searchable target K") && !$0.text.contains("#") }, "the Search result's document is open")
+        XCTAssertEqual(overlap(), 0, "the document opened from a tap keeps the keyboard down")
+        XCTAssertEqual(app.keyboards.count, 0, "no keyboard shows")
+        // A tap in its text still raises the keyboard.
+        if let line = find("A document lane K opens", in: opened) {
+            at(line.frame.midX, line.frame.midY).tap()
+            step(2)
+            XCTAssertGreaterThan(overlap(), 100, "a tap in the opened document's text raises the keyboard")
+        }
+    }
+
+    /// 15. New, then Markdown, after a document opened without the keyboard:
+    /// the blank page takes the keyboard, and typing lands in it. The blank
+    /// page reuses the held document's editor.
+    func testK15NewMarkdownAfterHeldDocument() throws {
+        guard let doc = fixture() else { return XCTFail("SIM_DATA is not set") }
+        launch([doc])
+        skipWelcome()
+        XCTAssertEqual(overlap(), 0, "the document opened without the keyboard")
+        at(25, 97).tap()    // New, at the top of the rail
+        step(2)
+        shot("15-0-new-menu")
+        let seen = read("K15 new")
+        guard let markdown = seen.first(where: { $0.text.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("Markdown") == .orderedSame }) else {
+            return XCTFail("no Markdown choice on the New sheet")
+        }
+        at(markdown.frame.midX, markdown.frame.midY).tap()
+        step(3)
+        shot("15-1-blank-page")
+        log("K15 blank page: overlap \(overlap()), keyboards \(app.keyboards.count)")
+        XCTAssertGreaterThan(overlap(), 100, "the blank page takes the keyboard")
+        app.typeText("Blank page words")
+        step(2)
+        XCTAssertNotNil(find("Blank page words", in: read("K15 typed")), "typing lands in the blank page")
+    }
+
+    /// 16. A tap in the empty page under a short document's last line raises
+    /// the keyboard, as in Notes: the editor puts the caret at the end.
+    func testK16TapUnderShortDocumentRaisesKeyboard() throws {
+        guard let doc = extraFixture("short-k.md", "# Short K\n\nOne line of lane K text.\n") else { return XCTFail("SIM_DATA is not set") }
+        launch([doc])
+        skipWelcome()
+        guard let line = find("One line of lane K", in: read("K16 open")) else { return XCTFail("the short document is not on screen") }
+        XCTAssertEqual(overlap(), 0, "the document opened without the keyboard")
+        at(line.frame.midX, line.frame.maxY + 400).tap()
+        step(2)
+        shot("16-0-tap-under-last-line")
+        log("K16 tap under the last line: overlap \(overlap()), keyboards \(app.keyboards.count), trace \(traceLines().filter { $0.hasPrefix("tap check") || $0.contains("keyboard hold") }.suffix(4))")
+        XCTAssertGreaterThan(overlap(), 100, "a tap under the last line raises the keyboard")
+    }
+
+    /// 17. The keyboard coming up over a Word document leaves the page where
+    /// it was: the text keeps its place and size, and only less of it shows.
+    /// Uses lane C's selection.docx (scripts/ios-uitest-selection.sh seeds it).
+    func testK17KeyboardKeepsWordPageInPlace() throws {
+        guard let folder = simData?.appendingPathComponent("Documents/Markie") else { return XCTFail("SIM_DATA is not set") }
+        let docx = folder.appendingPathComponent("selection.docx")
+        guard FileManager.default.fileExists(atPath: docx.path) else { throw XCTSkip("selection.docx is not seeded (run scripts/ios-uitest-selection.sh)") }
+        launch([docx.path])
+        skipWelcome()
+        step(2)
+        XCTAssertEqual(overlap(), 0, "the Word document opened without the keyboard")
+        guard let before = find("alpha bravo", in: read("K17 before")) else { return XCTFail("the Word text is not on screen") }
+        shot("17-0-word-keyboard-down")
+        at(before.frame.maxX - 20, before.frame.midY).tap()
+        step(3)
+        XCTAssertGreaterThan(overlap(), 100, "a tap in the Word text raises the keyboard")
+        shot("17-1-word-keyboard-up")
+        guard let after = find("alpha bravo", in: read("K17 after")) else { return XCTFail("the Word text left the screen when the keyboard came up") }
+        log("K17 alpha bravo: before \(before.frame), after \(after.frame)")
+        XCTAssertEqual(after.frame.minX, before.frame.minX, accuracy: 6, "the line kept its place across")
+        XCTAssertEqual(after.frame.midY, before.frame.midY, accuracy: 6, "the line kept its place down")
+        XCTAssertEqual(after.frame.height, before.frame.height, accuracy: 3, "the text kept its size")
+    }
+
     /// 8. A long press on a document opened without the keyboard selects a
     /// word and shows the edit menu (lanes C and G).
     func testK8LongPressOnUnfocusedDocument() throws {

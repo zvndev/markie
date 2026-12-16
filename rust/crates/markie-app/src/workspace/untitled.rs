@@ -145,7 +145,9 @@ impl Workspace {
             self.load_rich(&text, cx);
             self.focus_rich(window, cx);
         }
-        if !keys {
+        if keys {
+            self.open_with_keyboard(window);
+        } else {
             self.open_without_keyboard(window);
         }
         window.set_window_title(&name);

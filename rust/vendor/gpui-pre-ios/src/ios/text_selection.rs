@@ -423,27 +423,42 @@ fn on_line(line: Bounds<Pixels>, point: Point<Pixels>) -> bool {
 
 /// Markie patch (lane K): whether the caret sits within a line of `point`,
 /// inside the editor's width, as after a tap in the text, or in the gap
-/// between two of its blocks, placed it there (`tap_reached_caret`). None
-/// when there is a selection, not a caret, or the editor gives no caret
-/// bounds.
+/// between two of its blocks, placed it there (`tap_reached_caret`); or the
+/// tap was in the empty page under the last line and left the caret on it
+/// (`tap_below_last_line`). None when there is a selection, not a caret, or
+/// the editor gives no caret bounds.
 pub(super) fn caret_near_tap(handler: &mut PlatformInputHandler, point: Point<Pixels>) -> Option<bool> {
     let selection = handler.selected_text_range(false)?.range;
     if !selection.is_empty() {
         return None;
     }
-    let caret = handler.bounds_for_range(selection)?;
-    let across = handler
-        .element_bounds()
-        .is_none_or(|bounds| point.x >= bounds.left() && point.x <= bounds.right());
-    Some(
-        across
-            && crate::keyboard_support::tap_reached_caret(
-                f32::from(caret.top()),
-                f32::from(caret.bottom()),
-                f32::from(point.y),
-                f32::from(LINE_SLOP),
-            ),
-    )
+    let caret = handler.bounds_for_range(selection.clone())?;
+    let element = handler.element_bounds();
+    let across = element.is_none_or(|bounds| point.x >= bounds.left() && point.x <= bounds.right());
+    let tap_y = f32::from(point.y);
+    let (caret_top, caret_bottom) = (f32::from(caret.top()), f32::from(caret.bottom()));
+    let near = crate::keyboard_support::tap_reached_caret(caret_top, caret_bottom, tap_y, f32::from(LINE_SLOP));
+    // Where the document ends, only for a tap under the caret's line: a far
+    // end may not be laid out, and asking costs a lookup.
+    let below = across && !near && tap_y > caret_bottom && {
+        let last_line = super::text_input::document_range(handler)
+            .and_then(|document| handler.bounds_for_range(document.end..document.end));
+        super::trace::trace!("tap under the caret's line, the document's last line at {:?}", last_line.map(|line| f32::from(line.top())));
+        last_line.is_some_and(|line| {
+            crate::keyboard_support::tap_below_last_line(
+                caret_top,
+                caret_bottom,
+                f32::from(line.top()),
+                tap_y,
+                element.map(|bounds| f32::from(bounds.bottom())),
+            )
+        })
+    };
+    super::trace::trace!(
+        "tap check: tap {point:?}, caret {caret_top}..{caret_bottom} at {}, element {element:?}, near {near}, below the last line {below}",
+        selection.start,
+    );
+    Some(across && (near || below))
 }
 
 /// Whether a single tap belongs to UIKit: on the selection, or on the caret.

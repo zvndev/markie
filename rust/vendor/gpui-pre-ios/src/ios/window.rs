@@ -978,17 +978,25 @@ impl IosWindowState {
             }
             _ => {}
         }
+        let holds = self.text_input_view.keyboard_hold_count();
         self.input_callback
             .with(|callback| callback(PlatformInput::Touch(event)));
-        self.release_hold_after_tap();
+        self.release_hold_after_tap(holds);
     }
 
     /// Markie patch (lane K): after GPUI has handled a tap, a keyboard held
     /// for the focused text comes up if the tap was in that text: the caret
     /// is now within a line of the tap. Where the touch started is not
     /// enough: a scrolled editor's element can be its first screen of content.
-    fn release_hold_after_tap(&self) {
+    /// A tap whose own handling started a hold (`holds` is the count from
+    /// before it) leaves that hold alone: a tap that opens a document, or
+    /// switches its mode, keeps the keyboard down for the new editor.
+    fn release_hold_after_tap(&self, holds: u64) {
         let Some(position) = self.hold_tap.take() else { return };
+        if self.text_input_view.keyboard_hold_count() != holds {
+            super::trace::trace!("tap at {position:?} started a keyboard hold; kept");
+            return;
+        }
         let started_in_text = self.touch_start_text.borrow().is_some();
         let in_text = self
             .with_input_handler(|handler| text_selection::caret_near_tap(handler, position))

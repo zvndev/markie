@@ -138,6 +138,9 @@ pub(super) struct TextInputIvars {
     /// Markie patch (lane K): the keyboard held down for a focused field
     /// (`hold_keyboard`).
     keyboard_hold: Cell<KeyboardHold<gpui::FocusId>>,
+    /// Markie patch (lane K): how many holds `hold_keyboard` has started, so
+    /// a tap can tell whether its own handling started one.
+    keyboard_holds: Cell<u64>,
 }
 
 /// Markie patch (lane G): what UIKit knows about the focused text.
@@ -644,6 +647,7 @@ impl TextInputView {
             sync_pending: Cell::new(false),
             absorb_sync: Cell::new(false),
             keyboard_hold: Cell::new(KeyboardHold::Off),
+            keyboard_holds: Cell::new(0),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -966,8 +970,15 @@ impl TextInputView {
     /// long press or another field (`KeyboardHold`). The field keeps GPUI's
     /// focus, so its shortcuts and its selection gestures still work.
     pub(super) fn hold_keyboard(&self) {
+        self.ivars().keyboard_holds.set(self.ivars().keyboard_holds.get().wrapping_add(1));
         self.ivars().keyboard_hold.set(KeyboardHold::Next);
         self.set_keyboard_visible(false);
+    }
+
+    /// Markie patch (lane K): how many holds have started. A tap compares it
+    /// before and after GPUI handles it (`release_hold_after_tap`).
+    pub(super) fn keyboard_hold_count(&self) -> u64 {
+        self.ivars().keyboard_holds.get()
     }
 
     /// Markie patch (lane K): whether the keyboard is held down for the
@@ -1090,7 +1101,7 @@ fn contains_range(outer: &Range<usize>, inner: &Range<usize>) -> bool {
     outer.start <= inner.start && inner.start <= inner.end && inner.end <= outer.end
 }
 
-fn document_range(handler: &mut PlatformInputHandler) -> Option<Range<usize>> {
+pub(super) fn document_range(handler: &mut PlatformInputHandler) -> Option<Range<usize>> {
     handler
         .text_input_editable_range()
         .or_else(|| handler.text_length_utf16().map(|length| 0..length))

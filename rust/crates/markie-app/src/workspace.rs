@@ -962,7 +962,9 @@ impl Workspace {
                 }
                 // On the Mac the document always takes the keyboard; on iPad
                 // only with a hardware keyboard (`opens_with_keyboard`).
-                if !self.opens_with_keyboard() {
+                if self.opens_with_keyboard() {
+                    self.open_with_keyboard(window);
+                } else {
                     self.open_without_keyboard(window);
                 }
                 if let Some(reg) = &self.registry {
@@ -1470,6 +1472,17 @@ impl Workspace {
     /// takes no room and counts as down. Always false on the Mac.
     fn keyboard_down(&self, window: &Window) -> bool {
         !self.opens_with_keyboard() && chrome::keyboard_inset(window) <= 0.
+    }
+
+    /// iPad: the document's editor takes the keyboard even if it was held
+    /// down for the document before. The rich and source editors are one
+    /// each, so a new document reuses the held editor, and gpui_ios keeps a
+    /// hold for the same editor. Never called on the Mac.
+    fn open_with_keyboard(&self, window: &mut Window) {
+        #[cfg(target_os = "ios")]
+        window.request_virtual_keyboard();
+        #[cfg(not(target_os = "ios"))]
+        let _ = window;
     }
 
     /// iPad: the document's editor keeps the focus it was just given, so its

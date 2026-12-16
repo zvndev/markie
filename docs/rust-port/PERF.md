@@ -129,6 +129,18 @@ After merging lane Q's floating objects (#217), three more runs under a load ave
 
 Setting footnotes at the foot of their page (P7) costs nothing measurable. The builds before and after it were run in turn, three times each, under a load average of 330 to 480 from other builds: both gave scroll frames of 0.83 to 1.9 ms and first frames after a zoom step of 420 to 1,800 ms at 500 pages, the spread coming from the load. At 500 pages the best scroll frames were 0.83 ms before and 0.93 ms after in the Mac window, and 1.16 ms before and 0.90 ms after in the iPad-sized one: neither build is ahead.
 
+After the review fixes on #221, one run under a load average of 7 gave scroll frames of 0.92 to 1.15 ms, keys of 1.5 to 2.7 ms and first frames after a zoom step of 420 to 425 ms at 500 pages, in line with the runs above.
+
+A long table split across pages used to cost a frame per page it reached. Each built page laid out the whole table and clipped it to its slice, and a caret in the table built every page the table reached. The new benchmark `long_table_cost` opens a table of 1200 rows of 8 one-line cells, 49 pages, in Page view, with the caret in it. Each built page now lays out only the rows its slice shows, and only the page that shows the caret's line is built with the pages near the view. Release build, under a load average of 6 to 9:
+
+| Long table, iPad-sized window | Before | After |
+|---|---|---|
+| Frame at the top, caret in the first row | 5,365 ms, 470,401 text layouts | 14.1 ms, 400 text layouts |
+| Frame at the top, caret in row 600 | 5,449 ms, 470,401 text layouts | 19.6 ms, 600 text layouts |
+| Scroll frame in the middle | 5,430 ms | 21.7 ms |
+
+Before is the same tree with fix 5 switched off, three frames each; after is 20 frames each and 60 scroll frames. What a frame still costs is the cells on screen: about 0.035 ms a text layout. A table is measured once, by one copy that lays out every row, and again only when its content or the look changes.
+
 The first build of real pages cost 5 to 7 ms a scroll frame, at 50 pages as at 500. The row that holds a page's columns had no set minimum width, so taffy asked every paragraph on a built page for its narrowest width, and `FlowText` laid each one out unwrapped and then wrapped again, every frame: about 120 layouts a frame where Continuous view does 16. Each column's minimum width is now its width (`view_page.rs` `page_element`). A run of pages off the view is one spacer, so a frame lays out a few elements however long the document is.
 
 ## Large documents (editors 7.9)

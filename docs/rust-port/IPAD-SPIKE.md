@@ -262,11 +262,12 @@ scripts/ios-uitest-all.sh <out-dir>        # every lane's tests
 
 The out dir gets `summary.txt`, with one line per test and the totals, beside `xcodebuild.log`, the screenshots and each lane's log. The script exits non-zero when a test fails or the export check finds no PDF in On My iPad.
 
-Four tests skip by design:
+Five tests skip by design:
 
 - I2, the Cloud sign-in, unless `I_CLOUD`, `I_EMAIL` and `I_PASSWORD` name a scratch server and a made-up account on it. `ios-uitest-library-cloud.sh` says how to start one.
 - Lane H's large-file perf test. Only `scripts/ios-perf-large.sh` runs it.
 - Lane H's two manual probes, which run only with `H_PROBE` set.
+- Lane O's Word fidelity shots, `WordFidelityOTests`. Only `scripts/ios-word-fidelity.sh` runs them, with its list of Word files.
 
 Each lane's own script still runs that lane's tests alone, seeded the same way:
 
@@ -275,11 +276,12 @@ Each lane's own script still runs that lane's tests alone, seeded the same way:
 | `ios-uitest.sh <out-dir> [Class/test]` | The spike's steps, or any one test |
 | `ios-uitest-files.sh` | Lane B, `LaneBFilesTests` |
 | `ios-uitest-selection.sh` | Lane G, G1 to G9 |
-| `ios-uitest-editors.sh` | Lane H, H1 to H7 and the editor walks |
+| `ios-uitest-editors.sh` | Lane H, H1 to H7 and the editor walks; lane N's `testNTypeAfterOutsideChange` when named |
 | `ios-uitest-library-cloud.sh` | Lane I, `IpadILibraryCloudTests` |
 | `ios-uitest-audit.sh` | Lane J, `AuditJTests` |
 | `ios-uitest-safe-save.sh` | Lane J, `SafeSaveJTests` |
 | `ios-perf-large.sh <out-dir> <fixture>...` | Lane H's perf test |
+| `ios-word-fidelity.sh <list> <out-dir>` | Lane O, `WordFidelityOTests` |
 
 `L_LAUNCHES=<n>` makes LaunchLTests' L2 relaunch Markie n times instead of 4. Lane L ([ENG-9511](https://gocircular.dev/s/g85j63t)) ran it with 100.
 

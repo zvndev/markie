@@ -84,6 +84,16 @@ pub fn tops(slots: &[Slot]) -> Vec<f32> {
 /// surroundings within `spare` are drawn wherever they are (the caret's
 /// block and the anchor's).
 pub fn plan(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], budget: usize) -> Plan {
+    plan_from(slots, view, spare, near, budget, false)
+}
+
+/// `plan`, with every block above the view drawn in the flow when `above`
+/// is set: the frame after the zoom, the view mode or the sheet's width
+/// changed, when every height is an estimate. Those blocks then sit at their
+/// laid-out heights under the scroll offset, as when every block was drawn,
+/// so the view lands on the same text. It costs that one frame what every
+/// frame cost before.
+pub fn plan_from(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], budget: usize, above: bool) -> Plan {
     let tops = tops(slots);
     let mut windows = vec![(view.start - spare, view.end + spare)];
     for &block in near.iter().filter(|&&b| b < slots.len()) {
@@ -97,12 +107,12 @@ pub fn plan(slots: &[Slot], view: Range<f32>, spare: f32, near: &[usize], budget
     for (i, slot) in slots.iter().enumerate() {
         let (top, bottom) = (tops[i], tops[i + 1]);
         let is_near = near.contains(&i);
-        let seen = is_near || windows.iter().any(|&(lo, hi)| bottom >= lo && top <= hi);
+        let seen = is_near || (above && top < view.start) || windows.iter().any(|&(lo, hi)| bottom >= lo && top <= hi);
         let unmeasured = slot.height.is_none();
         let float = Piece::Float(i, top);
         let piece = if seen {
             // An estimate wholly above the view would move it when drawn.
-            if unmeasured && slot.estimated && bottom <= view.start && !is_near { Some(float) } else { Some(Piece::Draw(i)) }
+            if unmeasured && slot.estimated && bottom <= view.start && !is_near && !above { Some(float) } else { Some(Piece::Draw(i)) }
         } else if unmeasured && !slot.estimated {
             Some(Piece::Draw(i))
         } else if unmeasured {
@@ -271,6 +281,17 @@ mod tests {
         far[35].height = None;
         far[35].estimated = false;
         assert!(super::plan(&far, 0.0..100.0, 0.0, &[], 0).pieces.contains(&Piece::Draw(35)));
+    }
+
+    #[test]
+    fn after_a_zoom_every_block_above_the_view_is_drawn_in_the_flow() {
+        let s = slots(&[None; 30]);
+        // Each counts as 10, so the view at 200 starts in block 20.
+        let plan = plan_from(&s, 200.0..230.0, 0.0, &[], 0, true);
+        let drawn: Vec<usize> = plan.pieces.iter().filter_map(|p| if let Piece::Draw(i) = p { Some(*i) } else { None }).collect();
+        assert_eq!(drawn, (0..=23).collect::<Vec<_>>());
+        assert!(!plan.pieces.iter().any(|p| matches!(p, Piece::Float(..))));
+        assert_eq!(plan.anchor, Some((20, 200.0)));
     }
 
     #[test]

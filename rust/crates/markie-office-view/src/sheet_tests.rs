@@ -152,6 +152,51 @@ fn a_caret_far_from_the_view_keeps_its_paragraph_drawn() {
     assert!(drawn, "{focus} is drawn so its caret and input geometry are known");
 }
 
+#[::core::prelude::v1::test]
+fn a_zoom_or_a_mode_change_mid_document_lands_where_drawing_every_block_does() {
+    let bytes = fixture(12);
+    let mut app = test_app();
+    let mut all = open_view(&mut app, &bytes, size(px(1180.), px(820.)));
+    let mut lazy = open_view(&mut app, &bytes, size(px(1180.), px(820.)));
+    all.update(|v, _, _| v.draw_all = true);
+    settle(&mut app, &mut all);
+    settle(&mut app, &mut lazy);
+    let max = f32::from(extent(&all).0);
+    let on_screen = |all: &Window, lazy: &Window, when: &str| {
+        assert_eq!(lazy.read(|v, _| v.scroll.offset()), all.read(|v, _| v.scroll.offset()), "{when}");
+        let view = all.read(|v, _| v.scroll.bounds());
+        let some = painted(lazy);
+        let every: Vec<_> = painted(all).into_iter().filter(|(_, b)| b.bottom() > view.top() && b.top() < view.bottom()).collect();
+        assert!(every.len() > 3, "{when}");
+        for (id, bounds) in every {
+            assert_eq!(some.iter().find(|(i, _)| *i == id).map(|(_, b)| *b), Some(bounds), "{id} {when}");
+        }
+    };
+    for y in [max * 0.45, max * 0.9] {
+        scroll(&mut app, &mut all, y);
+        scroll(&mut app, &mut lazy, y);
+        // Zoom steps as a pinch or Cmd-plus makes them, then a mode switch:
+        // the very first frame after each shows the same text in the same place.
+        for (zoom, mode) in [(1.25, ViewMode::Page), (0.75, ViewMode::Page), (0.75, ViewMode::Continuous), (1.1, ViewMode::Continuous), (1.0, ViewMode::Page)] {
+            for window in [&mut all, &mut lazy] {
+                window.update(|v, _, cx| {
+                    v.set_zoom(zoom);
+                    v.mode = mode;
+                    cx.notify();
+                });
+                draw(&mut app, window);
+            }
+            on_screen(&all, &lazy, &format!("the frame after zoom {zoom} in {mode:?}, from {y:.0}"));
+            draw(&mut app, &all);
+            draw(&mut app, &lazy);
+            on_screen(&all, &lazy, &format!("the frame after that, zoom {zoom} in {mode:?}"));
+        }
+        settle(&mut app, &mut all);
+        settle(&mut app, &mut lazy);
+        on_screen(&all, &lazy, "settled");
+    }
+}
+
 /// An editable document the engine makes: `count` paragraphs of differing length.
 fn editable(app: &mut TestApp, count: usize) -> Window {
     let text: Vec<String> = (0..count).map(|i| format!("Paragraph {i}: {}", "Markie lays out every word of this line. ".repeat(1 + i % 7))).collect();

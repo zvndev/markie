@@ -134,6 +134,9 @@ struct SheetState {
     anchor: Option<(usize, f32)>,
     /// The blocks last frame measured out of the flow, and the size each counted as.
     floated: Vec<(usize, f32)>,
+    /// What the continuous column's width follows besides the zoom: the
+    /// window's width, the outline, the tool panel and the scrollbar.
+    frame: Option<(u32, bool, bool, bool)>,
 }
 
 /// The heights a frame's blocks were laid out at: (block, width, height),
@@ -1371,7 +1374,12 @@ impl WordView {
         let doc_key = (self.editor.generation(), self.editor.rich().paragraphs.as_ptr() as usize, self.editor.original_view);
         let look_key = (self.zoom.to_bits(), self.mode);
         let keys = (doc_key, look_key);
-        let changed = self.sheet.doc != Some(doc_key) || self.sheet.look != Some(look_key);
+        let look_changed = self.sheet.look != Some(look_key);
+        let changed = self.sheet.doc != Some(doc_key) || look_changed;
+        // The column may be about to change width: its blocks are laid out again.
+        let frame = (f32::from(window.viewport_size().width).to_bits(), self.outline, self.tool.is_some(), self.scroll.max_offset().y > px(0.5));
+        let reframed = self.mode == ViewMode::Continuous && self.sheet.frame.is_some_and(|f| f != frame);
+        self.sheet.frame = Some(frame);
         if changed {
             self.rebuild_sheet(doc_key, look_key, window);
         }
@@ -1421,7 +1429,11 @@ impl WordView {
             .into_iter()
             .filter_map(|id| self.sheet.block_of.get(id.as_str()).copied())
             .collect();
-        let plan = sheet::plan(&self.sheet.slots, top..top + height, (height * 0.5).max(200.0), &near, sheet::MEASURE_PER_FRAME);
+        // After a zoom, a view-mode or a width change every height is an
+        // estimate: the blocks above the view are laid out again in the flow
+        // so the view lands where it did when every block was drawn.
+        let above = look_changed || resized || reframed;
+        let plan = sheet::plan_from(&self.sheet.slots, top..top + height, (height * 0.5).max(200.0), &near, sheet::MEASURE_PER_FRAME, above);
         self.sheet.anchor = plan.anchor;
         self.sheet.floated = sheet::floated(&plan.pieces, &self.sheet.slots);
         if plan.more {

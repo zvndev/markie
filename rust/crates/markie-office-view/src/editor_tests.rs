@@ -507,3 +507,141 @@ fn a_restored_revision_opens_unsaved_until_saved() {
     editor.mark_saved();
     assert!(!editor.is_dirty());
 }
+
+#[test]
+fn incremental_typing_undo_redo_and_mixed_structural_history_round_trip() {
+    let original = export_rich_document(&create_rich_document(Format::Docx, "First line\nSecond line\nThird line").unwrap()).unwrap();
+    let mut editor = WordEditor::new(open_rich_document(Format::Docx, &original).unwrap());
+    let assert_stats = |ed: &WordEditor| {
+        assert_eq!(ed.word_count(), ed.rich().text.split_whitespace().count());
+        assert_eq!(ed.text_utf16_len(), ed.rich().text.encode_utf16().count());
+    };
+    assert_stats(&editor);
+
+    // Type several characters (including surrogate-pair emoji and whitespace) across paragraphs.
+    caret(&mut editor, 0, 5);
+    for ch in [" ", "new", " 🚀"] {
+        assert!(editor.replace_selection(ch));
+        assert_stats(&editor);
+    }
+    // Structural edit (bold on a range) interleaved with incremental typing.
+    select(&mut editor, (1, 0), (1, 6));
+    assert!(editor.toggle_bold());
+    assert_stats(&editor);
+
+    // More incremental typing after structural edit.
+    caret(&mut editor, 2, 5);
+    assert!(editor.replace_selection(" edited"));
+    assert_stats(&editor);
+
+    // Structural split (Enter) then more typing.
+    caret(&mut editor, 0, 5);
+    assert!(editor.split());
+    assert!(editor.replace_selection("inserted "));
+    assert_stats(&editor);
+
+    let final_texts = texts(editor.rich());
+    let final_saved = editor.export().unwrap();
+    assert_eq!(texts(&open_rich_document(Format::Docx, &final_saved).unwrap()), final_texts);
+
+    // Undo every step back to the original document.
+    let mut steps = 0;
+    while editor.can_undo() {
+        editor.undo();
+        assert_stats(&editor);
+        steps += 1;
+    }
+    assert_eq!(steps, 7);
+    assert!(!editor.is_dirty());
+    assert_eq!(editor.export().unwrap(), original, "undoing mixed delta + snapshot history restores exact original bytes");
+
+    // Redo every step forward and confirm exact match.
+    for _ in 0..steps {
+        assert!(editor.can_redo());
+        editor.redo();
+        assert_stats(&editor);
+    }
+    assert!(!editor.can_redo());
+    assert_eq!(texts(editor.rich()), final_texts);
+    assert_eq!(texts(&reopen(&editor)), final_texts);
+}
+
+#[test]
+fn undo_limit_with_incremental_deltas_stays_consistent() {
+    let mut editor = word("start ");
+    caret(&mut editor, 0, 6);
+    for i in 0..110usize {
+        let ch = ((b'a' + (i % 26) as u8) as char).to_string();
+        assert!(editor.replace_selection(&ch));
+    }
+    let full = editor.rich().paragraphs[0].text.clone();
+    assert_eq!(full.len(), 6 + 110);
+
+    let mut undone = 0;
+    while editor.can_undo() {
+        editor.undo();
+        undone += 1;
+    }
+    assert_eq!(undone, 100);
+    assert_eq!(editor.rich().paragraphs[0].text.len(), 6 + 10);
+
+    for _ in 0..100 {
+        editor.redo();
+    }
+    assert_eq!(editor.rich().paragraphs[0].text, full);
+    assert_eq!(texts(&reopen(&editor)), [full]);
+}
+
+#[test]
+fn word_autosave_recovery_round_trips_incremental_edits_and_undo() {
+    use markie_core::office_recovery::RecoveryStore;
+
+    let tmp = std::env::temp_dir().join(format!("markie-word-recovery-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let doc_path = tmp.join("draft.docx");
+    let store = RecoveryStore::new(&tmp);
+
+    let initial_bytes = export_rich_document(&create_rich_document(Format::Docx, "Para one\nPara two\nPara three").unwrap()).unwrap();
+    let mut editor = WordEditor::new(open_rich_document(Format::Docx, &initial_bytes).unwrap());
+
+    // Initial baseline revision (as on open).
+    let r0 = store.put(&doc_path, "docx", &editor.export().unwrap()).unwrap();
+    store.mark_exported(&doc_path, r0.revision).unwrap();
+
+    // Incremental typing in paragraph 1 -> autosave recovery revision.
+    caret(&mut editor, 1, 8);
+    assert!(editor.replace_selection(" updated"));
+    let rev1_bytes = editor.export().unwrap();
+    let r1 = store.put(&doc_path, "docx", &rev1_bytes).unwrap();
+    assert_ne!(r1.revision, r0.revision);
+
+    // More typing in paragraph 2 -> autosave recovery revision.
+    caret(&mut editor, 2, 10);
+    assert!(editor.replace_selection(" finished"));
+    let rev2_bytes = editor.export().unwrap();
+    let r2 = store.put(&doc_path, "docx", &rev2_bytes).unwrap();
+
+    // Undo paragraph 2 edit -> autosave recovery revision.
+    editor.undo();
+    let rev3_bytes = editor.export().unwrap();
+    let r3 = store.put(&doc_path, "docx", &rev3_bytes).unwrap();
+    assert_eq!(r3.sha256, r1.sha256);
+
+    // Verify restoring revision 2 from recovery opens with exact text.
+    let (restored_bytes, _) = store.restore(&doc_path, r2.revision).unwrap();
+    let restored_doc = open_rich_document(Format::Docx, &restored_bytes).unwrap();
+    assert_eq!(texts(&restored_doc), ["Para one", "Para two updated", "Para three finished"]);
+
+    // Redo, save, and mark exported.
+    editor.redo();
+    let saved_bytes = editor.export().unwrap();
+    editor.mark_saved();
+    assert!(!editor.is_dirty());
+    let r_saved = store.put(&doc_path, "docx", &saved_bytes).unwrap();
+    store.mark_exported(&doc_path, r_saved.revision).unwrap();
+    assert_eq!(store.index(&doc_path).unwrap().exported_revision, Some(r_saved.revision));
+    assert_eq!(texts(&open_rich_document(Format::Docx, &saved_bytes).unwrap()), ["Para one", "Para two updated", "Para three finished"]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

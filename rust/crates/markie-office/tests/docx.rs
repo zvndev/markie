@@ -194,3 +194,167 @@ fn bounds_edits_and_handles_self_closing_text_nodes() {
     assert_eq!(open_docx(&export(&edited), ZipLimits { max_entry_bytes: 2000, ..DEFAULT_ZIP_LIMITS }).unwrap().text, "new");
     assert!(replace_docx_text(&d, &edit("p0:r0", &"A".repeat(3000))).unwrap_err().message.contains("limit"));
 }
+
+#[test]
+fn large_docx_multi_paragraph_incremental_edits_round_trip_and_preserve_untouched_xml() {
+    let theme_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Cambria"/><a:ea typeface="MS Mincho"/><a:cs typeface="Times New Roman"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Yu Gothic"/><a:cs typeface="Arial"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+    let styles_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="minorHAnsi"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style></w:styles>"#
+    );
+    let mut paragraphs_xml = Vec::new();
+    for i in 0..700 {
+        let p_xml = match i {
+            0 => r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Synthetic Benchmark Title</w:t></w:r></w:p>"#.to_string(),
+            5 => r#"<w:p><w:r><w:t>Prefix </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bold span</w:t></w:r><w:r><w:t> suffix</w:t></w:r></w:p>"#.to_string(),
+            10 => r#"<w:p><w:proofErr w:type="spellStart"/><w:r><w:t>edited proofing paragraph</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p>"#.to_string(),
+            11 => r#"<w:p><w:proofErr w:type="spellStart"/><w:r><w:lastRenderedPageBreak/><w:t>untouched proofing paragraph</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p>"#.to_string(),
+            _ => format!(r#"<w:p><w:r><w:t>Synthetic paragraph {i} with sample words for large file round trip verification.</w:t></w:r></w:p>"#),
+        };
+        paragraphs_xml.push(p_xml);
+    }
+    let body_xml = paragraphs_xml.join("");
+    let original_bytes = fixture(|e| {
+        body(e, &body_xml);
+        e.push(ZipEntry::new(
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<Relationships xmlns="{REL}"><Relationship Id="rId2" Type="{R}/styles" Target="styles.xml"/><Relationship Id="rId3" Type="{R}/theme" Target="theme/theme1.xml"/></Relationships>"#
+            ),
+        ));
+        e.push(ZipEntry::new("word/styles.xml", styles_xml.clone()));
+        e.push(ZipEntry::new("word/theme/theme1.xml", theme_xml));
+        change_xml(e, "[Content_Types].xml", |x| {
+            x.replace(
+                "</Types>",
+                r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#,
+            )
+        });
+    });
+
+    let mut doc = open(&original_bytes);
+    assert!(doc.can_edit);
+    assert_eq!(doc.paragraphs.len(), 700);
+
+    // Edit several paragraphs in place: heading, multi-run, XML entities,
+    // theme script switch (ASCII -> Japanese), middle, end, and one edited+reverted.
+    let title_run = doc.paragraphs[0].runs[0].id.clone();
+    let multi_mid_run = doc.paragraphs[5].runs[1].id.clone();
+    let proof_run = doc.paragraphs[10].runs[0].id.clone();
+    let theme_run = doc.paragraphs[250].runs[0].id.clone();
+    let revert_run = doc.paragraphs[350].runs[0].id.clone();
+    let revert_orig = doc.paragraphs[350].runs[0].text.clone();
+    let tail_run = doc.paragraphs[699].runs[0].id.clone();
+
+    assert!(doc.edits_invalidate_derived(&edit(&proof_run, "updated proofing")));
+    assert!(!doc.edits_invalidate_derived(&edit(&title_run, "Updated Title")));
+
+    // First edit on proof_run strips proofErr; second edit on the same paragraph does not re-invalidate.
+    doc.replace_text_in_place(&edit(&proof_run, "cleaned proofing text")).unwrap().unwrap();
+    assert!(!doc.edits_invalidate_derived(&edit(&proof_run, "cleaned proofing text 2")));
+    doc.replace_text_in_place(&edit(&proof_run, "cleaned proofing text 2")).unwrap().unwrap();
+
+    // Multi-step typing on the same run plus XML escaping.
+    doc.replace_text_in_place(&edit(&title_run, "Updated <Title>")).unwrap().unwrap();
+    doc.replace_text_in_place(&edit(&title_run, "Updated <Title> & Notes")).unwrap().unwrap();
+
+    // Edit middle run of a multi-run paragraph (surrounding runs must remain untouched).
+    doc.replace_text_in_place(&edit(&multi_mid_run, "STRONG SPAN")).unwrap().unwrap();
+
+    // Switch script from ASCII (Cambria) -> high-ANSI Latin (Calibri) -> non-Latin Japanese (None)
+    // and verify resolved theme font updates identically to a fresh open.
+    let theme_run_latin = doc.paragraphs[249].runs[0].id.clone();
+    assert_eq!(doc.paragraphs[249].runs[0].resolved_style.as_ref().and_then(|s| s.font_family.as_deref()), Some("Cambria"));
+    doc.replace_text_in_place(&edit(&theme_run_latin, "éèê")).unwrap().unwrap();
+    assert_eq!(doc.paragraphs[249].runs[0].resolved_style.as_ref().and_then(|s| s.font_family.as_deref()), Some("Calibri"));
+
+    assert_eq!(doc.paragraphs[250].runs[0].resolved_style.as_ref().and_then(|s| s.font_family.as_deref()), Some("Cambria"));
+    doc.replace_text_in_place(&edit(&theme_run, "日本語テキスト")).unwrap().unwrap();
+    assert_eq!(doc.paragraphs[250].runs[0].resolved_style.as_ref().and_then(|s| s.font_family.as_deref()), None);
+
+    // Edit and revert paragraph 350 back to its exact original text.
+    let patch = doc.replace_text_in_place(&edit(&revert_run, "temporary text")).unwrap().unwrap();
+    doc.restore_text_in_place(&patch.inverse, patch.previous_revision).unwrap().unwrap();
+
+    // Edit final paragraph.
+    doc.replace_text_in_place(&edit(&tail_run, "Final edited line.")).unwrap().unwrap();
+
+    // Atomicity check: failing edits leave the in-memory document untouched.
+    let before_rev = doc.revision;
+    let before_text = doc.paragraphs[699].text.clone();
+    assert!(doc.replace_text_in_place(&edit(&tail_run, "bad\ttext")).is_err());
+    assert!(doc.replace_text_in_place(&edit(&tail_run, "bad\u{0}text")).is_err());
+    assert!(doc.replace_text_in_place(&edit("missing:run", "nope")).is_err());
+    assert_eq!(doc.revision, before_rev);
+    assert_eq!(doc.paragraphs[699].text, before_text);
+
+    // Save, reopen, and compare every paragraph, run, and resolved style.
+    let saved_bytes = export(&doc);
+    let reopened = open(&saved_bytes);
+    assert_eq!(reopened.paragraphs.len(), doc.paragraphs.len());
+    assert_eq!(reopened.text, doc.text);
+    assert_eq!(reopened.page_layout, doc.page_layout);
+    for (i, (in_mem, disk)) in doc.paragraphs.iter().zip(&reopened.paragraphs).enumerate() {
+        assert_eq!(in_mem.text, disk.text, "paragraph {i} text mismatch");
+        assert_eq!(in_mem.style_id, disk.style_id, "paragraph {i} style_id mismatch");
+        assert_eq!(in_mem.runs.len(), disk.runs.len(), "paragraph {i} run count mismatch");
+        for (r, (a, b)) in in_mem.runs.iter().zip(&disk.runs).enumerate() {
+            assert_eq!(a.text, b.text, "paragraph {i} run {r} text mismatch");
+            assert_eq!(a.style, b.style, "paragraph {i} run {r} style mismatch");
+            assert_eq!(a.resolved_style, b.resolved_style, "paragraph {i} run {r} resolved_style mismatch");
+        }
+    }
+
+    // Untouched ZIP parts must be byte-identical.
+    for untouched_part in ["[Content_Types].xml", "_rels/.rels", "word/_rels/document.xml.rels", "word/styles.xml", "word/theme/theme1.xml"] {
+        assert_eq!(part(&saved_bytes, untouched_part), part(&original_bytes, untouched_part), "untouched part {untouched_part} changed");
+    }
+
+    // Untouched paragraphs (including untouched proofing/page-break cache and reverted paragraph)
+    // keep exact original XML, while the edited proofing paragraph stripped its proofErr markers.
+    let saved_doc_xml = part(&saved_bytes, "word/document.xml").unwrap();
+    assert!(saved_doc_xml.contains(&paragraphs_xml[1]), "untouched paragraph 1 XML changed");
+    assert!(saved_doc_xml.contains(&paragraphs_xml[11]), "untouched proofing/lastRenderedPageBreak paragraph 11 XML changed");
+    assert!(saved_doc_xml.contains(&paragraphs_xml[350]), "reverted paragraph 350 did not restore exact original XML");
+    assert_eq!(reopened.paragraphs[350].text, revert_orig);
+    assert!(saved_doc_xml.contains("<w:r><w:t>Prefix </w:t></w:r>"), "untouched sibling run in paragraph 5 changed");
+    assert!(saved_doc_xml.contains("<w:r><w:t> suffix</w:t></w:r>"), "untouched sibling run in paragraph 5 changed");
+    assert!(saved_doc_xml.contains("cleaned proofing text 2"));
+    assert!(!saved_doc_xml.contains(r#"<w:proofErr w:type="spellStart"/><w:r><w:t xml:space="preserve">cleaned proofing text 2"#));
+    assert!(saved_doc_xml.contains("Updated &lt;Title&gt; &amp; Notes"));
+}
+
+#[test]
+fn deferred_text_edits_materialize_cleanly_before_structural_operations() {
+    use markie_office::docx::{apply_docx_operations, replace_docx_range};
+    use markie_office::model::{Operation, RunFormat, TextPosition, TextRange};
+
+    let mut doc = create_docx("Alpha line\nBeta line\nGamma line").unwrap();
+    let r0 = doc.paragraphs[0].runs[0].id.clone();
+    let r2 = doc.paragraphs[2].runs[0].id.clone();
+
+    // Deferred in-place text edits on paragraphs 0 and 2.
+    doc.replace_text_in_place(&edit(&r0, "Alpha edited")).unwrap().unwrap();
+    doc.replace_text_in_place(&edit(&r2, "Gamma edited")).unwrap().unwrap();
+
+    // Structural range edit (split paragraph 1) must materialize pending edits first.
+    let p1 = doc.paragraphs[1].id.clone();
+    let split = replace_docx_range(
+        &doc,
+        &TextRange { anchor: TextPosition { paragraph_id: p1.clone(), offset: 4 }, focus: TextPosition { paragraph_id: p1, offset: 4 } },
+        "\n",
+    )
+    .unwrap();
+    let mut doc = split.document;
+    assert_eq!(doc.paragraphs.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["Alpha edited", "Beta", " line", "Gamma edited"]);
+
+    // Another deferred edit followed by a formatting operation (bold).
+    let r1 = doc.paragraphs[1].runs[0].id.clone();
+    doc.replace_text_in_place(&edit(&r1, "Beta bold")).unwrap().unwrap();
+    let mut doc = apply_docx_operations(&doc, &[Operation::FormatRun { run_id: r1, style: RunFormat { bold: Some(Some(true)), ..Default::default() } }]).unwrap();
+    let r1_after = doc.paragraphs[1].runs[0].id.clone();
+    doc.replace_text_in_place(&edit(&r1_after, "Beta bold!")).unwrap().unwrap();
+
+    let reopened = open(&export(&doc));
+    assert_eq!(reopened.paragraphs.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["Alpha edited", "Beta bold!", " line", "Gamma edited"]);
+    assert_eq!(reopened.paragraphs[1].runs[0].style.bold, Some(true));
+}

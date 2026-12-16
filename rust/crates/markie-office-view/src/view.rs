@@ -249,6 +249,10 @@ pub(crate) const MAX_TABLE_DEPTH: usize = 8;
 struct SheetState {
     doc: Option<DocKey>,
     look: Option<LookKey>,
+    /// The `WordEditor::structure_generation` and `text_seq` this sheet reflects,
+    /// so in-place run-text edits only re-hash the touched blocks.
+    last_structure: Option<u64>,
+    last_text_seq: u64,
     /// The width of the sheet's content the heights were measured at.
     width: Option<f32>,
     slots: Vec<Slot>,
@@ -779,10 +783,10 @@ impl WordView {
     /// The text shown for a paragraph: the engine's, the original's in the
     /// Original view, with any marked text spliced in.
     fn display_text(&self, paragraph: &Paragraph) -> String {
-        let shown = self.editor.shown(paragraph).0;
+        let shown = self.editor.shown_text_str(paragraph);
         match &self.composition {
             Some(c) if c.paragraph_id == paragraph.id && c.end <= shown.len() => format!("{}{}{}", &shown[..c.start], c.text, &shown[c.end..]),
-            _ => shown,
+            _ => shown.to_string(),
         }
     }
 
@@ -851,7 +855,7 @@ impl WordView {
         self.commit_composition();
         let Some(position) = self.hit(event.position) else { return };
         self.goal_x = None;
-        let text = self.editor.paragraph(&position.paragraph_id).map(|p| self.editor.shown(p).0).unwrap_or_default();
+        let text = self.editor.paragraph(&position.paragraph_id).map(|p| self.editor.shown_text_str(p).to_string()).unwrap_or_default();
         match event.click_count {
             2 => {
                 let word = text::word_at(&text, position.offset);
@@ -969,7 +973,7 @@ impl WordView {
         let footnote = self.in_footnote(&focus.paragraph_id);
         let same = |p: &&Paragraph| self.in_footnote(&p.id) == footnote;
         let other = if down { paragraphs[index + 1..].iter().find(same) } else { paragraphs[..index].iter().rev().find(same) }?;
-        let end = self.editor.shown(other).0.len();
+        let end = self.editor.shown_text_str(other).len();
         let offset = match painted.get(&other.id).and_then(|p| p.line_of(0).map(|(_, lines)| (p, lines))) {
             Some((p, lines)) => p.index_on_line(if down { 0 } else { lines.saturating_sub(1) }, x, None).unwrap_or(if down { 0 } else { end }),
             None if down => 0,
@@ -1128,10 +1132,22 @@ impl WordView {
     /// The text runs of a paragraph, split where the selection and the marked
     /// text start and end.
     fn text_runs(&self, paragraph: &Paragraph, display: &mut String, colors: &PageColors) -> Vec<FlowRun> {
-        let (shown, runs) = self.editor.shown(paragraph);
-        let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let shown = self.editor.shown_text_str(paragraph);
+        let runs = self.editor.shown_runs(paragraph);
+        let runs_match_shown = {
+            let mut at = 0usize;
+            let mut matched = true;
+            for r in runs {
+                if !shown[at..].starts_with(&r.text) {
+                    matched = false;
+                    break;
+                }
+                at += r.text.len();
+            }
+            matched && at == shown.len()
+        };
         // (length, run index) over the shown text.
-        let base: Vec<(usize, Option<usize>)> = if joined == shown {
+        let base: Vec<(usize, Option<usize>)> = if runs_match_shown {
             runs.iter().enumerate().map(|(i, r)| (r.text.len(), Some(i))).collect()
         } else {
             vec![(shown.len(), None)]
@@ -1238,9 +1254,9 @@ impl WordView {
             Some(c) if at >= c.end => at + c.text.len() - (c.end - c.start),
             _ => at,
         };
-        let (_, runs) = self.editor.shown(paragraph);
+        let runs = self.editor.shown_runs(paragraph);
         let mut at = 0;
-        for run in &runs {
+        for run in runs {
             if let Some(mark) = run.display.note_mark.as_deref().filter(|m| !m.is_empty()) {
                 let look = layout::run_look(run, paragraph);
                 let size = px(look.size_points as f32 * PX_PER_POINT * zoom);
@@ -1795,10 +1811,10 @@ impl WordView {
         }
     }
 
-    /// Decode the document's pictures, once per version of the document.
+    /// Decode the document's pictures, once per structural version of the document.
     fn refresh_images(&mut self) {
         let doc = self.editor.doc();
-        let key = (self.editor.generation(), doc.images.as_ptr() as usize);
+        let key = (self.editor.structure_generation(), doc.images.as_ptr() as usize);
         if self.images_key == Some(key) {
             return;
         }
@@ -2022,7 +2038,6 @@ impl WordView {
             }
             ViewMode::Continuous => (f32::from(window.viewport_size().width) - 60.0).min(960.0 * self.zoom) - 64.0 * self.zoom,
         });
-        let original = self.editor.original_view;
         // The sheet's blocks: the body, then the notes' paragraphs, each kind under its separator.
         // Page view sets a footnote with a mark in the body at its page's foot, under the page's own separator.
         let mut blocks = doc.blocks.clone();
@@ -2069,33 +2084,11 @@ impl WordView {
         let mut slots = Vec::with_capacity(blocks.len());
         let mut collapse = px(0.);
         for (i, block) in blocks.iter().enumerate() {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
             let (id, hint) = match block {
-                Block::Paragraph(id) => {
-                    block_of.insert(id.clone(), i);
-                    let hint = by_paragraph.get(id).copied().unwrap_or_default();
-                    match self.editor.paragraph(id) {
-                        Some(p) => sheet::hash_paragraph(&mut h, p, original),
-                        None => id.hash(&mut h),
-                    }
-                    self.hash_pictures(&mut h, id);
-                    // The drop cap it draws, or that it is one drawn by the next.
-                    if let Some(p) = self.sheet.drops.get(id).and_then(|cap| self.editor.paragraph(cap)) {
-                        sheet::hash_paragraph(&mut h, p, original);
-                    }
-                    (self.sheet.dropped.contains(id), self.sheet.rules.contains(id)).hash(&mut h);
-                    (hint.before, hint.after).hash(&mut h);
-                    (id, hint)
-                }
-                Block::Table(id) => {
-                    if let Some(table) = doc.tables.iter().find(|t| &t.id == id) {
-                        self.hash_table(&mut h, table, i, &mut block_of, 0);
-                    }
-                    (id, BreakHint::default())
-                }
+                Block::Paragraph(id) => (id, by_paragraph.get(id).copied().unwrap_or_default()),
+                Block::Table(id) => (id, BreakHint::default()),
             };
-            f32::from(collapse).to_bits().hash(&mut h);
-            let stamp = h.finish();
+            let stamp = self.block_stamp(i, block, hint, collapse, Some(&mut block_of));
             let mut cuts = None;
             let mut marks = None;
             let mut splits = None;
@@ -2146,6 +2139,101 @@ impl WordView {
         self.sheet.marks = marks;
         self.sheet.block_of = block_of;
         self.sheet.blocks = blocks;
+        self.sheet.last_structure = Some(self.editor.structure_generation());
+        self.sheet.last_text_seq = self.editor.text_seq();
+    }
+
+    /// Update only the blocks touched by recent in-place run-text edits.
+    /// Returns `false` when a full `rebuild_sheet` is needed.
+    fn try_update_sheet_blocks(&mut self, doc_key: DocKey, window: &Window) -> bool {
+        if self.sheet.doc.is_none_or(|d| d.2 != doc_key.2)
+            || self.sheet.last_structure != Some(self.editor.structure_generation())
+            || !self.sheet.footnotes.is_empty()
+        {
+            return false;
+        }
+        let Some(changed_paragraphs) = self.editor.paragraphs_changed_since(self.sheet.last_text_seq) else {
+            return false;
+        };
+        let doc = self.editor.rich();
+        let mut blocks_to_update: Vec<usize> = Vec::with_capacity(changed_paragraphs.len());
+        for p_idx in changed_paragraphs {
+            let Some(p) = doc.paragraphs.get(p_idx) else { return false };
+            if p.display.drop_cap.is_some()
+                || self.sheet.drops.contains_key(&p.id)
+                || self.sheet.dropped.contains(&p.id)
+                || self.sheet.pictures.contains_key(&p.id)
+                || p.runs.iter().any(|r| !r.page_breaks.is_empty())
+            {
+                return false;
+            }
+            let Some(&block_idx) = self.sheet.block_of.get(&p.id) else {
+                return false;
+            };
+            if !blocks_to_update.contains(&block_idx) {
+                blocks_to_update.push(block_idx);
+            }
+        }
+        let scale = window.scale_factor();
+        let paged = self.mode == ViewMode::Page;
+        for block_idx in blocks_to_update {
+            let Some(block) = self.sheet.blocks.get(block_idx) else { return false };
+            let hint = self.sheet.hints[block_idx];
+            let collapse = self.sheet.collapse[block_idx];
+            let stamp = self.block_stamp(block_idx, block, hint, collapse, None);
+            let slot = &self.sheet.slots[block_idx];
+            if slot.stamp != stamp {
+                let guess = (slot.size() * scale).round() / scale;
+                let estimated = slot.estimated && slot.height.is_none();
+                let meta = paged.then(|| Rc::new(self.block_meta(block, hint, f32::from(collapse))));
+                let id = slot.id.clone();
+                self.sheet.slots[block_idx] = Slot {
+                    id,
+                    stamp,
+                    height: None,
+                    guess,
+                    estimated,
+                    cuts: None,
+                    meta,
+                    marks: None,
+                    splits: None,
+                };
+            }
+        }
+        self.sheet.doc = Some(doc_key);
+        self.sheet.last_text_seq = self.editor.text_seq();
+        true
+    }
+
+    fn block_stamp(&self, i: usize, block: &Block, hint: BreakHint, collapse: Pixels, block_of: Option<&mut HashMap<String, usize>>) -> u64 {
+        let doc = self.editor.rich();
+        let original = self.editor.original_view;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match block {
+            Block::Paragraph(id) => {
+                if let Some(map) = block_of {
+                    map.insert(id.clone(), i);
+                }
+                match self.editor.paragraph(id) {
+                    Some(p) => sheet::hash_paragraph(&mut h, p, original),
+                    None => id.hash(&mut h),
+                }
+                self.hash_pictures(&mut h, id);
+                // The drop cap it draws, or that it is one drawn by the next.
+                if let Some(p) = self.sheet.drops.get(id).and_then(|cap| self.editor.paragraph(cap)) {
+                    sheet::hash_paragraph(&mut h, p, original);
+                }
+                (self.sheet.dropped.contains(id), self.sheet.rules.contains(id)).hash(&mut h);
+                (hint.before, hint.after).hash(&mut h);
+            }
+            Block::Table(id) => {
+                if let Some(table) = doc.tables.iter().find(|t| &t.id == id) {
+                    self.hash_table(&mut h, table, i, block_of, 0);
+                }
+            }
+        }
+        f32::from(collapse).to_bits().hash(&mut h);
+        h.finish()
     }
 
     /// A paragraph's pictures as its height depends on them: size and place in the line.
@@ -2160,7 +2248,7 @@ impl WordView {
     /// What a table's height depends on: its looks, its cells' paragraphs
     /// and pictures, and the tables inside its cells. Every paragraph in it
     /// is in block `block`.
-    fn hash_table(&self, h: &mut std::collections::hash_map::DefaultHasher, table: &Table, block: usize, block_of: &mut HashMap<String, usize>, depth: usize) {
+    fn hash_table(&self, h: &mut std::collections::hash_map::DefaultHasher, table: &Table, block: usize, mut block_of: Option<&mut HashMap<String, usize>>, depth: usize) {
         let doc = self.editor.rich();
         let original = self.editor.original_view;
         sheet::hash_debug(h, &table.display);
@@ -2170,7 +2258,9 @@ impl WordView {
                 sheet::hash_debug(h, &cell.display);
                 cell.paragraph_ids.len().hash(h);
                 for pid in &cell.paragraph_ids {
-                    block_of.insert(pid.clone(), block);
+                    if let Some(map) = block_of.as_deref_mut() {
+                        map.insert(pid.clone(), block);
+                    }
                     if let Some(p) = self.editor.paragraph(pid) {
                         sheet::hash_paragraph(h, p, original);
                     }
@@ -2183,7 +2273,7 @@ impl WordView {
                         && let Some(t) = doc.tables.iter().find(|t| &t.id == tid)
                     {
                         tid.hash(h);
-                        self.hash_table(h, t, block, block_of, depth + 1);
+                        self.hash_table(h, t, block, block_of.as_deref_mut(), depth + 1);
                     }
                 }
             }
@@ -2197,7 +2287,7 @@ impl WordView {
         let page = match self.mode {
             ViewMode::Page => {
                 // Each section's paper and columns; a block's height depends on its column's width.
-                let papers_for = (doc_key, self.zoom.to_bits());
+                let papers_for = (self.editor.structure_generation(), self.editor.rich().paragraphs.as_ptr() as usize, self.zoom.to_bits());
                 if self.page.papers_for != Some(papers_for) {
                     (self.page.papers, self.page.geometry) = page::papers(self.editor.rich(), self.zoom);
                     self.page.papers_for = Some(papers_for);
@@ -2209,7 +2299,9 @@ impl WordView {
         let look_key = (self.zoom.to_bits(), self.mode, page);
         let keys = (doc_key, look_key);
         let look_changed = self.sheet.look != Some(look_key);
-        let changed = self.sheet.doc != Some(doc_key) || look_changed;
+        let changed = self.sheet.doc != Some(doc_key)
+            || self.sheet.last_structure != Some(self.editor.structure_generation())
+            || look_changed;
         let frame = (f32::from(window.viewport_size().width).to_bits(), self.outline, self.tool.is_some(), self.scroll.max_offset().y > px(0.5));
         let old_frame = self.sheet.frame.replace(frame);
         // A zoom step scales every height by the zoom where the text's width
@@ -2222,7 +2314,7 @@ impl WordView {
                 && page_was == page
                 && (mode == ViewMode::Page || (capped(f32::from_bits(zoom), self.sheet.width) && self.room(old_frame, frame) >= 960.0 * self.zoom + 8.0))
         });
-        if changed {
+        if changed && (look_changed || !self.try_update_sheet_blocks(doc_key, window)) {
             self.rebuild_sheet(doc_key, look_key, window);
         }
         // Last frame's heights, when it was drawn from this same document and look.
@@ -2583,6 +2675,24 @@ impl WordView {
         )
     }
 
+    /// Font families offered by the font picker: defaults plus any family used
+    /// in the document. Built lazily when the picker opens rather than per frame.
+    fn document_fonts(&self) -> Vec<String> {
+        let defaults = ["Arial", "Calibri", "Georgia", "Times New Roman", "Helvetica"];
+        let mut fonts: Vec<String> = defaults.iter().map(|s| (*s).to_string()).collect();
+        let mut seen: HashSet<&str> = defaults.into_iter().collect();
+        for paragraph in &self.editor.rich().paragraphs {
+            for run in &paragraph.runs {
+                if let Some(family) = run.resolved_style.as_ref().unwrap_or(&run.style).font_family.as_deref()
+                    && seen.insert(family)
+                {
+                    fonts.push(family.to_string());
+                }
+            }
+        }
+        fonts
+    }
+
     /// Electron's `FormattingToolbar` as the Word editor configures it: the
     /// page setup and spacing buttons, history, zoom, style and font
     /// pickers, size, marks, color, insert, lists, alignment and clear. Groups
@@ -2795,19 +2905,6 @@ impl WordView {
                     .into_any_element(),
             ));
         }
-        let fonts: Vec<String> = {
-            let mut fonts: Vec<String> = ["Arial", "Calibri", "Georgia", "Times New Roman", "Helvetica"].map(String::from).to_vec();
-            for paragraph in &self.editor.rich().paragraphs {
-                for run in &paragraph.runs {
-                    if let Some(family) = run.resolved_style.as_ref().unwrap_or(&run.style).font_family.clone()
-                        && !fonts.contains(&family)
-                    {
-                        fonts.push(family);
-                    }
-                }
-            }
-            fonts
-        };
         let (font_label, font_placeholder) = match &format.font_family {
             Common::Mixed => ("Mixed fonts".to_string(), true),
             Common::Value(Some(family)) => (family.clone(), false),
@@ -2820,12 +2917,14 @@ impl WordView {
                 field("word-font", selector_width, font_label, font_placeholder, false)
                     .when(can_format, |d| {
                         d.on_click(move |event, window, cx| {
-                            let fonts = fonts.clone();
                             let weak = weak.clone();
                             let position = event.position();
                             window.defer(cx, move |window, cx| {
                                 if let Some(view) = weak.upgrade() {
-                                    view.update(cx, |this, cx| this.open_picker(Picker::Font(fonts), position, window, cx));
+                                    view.update(cx, |this, cx| {
+                                        let fonts = this.document_fonts();
+                                        this.open_picker(Picker::Font(fonts), position, window, cx);
+                                    });
                                 }
                             });
                         })

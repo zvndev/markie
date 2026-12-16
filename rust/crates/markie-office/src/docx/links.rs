@@ -151,16 +151,10 @@ pub(crate) fn inspect_docx_hyperlinks(state: &mut State) -> Result<LinkInspectio
                     && run.children.iter().filter(|c| is_word(c, "t")).count() == 1
             });
         for run in &node.children {
-            if !state.identities.contains_key(&run.start) {
-                let fresh = state.fresh("r~");
-                state.identities.insert(run.start, fresh);
-            }
+            state.ensure_identity(run.start, "r~");
         }
         let (Some(target), Some(id), true) = (target, id, ordinary) else { continue };
-        if !state.identities.contains_key(&node.start) {
-            let fresh = state.fresh("hyperlink~");
-            state.identities.insert(node.start, fresh);
-        }
+        state.ensure_identity(node.start, "hyperlink~");
         let paragraph = paragraph.unwrap();
         links.push(Link {
             id: state.identities[&node.start].clone(),
@@ -364,14 +358,8 @@ pub(crate) fn inspect_docx_page_breaks(state: &mut State) -> Result<BreakInspect
                 {
                     return fail("Only ordinary direct-run explicit page breaks are editable.");
                 }
-                if !state.identities.contains_key(&child.start) {
-                    let fresh = state.fresh("page-break~");
-                    state.identities.insert(child.start, fresh);
-                }
-                if !state.identities.contains_key(&run.start) {
-                    let fresh = state.fresh("r~");
-                    state.identities.insert(run.start, fresh);
-                }
+                state.ensure_identity(child.start, "page-break~");
+                state.ensure_identity(run.start, "r~");
                 result.push(PageBreakInfo {
                     id: state.identities[&child.start].clone(),
                     paragraph_id: state.identities.get(&paragraph.start).cloned().unwrap_or_default(),

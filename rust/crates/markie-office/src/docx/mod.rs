@@ -74,19 +74,75 @@ impl PartMap {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct CacheSplitRun {
+    pub run_start_tag_end: usize,
+    pub run_end_tag_start: usize,
+    pub prefix: String,
+    pub suffix: String,
+    pub first_open_preserved: String,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct TextNode {
     start: usize,
     start_tag_end: usize,
     end: usize,
     name: String,
     text: String,
+    paragraph_index: usize,
+    run_index: usize,
+    cache_split: Option<CacheSplitRun>,
+    font_rule: Option<RunFontRule>,
+    break_after_text: Vec<bool>,
 }
 
-/// The engine session behind one snapshot. Cheap to clone: package bytes are shared.
+#[derive(Clone, Debug)]
+pub(crate) struct DerivedPatch {
+    start: usize,
+    end: usize,
+    replacement: String,
+    cache_split_run_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EditIndex {
+    run_nodes: HashMap<String, TextNode>,
+    derived_by_para: HashMap<usize, Vec<DerivedPatch>>,
+    inline_images_by_para: HashMap<usize, Vec<(usize, usize)>>,
+    page_breaks_by_para: HashMap<usize, Vec<usize>>,
+    hyperlinks_by_para: HashMap<usize, Vec<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingRunEdit {
+    text: String,
+    xml: String,
+    start: usize,
+    end: usize,
+}
+
+/// Summary of an in-place run text edit on a `DocxDocument`, for compact undo
+/// history and incremental view updates.
+#[derive(Clone, Debug)]
+pub struct DocxTextPatch {
+    /// Run edits that restore the prior text of every changed run.
+    pub inverse: Vec<TextEdit>,
+    /// The document's `revision` before this edit.
+    pub previous_revision: u64,
+    /// Sorted, deduplicated indices into `RichDocument::paragraphs` of touched paragraphs.
+    pub changed_paragraphs: Vec<usize>,
+    /// Change in whitespace-delimited word count across touched paragraphs.
+    pub word_delta: isize,
+    /// Change in UTF-16 code unit count across touched paragraphs.
+    pub utf16_delta: isize,
+}
+
+/// The engine session behind one snapshot. Cheap to clone: package bytes,
+/// base XML source, identities and run index are shared via `Arc`.
 #[derive(Clone, Debug)]
 pub(crate) struct State {
-    pub source: String,
-    pub identities: BTreeMap<usize, String>,
+    pub source: Arc<String>,
+    pub identities: Arc<BTreeMap<usize, String>>,
     pub next_id: u64,
     pub entries: Arc<Vec<ZipEntry>>,
     pub main_part: String,
@@ -96,8 +152,12 @@ pub(crate) struct State {
     pub next_revision_id: Option<u64>,
     original: Arc<Vec<u8>>,
     original_source: Arc<String>,
-    run_nodes: HashMap<String, TextNode>,
+    edit_index: Arc<EditIndex>,
     original_run_nodes: Arc<HashMap<String, (String, String)>>,
+    pending_edits: BTreeMap<String, PendingRunEdit>,
+    pending_invalidated: BTreeSet<usize>,
+    base_matches_original: bool,
+    materialized_len: usize,
     limits: ZipLimits,
     encodings: Arc<HashMap<String, XmlEncoding>>,
 }
@@ -108,6 +168,23 @@ impl State {
         let id = format!("{prefix}{}", self.next_id);
         self.next_id += 1;
         id
+    }
+    pub(crate) fn insert_identity(&mut self, offset: usize, id: String) {
+        Arc::make_mut(&mut self.identities).insert(offset, id);
+    }
+    pub(crate) fn ensure_identity(&mut self, offset: usize, prefix: &str) {
+        if !self.identities.contains_key(&offset) {
+            let id = self.fresh(prefix);
+            Arc::make_mut(&mut self.identities).insert(offset, id);
+        }
+    }
+    pub(crate) fn replace_source(&mut self, source: String, identities: BTreeMap<usize, String>) {
+        self.base_matches_original = source.len() == self.original_source.len() && source == *self.original_source;
+        self.materialized_len = source.len();
+        self.source = Arc::new(source);
+        self.identities = Arc::new(identities);
+        self.pending_edits.clear();
+        self.pending_invalidated.clear();
     }
     /// Entries (minus deletions) then new overrides, as `docxEntries` lists them.
     pub(crate) fn all_part_names(&self) -> Vec<String> {
@@ -125,8 +202,62 @@ impl State {
             ZipEntry { name, data }
         }).collect()
     }
+    fn pending_patches(&self) -> Vec<Patch> {
+        let mut patches = Vec::with_capacity(self.pending_edits.len() + self.pending_invalidated.len() * 2);
+        for &p_idx in &self.pending_invalidated {
+            if let Some(derived) = self.edit_index.derived_by_para.get(&p_idx) {
+                for dp in derived {
+                    if dp.cache_split_run_id.is_none() {
+                        patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+                    }
+                }
+            }
+        }
+        for edit in self.pending_edits.values() {
+            patches.push(Patch::new(edit.start, edit.end, edit.xml.clone()));
+        }
+        patches
+    }
+    /// Apply deferred text edits and derived-marker removals into a serialized XML string.
+    fn materialize_source(&self) -> String {
+        if self.pending_edits.is_empty() && self.pending_invalidated.is_empty() {
+            return (*self.source).clone();
+        }
+        let mut patches = self.pending_patches();
+        patches.sort_by_key(|p| p.start);
+        let mut out = String::with_capacity(self.materialized_len);
+        let mut cursor = 0;
+        for patch in &patches {
+            out.push_str(&self.source[cursor..patch.start]);
+            out.push_str(&patch.text);
+            cursor = patch.end;
+        }
+        out.push_str(&self.source[cursor..]);
+        debug_assert_eq!(out.len(), self.materialized_len);
+        out
+    }
+    /// Materialize deferred text edits into `source` and `identities` for structural operations.
+    fn materialize(&self) -> Result<State> {
+        if self.pending_edits.is_empty() && self.pending_invalidated.is_empty() {
+            return Ok(self.clone());
+        }
+        let patches = self.pending_patches();
+        patch_docx_source(self, patches)
+    }
     fn modified(&self) -> bool {
-        self.source != *self.original_source || !self.part_overrides.is_empty() || !self.deleted_parts.is_empty()
+        if !self.part_overrides.is_empty() || !self.deleted_parts.is_empty() {
+            return true;
+        }
+        if self.base_matches_original {
+            return !self.pending_edits.is_empty() || !self.pending_invalidated.is_empty();
+        }
+        if self.materialized_len != self.original_source.len() {
+            return true;
+        }
+        if self.pending_edits.is_empty() && self.pending_invalidated.is_empty() {
+            return *self.source != *self.original_source;
+        }
+        self.materialize_source() != *self.original_source
     }
 }
 
@@ -626,10 +757,7 @@ fn shown_page_breaks(state: &mut State, root: &XmlElement, drawings: Option<&dra
                     continue;
                 }
                 for start in [child.start, run.start] {
-                    if !state.identities.contains_key(&start) {
-                        let fresh = state.fresh(if start == child.start { "page-break~" } else { "r~" });
-                        state.identities.insert(start, fresh);
-                    }
+                    state.ensure_identity(start, if start == child.start { "page-break~" } else { "r~" });
                 }
                 out.push(PageBreakInfo {
                     id: state.identities[&child.start].clone(),
@@ -734,6 +862,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let mut list_counts: HashMap<String, BTreeMap<u32, u32>> = HashMap::new();
     let mut paragraphs: Vec<Paragraph> = Vec::new();
     let mut paragraph_ids: HashMap<usize, String> = HashMap::new();
+    let mut para_idx_by_id: HashMap<String, usize> = HashMap::new();
+    let mut edit_index = EditIndex::default();
     // Display-only looks (display.rs): never written back.
     let lists = display::ListDisplay::read(&state, &resolver);
     let mut list_counter = display::ListCounter::default();
@@ -756,6 +886,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     }
     // The copy of a text box Word wrote for other readers is not shown.
     for p in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p") && !drawings.as_ref().is_some_and(|d| d.skips(n.start))) {
+        let paragraph_index = paragraphs.len();
         let ppr = word_child(Some(p), "pPr");
         let style_id = val(word_child(ppr, "pStyle")).map(str::to_string);
         let in_cell = cell_layers.get(&p.start);
@@ -764,11 +895,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         let inherited = if in_cell.is_some() { resolver.paragraph_in_table(style_id.as_deref(), table_paragraph) } else { resolver.paragraph(style_id.as_deref()) };
         let pending_paragraph = revisions.ranges.iter().any(|r| r.paragraph_start == p.start);
         let all_runs: Vec<&XmlElement> = runs_once(p);
-        let read_run = |state: &mut State, r: &XmlElement, original: bool| -> Run {
-            if !state.identities.contains_key(&r.start) {
-                let id = state.fresh("r~");
-                state.identities.insert(r.start, id);
-            }
+        let mut read_run = |state: &mut State, r: &XmlElement, run_index: usize, original: bool| -> Run {
+            state.ensure_identity(r.start, "r~");
             let id = state.identities[&r.start].clone();
             let text_node = word_child(Some(r), "t");
             let tracked = revision_for_run(r).is_some();
@@ -778,21 +906,37 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             let texts: Vec<&XmlElement> = r.children.iter().filter(|n| is_word(n, "t")).collect();
             let source_text = if cached_text_run(r) { Some(texts.iter().map(|n| n.text.as_str()).collect::<String>()) } else if texts.len() == 1 { Some(texts[0].text.clone()) } else { None };
             let text_editable = text_node.is_some() && Some(&text) == source_text.as_ref() && !fields.runs.contains(&r.start);
-            if text_editable && !tracked && !pending_paragraph {
-                let t = text_node.unwrap();
-                state.run_nodes.insert(id.clone(), TextNode { start: t.start, start_tag_end: t.start_tag_end, end: t.end, name: t.name.clone(), text: t.text.clone() });
-            }
             let props = word_child(Some(r), "rPr");
             let style = read_docx_run_style(props);
-            let resolved = resolver.run_with(table_run, style_id.as_deref(), val(word_child(props, "rStyle")), &style, props, &text);
+            let (resolved, font_rule) = resolver.run_with_font_rule(table_run, style_id.as_deref(), val(word_child(props, "rStyle")), &style, props, &text);
             let mut display = display::run_display(&resolver, table_run, style_id.as_deref(), val(word_child(props, "rStyle")), props);
             display.note_mark = note_marks.mark_in(r);
+            let run_breaks: Vec<&PageBreakInfo> = page_breaks.breaks.iter().filter(|b| b.run_start == r.start).collect();
+            if !original && text_editable && !tracked && !pending_paragraph {
+                let t = text_node.unwrap();
+                let break_after_text = run_breaks.iter().map(|b| b.node_start > t.start).collect();
+                edit_index.run_nodes.insert(
+                    id.clone(),
+                    TextNode {
+                        start: t.start,
+                        start_tag_end: t.start_tag_end,
+                        end: t.end,
+                        name: t.name.clone(),
+                        text: t.text.clone(),
+                        paragraph_index,
+                        run_index,
+                        cache_split: None,
+                        font_rule,
+                        break_after_text,
+                    },
+                );
+            }
             Run {
                 display,
                 can_edit: editable && text_editable && !tracked && !original && !pending_paragraph,
                 hyperlink_id: hyperlink.map(|h| h.id.clone()),
                 target: hyperlink.map(|h| h.target.clone()),
-                page_breaks: page_breaks.breaks.iter().filter(|b| b.run_start == r.start).map(|b| RunPageBreak { id: b.id.clone(), offset: b.local_offset }).collect(),
+                page_breaks: run_breaks.into_iter().map(|b| RunPageBreak { id: b.id.clone(), offset: b.local_offset }).collect(),
                 id,
                 text,
                 style,
@@ -800,12 +944,18 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             }
         };
         let shown_runs: Vec<&XmlElement> = all_runs.iter().copied().filter(|r| revision_for_run(r).is_none_or(|x| x.revision.kind != RevisionKind::Deletion)).collect();
-        let runs: Vec<Run> = shown_runs.iter().map(|r| read_run(&mut state, r, false)).collect();
+        let runs: Vec<Run> = shown_runs.iter().enumerate().map(|(i, r)| read_run(&mut state, r, i, false)).collect();
         let original_runs: Option<Vec<Run>> = if revisions.problem.is_some() {
             None
         } else {
-            Some(all_runs.iter().filter(|r| revision_for_run(r).is_none_or(|x| x.revision.kind != RevisionKind::Insertion)).map(|r| read_run(&mut state, r, true)).collect())
+            Some(all_runs.iter().filter(|r| revision_for_run(r).is_none_or(|x| x.revision.kind != RevisionKind::Insertion)).enumerate().map(|(i, r)| read_run(&mut state, r, i, true)).collect())
         };
+        if editable {
+            let derived = collect_paragraph_derived(&state, p, &mut edit_index.run_nodes)?;
+            if !derived.is_empty() {
+                edit_index.derived_by_para.insert(paragraph_index, derived);
+            }
+        }
         let spacing = word_child(ppr, "spacing");
         let num_pr = word_child(ppr, "numPr");
         let num_id = val(word_child(num_pr, "numId"));
@@ -841,6 +991,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         let rule = own(spacing, "lineRule");
         let id = state.identities.get(&p.start).cloned().unwrap_or_default();
         paragraph_ids.insert(p.start, id.clone());
+        para_idx_by_id.insert(id.clone(), paragraph_index);
         let mut offset = 0;
         let spans = shown_runs.iter().zip(&runs).map(|(node, run)| {
             let span = (node.start, node.end, offset);
@@ -907,17 +1058,48 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     paragraphs.extend(note_paragraphs);
     // Where Word draws each inline picture: at its run, on the text's baseline.
     let inline_drawings: HashSet<usize> = xml_descendants(&root).into_iter().filter(|n| is_word(n, "drawing") && n.children.iter().any(|c| c.local_name == "inline")).map(|n| n.start).collect();
-    let inline_offset = |image: &InternalImage| {
+    let inline_location = |image: &InternalImage| -> Option<(usize, usize)> {
         if !inline_drawings.contains(&image.drawing_start) {
             return None;
         }
-        run_spans.get(&image.paragraph_id)?.iter().find(|(start, end, _)| *start < image.drawing_start && image.drawing_start < *end).map(|span| span.2)
+        run_spans
+            .get(&image.paragraph_id)?
+            .iter()
+            .enumerate()
+            .find(|(_, (start, end, _))| *start < image.drawing_start && image.drawing_start < *end)
+            .map(|(r_idx, span)| (r_idx, span.2))
     };
     let comments = if revisions.problem.is_some() { inspect_docx_comments(&state)?.comments } else { inspect_docx_comments(&project_docx_revision_view(&state, true)?)?.comments };
     let images = match drawings {
         Some(drawings) => drawings.images,
         None => inspected.images,
     };
+    let pictures: Vec<Picture> = images
+        .iter()
+        .enumerate()
+        .map(|(img_idx, i)| {
+            let loc = inline_location(i);
+            if let (Some((r_idx, _)), Some(&p_idx)) = (loc, para_idx_by_id.get(&i.paragraph_id)) {
+                edit_index.inline_images_by_para.entry(p_idx).or_default().push((img_idx, r_idx));
+            }
+            Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type, inline_offset: loc.map(|(_, offset)| offset) }
+        })
+        .collect();
+    for (link_idx, link) in hyperlinks.links.iter().enumerate() {
+        if let Some(&p_idx) = para_idx_by_id.get(&link.paragraph_id) {
+            edit_index.hyperlinks_by_para.entry(p_idx).or_default().push(link_idx);
+        }
+    }
+    for (pb_idx, pb) in page_breaks.breaks.iter().enumerate() {
+        if let Some(&p_idx) = para_idx_by_id.get(&pb.paragraph_id) {
+            edit_index.page_breaks_by_para.entry(p_idx).or_default().push(pb_idx);
+        }
+    }
+    state.edit_index = Arc::new(edit_index);
+    state.pending_edits.clear();
+    state.pending_invalidated.clear();
+    state.base_matches_original = state.source.len() == state.original_source.len() && *state.source == *state.original_source;
+    state.materialized_len = state.source.len();
     let doc = RichDocument {
         format: Format::Docx,
         text: paragraphs.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n"),
@@ -927,7 +1109,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         pages,
         comments,
         styles: read_docx_styles(&state)?,
-        images: images.iter().map(|i| Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type, inline_offset: inline_offset(i) }).collect(),
+        images: pictures,
         floats,
         hyperlinks: hyperlinks.links.iter().map(|l| Hyperlink { id: l.id.clone(), paragraph_id: l.paragraph_id.clone(), text: l.text.clone(), target: l.target.clone(), run_ids: l.run_ids.clone() }).collect(),
         page_breaks: page_breaks.breaks.iter().map(|b| PageBreak { id: b.id.clone(), paragraph_id: b.paragraph_id.clone(), run_id: b.run_id.clone(), offset: b.offset }).collect(),
@@ -1028,9 +1210,11 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
         "Supported direct formatting, bounded style/theme display resolution, paragraphs, page properties and basic rectangular tables. No pagination or generic Word compatibility guarantee.",
     )];
     let entries = Arc::new(entries);
+    let source_arc = Arc::new(source);
+    let source_len = source_arc.len();
     let mut state = State {
-        source: source.clone(),
-        identities: BTreeMap::new(),
+        source: Arc::clone(&source_arc),
+        identities: Arc::new(BTreeMap::new()),
         next_id: 0,
         entries,
         main_part: main_part.clone(),
@@ -1039,9 +1223,13 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
         next_image_id: None,
         next_revision_id: None,
         original: Arc::new(original),
-        original_source: Arc::new(source.clone()),
-        run_nodes: HashMap::new(),
+        original_source: source_arc,
+        edit_index: Arc::new(EditIndex::default()),
         original_run_nodes: Arc::new(HashMap::new()),
+        pending_edits: BTreeMap::new(),
+        pending_invalidated: BTreeSet::new(),
+        base_matches_original: true,
+        materialized_len: source_len,
         limits,
         encodings: Arc::new(HashMap::new()),
     };
@@ -1150,12 +1338,74 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
     }
     let document = snapshot(state, diagnostics, metadata, 0)?;
     let mut originals = HashMap::new();
-    for (id, node) in &document.state.run_nodes {
-        originals.insert(id.clone(), (node.text.clone(), source[node.start..node.end].to_string()));
+    for (id, node) in &document.state.edit_index.run_nodes {
+        originals.insert(id.clone(), (node.text.clone(), document.state.source[node.start..node.end].to_string()));
     }
     let mut document = document;
     document.state.original_run_nodes = Arc::new(originals);
     Ok(document)
+}
+
+fn collect_paragraph_derived(state: &State, paragraph: &XmlElement, run_nodes: &mut HashMap<String, TextNode>) -> Result<Vec<DerivedPatch>> {
+    let nodes = xml_descendants(paragraph);
+    if !nodes.iter().any(|n| is_word(n, "proofErr") || is_word(n, "lastRenderedPageBreak")) {
+        return Ok(Vec::new());
+    }
+    let merged: Vec<&XmlElement> = nodes
+        .iter()
+        .copied()
+        .filter(|n| is_word(n, "r") && cached_text_run(n) && n.children.iter().filter(|c| is_word(c, "t")).count() > 1)
+        .collect();
+    let merged_children: HashSet<usize> = merged.iter().flat_map(|r| r.children.iter().map(|c| c.start)).collect();
+    let mut patches = Vec::new();
+    for run in &merged {
+        let texts: Vec<&XmlElement> = run.children.iter().filter(|n| is_word(n, "t")).collect();
+        let first = texts[0];
+        let opening = format!("<{}{}", first.name, &state.source[first.start + 1 + first.name.len()..first.start_tag_end]);
+        let opening = match opening.strip_suffix("/>") {
+            Some(o) => format!("{o}>"),
+            None => opening,
+        };
+        let spaced = preserve_space(&opening);
+        let mut prefix = String::new();
+        let mut suffix = String::new();
+        let mut seen_first = false;
+        let mut contents = String::new();
+        for node in &run.children {
+            if node.start == first.start {
+                seen_first = true;
+                let joined: String = texts.iter().map(|t| t.text.as_str()).collect();
+                contents.push_str(&format!("{spaced}{}</{}>", escape_xml_text(&joined)?, first.name));
+            } else if !(is_word(node, "t") || is_word(node, "lastRenderedPageBreak")) {
+                let piece = raw(state, node);
+                contents.push_str(piece);
+                if seen_first {
+                    suffix.push_str(piece);
+                } else {
+                    prefix.push_str(piece);
+                }
+            }
+        }
+        let cache_split_run_id = state.identities.get(&run.start).filter(|id| run_nodes.contains_key(*id)).cloned();
+        if let Some(ref rid) = cache_split_run_id
+            && let Some(target) = run_nodes.get_mut(rid)
+        {
+            target.cache_split = Some(CacheSplitRun {
+                run_start_tag_end: run.start_tag_end,
+                run_end_tag_start: run.end_tag_start,
+                prefix,
+                suffix,
+                first_open_preserved: spaced,
+            });
+        }
+        patches.push(DerivedPatch { start: run.start_tag_end, end: run.end_tag_start, replacement: contents, cache_split_run_id });
+    }
+    for node in &nodes {
+        if (is_word(node, "lastRenderedPageBreak") || is_word(node, "proofErr")) && !merged_children.contains(&node.start) {
+            patches.push(DerivedPatch { start: node.start, end: node.end, replacement: String::new(), cache_split_run_id: None });
+        }
+    }
+    Ok(patches)
 }
 
 fn require_editable(document: &DocxDocument) -> Result<()> {
@@ -1165,51 +1415,274 @@ fn require_editable(document: &DocxDocument) -> Result<()> {
     Ok(())
 }
 
+struct PreparedTextEdits {
+    newly_invalidated: BTreeSet<usize>,
+    pending_updates: BTreeMap<String, Option<PendingRunEdit>>,
+    next_materialized_len: usize,
+    edits: Vec<TextEdit>,
+}
+
+impl DocxDocument {
+    /// Whether applying `edits` would newly strip paragraph proofing or
+    /// pagination caches (`w:proofErr`, `w:lastRenderedPageBreak`).
+    pub fn edits_invalidate_derived(&self, edits: &[TextEdit]) -> bool {
+        edits.iter().any(|e| {
+            self.state.edit_index.run_nodes.get(&e.run_id).is_some_and(|node| {
+                self.state.edit_index.derived_by_para.contains_key(&node.paragraph_index)
+                    && !self.state.pending_invalidated.contains(&node.paragraph_index)
+            })
+        })
+    }
+
+    fn prepare_text_edits(&self, edits: &[TextEdit]) -> Result<Option<PreparedTextEdits>> {
+        require_editable(self)?;
+        let run_nodes = &self.state.edit_index.run_nodes;
+        if edits.len() > 1 {
+            let mut ids: HashSet<&str> = HashSet::with_capacity(edits.len());
+            for e in edits {
+                if !ids.insert(e.run_id.as_str()) || !run_nodes.contains_key(&e.run_id) {
+                    return Err(err("invalid-edit", "Unknown or duplicate run ID."));
+                }
+            }
+        } else if let Some(e) = edits.first()
+            && !run_nodes.contains_key(&e.run_id)
+        {
+            return Err(err("invalid-edit", "Unknown or duplicate run ID."));
+        }
+        let all_same = edits.iter().all(|e| {
+            let node = &run_nodes[&e.run_id];
+            self.doc.paragraphs[node.paragraph_index].runs[node.run_index].text == e.text
+        });
+        if all_same {
+            return Ok(None);
+        }
+        let mut next_len = self.state.materialized_len as isize;
+        let mut newly_invalidated: BTreeSet<usize> = BTreeSet::new();
+        let mut pending_updates: BTreeMap<String, Option<PendingRunEdit>> = BTreeMap::new();
+        for edit in edits {
+            let node = &run_nodes[&edit.run_id];
+            let p_idx = node.paragraph_index;
+            if self.state.edit_index.derived_by_para.contains_key(&p_idx)
+                && !self.state.pending_invalidated.contains(&p_idx)
+                && newly_invalidated.insert(p_idx)
+            {
+                for dp in &self.state.edit_index.derived_by_para[&p_idx] {
+                    next_len += dp.replacement.len() as isize - (dp.end - dp.start) as isize;
+                    if let Some(cs_run_id) = &dp.cache_split_run_id {
+                        let cs_node = &run_nodes[cs_run_id];
+                        let cs_text = self.doc.paragraphs[cs_node.paragraph_index].runs[cs_node.run_index].text.clone();
+                        pending_updates.insert(
+                            cs_run_id.clone(),
+                            Some(PendingRunEdit { text: cs_text, xml: dp.replacement.clone(), start: dp.start, end: dp.end }),
+                        );
+                    }
+                }
+            }
+        }
+        for edit in edits {
+            let node = &run_nodes[&edit.run_id];
+            if edit.text.contains(['\t', '\n']) {
+                return Err(err("unsupported-edit", "Run replacement cannot insert tabs or paragraph breaks."));
+            }
+            let escaped = escape_xml_text(&edit.text)?;
+            let (start, end, full_xml) = if let Some(cs) = &node.cache_split {
+                let t_xml = match self.state.original_run_nodes.get(&edit.run_id) {
+                    Some((orig_text, orig_xml)) if orig_text == &edit.text => orig_xml.clone(),
+                    _ => format!("{}{}</{}>", cs.first_open_preserved, escaped, node.name),
+                };
+                (cs.run_start_tag_end, cs.run_end_tag_start, format!("{}{t_xml}{}", cs.prefix, cs.suffix))
+            } else {
+                let t_xml = match self.state.original_run_nodes.get(&edit.run_id) {
+                    Some((orig_text, orig_xml)) if orig_text == &edit.text => orig_xml.clone(),
+                    _ => format!("{}{}</{}>", preserve_space(&self.state.source[node.start..node.start_tag_end]), escaped, node.name),
+                };
+                (node.start, node.end, t_xml)
+            };
+            let prev_len = if let Some(slot) = pending_updates.get(&edit.run_id) {
+                slot.as_ref().map_or(end - start, |p| p.xml.len())
+            } else if let Some(existing) = self.state.pending_edits.get(&edit.run_id) {
+                existing.xml.len()
+            } else {
+                end - start
+            };
+            next_len += full_xml.len() as isize - prev_len as isize;
+            if node.cache_split.is_none() && full_xml == &self.state.source[start..end] {
+                pending_updates.insert(edit.run_id.clone(), None);
+            } else {
+                pending_updates.insert(edit.run_id.clone(), Some(PendingRunEdit { text: edit.text.clone(), xml: full_xml, start, end }));
+            }
+        }
+        if next_len < 0 || (next_len as usize) > self.state.limits.max_entry_bytes {
+            return Err(err("edit-limit", "Text edits exceed the document-part size limit."));
+        }
+        Ok(Some(PreparedTextEdits {
+            newly_invalidated,
+            pending_updates,
+            next_materialized_len: next_len as usize,
+            edits: edits.to_vec(),
+        }))
+    }
+
+    fn commit_text_edits(&mut self, prepared: PreparedTextEdits, next_revision: u64) -> DocxTextPatch {
+        let previous_revision = self.doc.revision;
+        self.state.pending_invalidated.extend(prepared.newly_invalidated);
+        for (run_id, entry) in prepared.pending_updates {
+            match entry {
+                Some(pending) => {
+                    self.state.pending_edits.insert(run_id, pending);
+                }
+                None => {
+                    self.state.pending_edits.remove(&run_id);
+                }
+            }
+        }
+        self.state.materialized_len = prepared.next_materialized_len;
+
+        let edit_index = Arc::clone(&self.state.edit_index);
+        let mut by_para: BTreeMap<usize, Vec<(usize, String, &TextNode)>> = BTreeMap::new();
+        let mut inverse: Vec<TextEdit> = Vec::with_capacity(prepared.edits.len());
+        for edit in prepared.edits {
+            let node = &edit_index.run_nodes[&edit.run_id];
+            let old_text = &self.doc.paragraphs[node.paragraph_index].runs[node.run_index].text;
+            if *old_text != edit.text {
+                inverse.push(TextEdit { run_id: edit.run_id, text: old_text.clone() });
+                by_para.entry(node.paragraph_index).or_default().push((node.run_index, edit.text, node));
+            }
+        }
+        let changed_paragraphs: Vec<usize> = by_para.keys().copied().collect();
+        let single_para_old_lens = if changed_paragraphs.len() == 1 {
+            let p_idx = changed_paragraphs[0];
+            let p = &self.doc.paragraphs[p_idx];
+            Some((p_idx, p.text.len(), p.original_text.as_deref().map_or(0, str::len)))
+        } else {
+            None
+        };
+
+        let mut word_delta: isize = 0;
+        let mut utf16_delta: isize = 0;
+        for (p_idx, run_edits) in by_para {
+            let p = &mut self.doc.paragraphs[p_idx];
+            let old_words = p.text.split_whitespace().count() as isize;
+            let old_utf16 = p.text.encode_utf16().count() as isize;
+            for (r_idx, new_text, node) in run_edits {
+                let run = &mut p.runs[r_idx];
+                let delta = new_text.len() as isize - run.text.len() as isize;
+                let resolved_font = node.font_rule.as_ref().and_then(|rule| rule.resolve(&new_text));
+                run.text = new_text.clone();
+                if let Some(resolved) = &mut run.resolved_style {
+                    resolved.font_family = resolved_font.clone();
+                }
+                if !run.page_breaks.is_empty() && delta != 0 {
+                    for (pb, &after) in run.page_breaks.iter_mut().zip(&node.break_after_text) {
+                        if after {
+                            pb.offset = (pb.offset as isize + delta) as usize;
+                        }
+                    }
+                }
+                if let Some(orig_runs) = &mut p.original_runs
+                    && let Some(orig_run) = orig_runs.get_mut(r_idx)
+                {
+                    orig_run.text = new_text;
+                    if let Some(resolved) = &mut orig_run.resolved_style {
+                        resolved.font_family = resolved_font;
+                    }
+                    if !orig_run.page_breaks.is_empty() && delta != 0 {
+                        for (pb, &after) in orig_run.page_breaks.iter_mut().zip(&node.break_after_text) {
+                            if after {
+                                pb.offset = (pb.offset as isize + delta) as usize;
+                            }
+                        }
+                    }
+                }
+            }
+            p.text = if p.runs.len() == 1 {
+                p.runs[0].text.clone()
+            } else {
+                p.runs.iter().map(|r| r.text.as_str()).collect()
+            };
+            if p.original_runs.is_some() {
+                p.original_text = Some(p.text.clone());
+            }
+            word_delta += p.text.split_whitespace().count() as isize - old_words;
+            utf16_delta += p.text.encode_utf16().count() as isize - old_utf16;
+
+            if let Some(img_entries) = edit_index.inline_images_by_para.get(&p_idx) {
+                for &(img_idx, run_idx) in img_entries {
+                    let offset: usize = p.runs[..run_idx].iter().map(|r| r.text.len()).sum();
+                    if let Some(pic) = self.doc.images.get_mut(img_idx) {
+                        pic.inline_offset = Some(offset);
+                    }
+                }
+            }
+            if let Some(pb_indices) = edit_index.page_breaks_by_para.get(&p_idx) {
+                let mut run_offset = 0usize;
+                for run in &p.runs {
+                    for rpb in &run.page_breaks {
+                        if let Some(&pb_idx) = pb_indices.iter().find(|&&i| self.doc.page_breaks[i].id == rpb.id) {
+                            self.doc.page_breaks[pb_idx].offset = run_offset + rpb.offset;
+                        }
+                    }
+                    run_offset += run.text.len();
+                }
+            }
+            if let Some(link_indices) = edit_index.hyperlinks_by_para.get(&p_idx) {
+                for &link_idx in link_indices {
+                    let link = &mut self.doc.hyperlinks[link_idx];
+                    let mut text = String::new();
+                    for rid in &link.run_ids {
+                        if let Some(run) = p.runs.iter().find(|r| &r.id == rid) {
+                            text.push_str(&run.text);
+                        }
+                    }
+                    link.text = text;
+                }
+            }
+        }
+
+        if let Some((p_idx, old_len, old_orig_len)) = single_para_old_lens {
+            let start: usize = self.doc.paragraphs[..p_idx].iter().map(|p| p.text.len() + 1).sum();
+            let new_p_text = &self.doc.paragraphs[p_idx].text;
+            self.doc.text.replace_range(start..start + old_len, new_p_text);
+            if let Some(orig) = &mut self.doc.original_text {
+                let orig_start: usize = self.doc.paragraphs[..p_idx].iter().map(|p| p.original_text.as_deref().map_or(0, str::len) + 1).sum();
+                let new_orig_text = self.doc.paragraphs[p_idx].original_text.as_deref().unwrap_or("");
+                orig.replace_range(orig_start..orig_start + old_orig_len, new_orig_text);
+            }
+        } else if !changed_paragraphs.is_empty() {
+            self.doc.text = self.doc.paragraphs.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+            if self.doc.original_text.is_some() {
+                self.doc.original_text = Some(self.doc.paragraphs.iter().map(|p| p.original_text.as_deref().unwrap_or("")).collect::<Vec<_>>().join("\n"));
+            }
+        }
+
+        self.doc.revision = next_revision;
+        self.doc.modified = self.state.modified();
+        DocxTextPatch { inverse, previous_revision, changed_paragraphs, word_delta, utf16_delta }
+    }
+
+    /// Apply run text edits in place without cloning the document or reparsing XML.
+    /// Returns `Ok(None)` if every edit is a no-op; on error the document is unchanged.
+    pub fn replace_text_in_place(&mut self, edits: &[TextEdit]) -> Result<Option<DocxTextPatch>> {
+        let Some(prepared) = self.prepare_text_edits(edits)? else { return Ok(None) };
+        let next_revision = self.doc.revision + 1;
+        Ok(Some(self.commit_text_edits(prepared, next_revision)))
+    }
+
+    /// Apply inverse run text edits in place during undo/redo, restoring `target_revision`.
+    pub fn restore_text_in_place(&mut self, edits: &[TextEdit], target_revision: u64) -> Result<Option<DocxTextPatch>> {
+        let Some(prepared) = self.prepare_text_edits(edits)? else { return Ok(None) };
+        Ok(Some(self.commit_text_edits(prepared, target_revision)))
+    }
+}
+
 /// Edits are atomic, snapshot-local and only target supported run ids.
 pub fn replace_docx_text(document: &DocxDocument, edits: &[TextEdit]) -> Result<DocxDocument> {
-    require_editable(document)?;
-    let ids: HashSet<&str> = edits.iter().map(|e| e.run_id.as_str()).collect();
-    if ids.len() != edits.len() || edits.iter().any(|e| !document.state.run_nodes.contains_key(&e.run_id)) {
-        return Err(err("invalid-edit", "Unknown or duplicate run ID."));
-    }
-    let current: HashMap<&str, &str> = document.paragraphs.iter().flat_map(|p| p.runs.iter().map(|r| (r.id.as_str(), r.text.as_str()))).collect();
-    if edits.iter().all(|e| current.get(e.run_id.as_str()) == Some(&e.text.as_str())) {
+    let Some(prepared) = document.prepare_text_edits(edits)? else {
         return Ok(document.clone());
-    }
-    // Only the edited paragraphs' proofing and page caches are invalidated.
-    let state = &document.state;
-    let root = parse_xml(&state.source)?;
-    let scope: Vec<(usize, usize)> = xml_descendants(&root)
-        .into_iter()
-        .filter(|p| is_word(p, "p") && edits.iter().any(|e| { let n = &state.run_nodes[&e.run_id]; n.start > p.start && n.end < p.end }))
-        .map(|p| (p.start, p.end))
-        .collect();
-    let invalidated = invalidate_docx_derived(state, true, Some(&scope))?;
-    // Derived page markers may have split a logical run; re-index text targets.
-    let mut cleared = invalidated;
-    cleared.run_nodes = HashMap::new();
-    let refreshed = snapshot(cleared, document.diagnostics.clone(), document.metadata.clone(), document.revision)?;
-    let state = refreshed.state;
-    let mut patches = Vec::new();
-    for edit in edits {
-        let Some(node) = state.run_nodes.get(&edit.run_id) else { return Err(err("invalid-edit", "Unknown or duplicate run ID.")) };
-        if edit.text.contains(['\t', '\n']) {
-            return Err(err("unsupported-edit", "Run replacement cannot insert tabs or paragraph breaks."));
-        }
-        escape_xml_text(&edit.text)?;
-        let original = state.original_run_nodes.get(&edit.run_id);
-        let xml = match original {
-            Some((text, xml)) if *text == edit.text => xml.clone(),
-            _ => format!("{}{}</{}>", preserve_space(&state.source[node.start..node.start_tag_end]), escape_xml_text(&edit.text)?, node.name),
-        };
-        patches.push(Patch::new(node.start, node.end, xml));
-    }
-    let mut next = patch_docx_source(&state, patches)?;
-    if next.source.len() > state.limits.max_entry_bytes {
-        return Err(err("edit-limit", "Text edits exceed the document-part size limit."));
-    }
-    next.run_nodes = HashMap::new();
-    snapshot(next, document.diagnostics.clone(), document.metadata.clone(), document.revision + 1)
+    };
+    let mut next = document.clone();
+    next.commit_text_edits(prepared, document.revision + 1);
+    Ok(next)
 }
 
 /// The document and caret after a range edit.
@@ -1242,13 +1715,13 @@ pub fn replace_docx_range(document: &DocxDocument, range: &TextRange, text: &str
     if selected.join("\n") == text {
         return Ok(RangeEdit { document: document.clone(), selection: TextRange { anchor: end.clone(), focus: end } });
     }
-    let prepared = invalidate_docx_derived(&document.state, true, None)?;
+    let materialized = document.state.materialize()?;
+    let prepared = invalidate_docx_derived(&materialized, true, None)?;
     let result = structure::replace_docx_source_range(&prepared, &start, &end, text)?;
     if result.state.source.len() > prepared.limits.max_entry_bytes {
         return Err(err("edit-limit", "Range edit exceeds the document-part size limit."));
     }
-    let mut candidate = result.state;
-    candidate.run_nodes = HashMap::new();
+    let candidate = result.state;
     let root = parse_xml(&candidate.source)?;
     let safe = safe_drawings(&candidate, &root)?;
     if let Some(u) = unsupported_markup(&root, &safe) {
@@ -1270,7 +1743,7 @@ pub fn apply_docx_operations(document: &DocxDocument, operations: &[Operation]) 
         return Err(err("invalid-edit", "Invalid operation batch."));
     }
     let limits = document.state.limits;
-    let mut next = document.state.clone();
+    let mut next = document.state.materialize()?;
     for operation in operations {
         let before = next.clone();
         let name = operation.name();
@@ -1381,7 +1854,6 @@ pub fn apply_docx_operations(document: &DocxDocument, operations: &[Operation]) 
             return Err(err("unsupported-comments", p));
         }
     }
-    next.run_nodes = HashMap::new();
     snapshot(next, document.diagnostics.clone(), document.metadata.clone(), document.revision + 1)
 }
 
@@ -1394,6 +1866,7 @@ pub fn export_docx(document: &DocxDocument) -> Result<Vec<u8>> {
     if !document.can_edit {
         return Err(err("read-only", "Cannot export edits to an unsupported package."));
     }
+    let source = state.materialize_source();
     // Rewritten XML parts keep the byte encoding (and BOM) they arrived with.
     let encoding = |name: &str| state.encodings.get(name).copied().unwrap_or(XmlEncoding::Utf8);
     let entries: Vec<ZipEntry> = state
@@ -1401,7 +1874,7 @@ pub fn export_docx(document: &DocxDocument) -> Result<Vec<u8>> {
         .into_iter()
         .map(|part| {
             if part.name == state.main_part {
-                ZipEntry { data: encode_docx_xml(&state.source, encoding(&part.name)), name: part.name }
+                ZipEntry { data: encode_docx_xml(&source, encoding(&part.name)), name: part.name }
             } else if state.encodings.contains_key(&part.name) && state.part_overrides.has(&part.name) {
                 let text = String::from_utf8_lossy(&part.data).to_string();
                 ZipEntry { data: encode_docx_xml(&text, encoding(&part.name)), name: part.name }
@@ -1470,8 +1943,8 @@ impl State {
     /// A parts-only state for resolver unit tests (no main document parsing).
     pub(crate) fn parts_only(entries: Vec<ZipEntry>, main_part: &str) -> State {
         State {
-            source: String::new(),
-            identities: BTreeMap::new(),
+            source: Arc::new(String::new()),
+            identities: Arc::new(BTreeMap::new()),
             next_id: 0,
             entries: Arc::new(entries),
             main_part: main_part.into(),
@@ -1481,8 +1954,12 @@ impl State {
             next_revision_id: None,
             original: Arc::new(vec![]),
             original_source: Arc::new(String::new()),
-            run_nodes: HashMap::new(),
+            edit_index: Arc::new(EditIndex::default()),
             original_run_nodes: Arc::new(HashMap::new()),
+            pending_edits: BTreeMap::new(),
+            pending_invalidated: BTreeSet::new(),
+            base_matches_original: true,
+            materialized_len: 0,
             limits: DEFAULT_ZIP_LIMITS,
             encodings: Arc::new(HashMap::new()),
         }

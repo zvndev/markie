@@ -1059,6 +1059,30 @@ impl FlowLayout {
         line_end(laid, line, last)
     }
 
+    /// The number of the line the caret before byte `index` is on, and how
+    /// many lines there are, as last laid out.
+    pub fn line_of(&self, index: usize) -> Option<(usize, usize)> {
+        let laid = self.0.borrow();
+        let laid = laid.as_ref()?;
+        let line = line_for(laid, index)?;
+        let number = laid.lines.iter().position(|l| std::ptr::eq(l, line))?;
+        Some((number, laid.lines.len()))
+    }
+
+    /// The window y of line `number`'s middle, as last laid out.
+    pub fn line_middle(&self, number: usize) -> Option<Pixels> {
+        let laid = self.0.borrow();
+        let laid = laid.as_ref()?;
+        let line = laid.lines.get(number)?;
+        Some(laid.origin.y + line.top + line.height / 2.0)
+    }
+
+    /// Each line's bottom in window coordinates, as last laid out: where
+    /// Page view may break the paragraph across pages.
+    pub fn line_bottoms(&self) -> Vec<Pixels> {
+        self.0.borrow().as_ref().map_or_else(Vec::new, |l| l.lines.iter().map(|line| l.origin.y + line.top + line.height).collect())
+    }
+
     /// The start or end of the visual line holding byte `index`.
     pub fn line_edge(&self, index: usize, end: bool) -> usize {
         let laid = self.0.borrow();

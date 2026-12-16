@@ -54,24 +54,75 @@ pub(crate) fn fixture(pages: usize) -> Vec<u8> {
             body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
         }
     }
+    docx(&body, "")
+}
+
+/// A Letter-size document of `body`, with one inch margins and `section`'s
+/// extra section properties, such as its columns.
+pub(crate) fn docx(body: &str, section: &str) -> Vec<u8> {
+    docx_with_notes(body, section, &[])
+}
+
+/// `docx` with footnotes: `<w:footnoteReference w:id="1"/>` in `body` marks the first of `notes`.
+pub(crate) fn docx_with_notes(body: &str, section: &str, notes: &[&str]) -> Vec<u8> {
     let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
     let document = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {w}><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {w}><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>{section}</w:sectPr></w:body></w:document>"#
     );
     let styles = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles {w}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style></w:styles>"#
     );
-    let types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#;
+    let (note_type, note_rel) = if notes.is_empty() {
+        ("", "")
+    } else {
+        (
+            r#"<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+        )
+    };
+    let types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>{note_type}</Types>"#
+    );
     let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
-    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
-    let entries = [
+    let doc_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>{note_rel}</Relationships>"#
+    );
+    let mut entries = vec![
         ZipEntry::new("[Content_Types].xml", types),
         ZipEntry::new("_rels/.rels", rels),
         ZipEntry::new("word/document.xml", document),
         ZipEntry::new("word/styles.xml", styles),
         ZipEntry::new("word/_rels/document.xml.rels", doc_rels),
     ];
+    if !notes.is_empty() {
+        let mut xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes {w}><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#
+        );
+        for (k, text) in notes.iter().enumerate() {
+            xml.push_str(&format!(r#"<w:footnote w:id="{}"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> {text}</w:t></w:r></w:p></w:footnote>"#, k + 1));
+        }
+        xml.push_str("</w:footnotes>");
+        entries.push(ZipEntry::new("word/footnotes.xml", xml));
+    }
     write_zip(&entries, Default::default()).unwrap()
+}
+
+/// A table of `rows` rows of `cells` cells, each cell `lines` one-line paragraphs.
+pub(crate) fn table_body(rows: usize, cells: usize, lines: usize) -> String {
+    let mut body = String::from(r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>"#);
+    for r in 0..rows {
+        body.push_str("<w:tr>");
+        for c in 0..cells {
+            body.push_str("<w:tc>");
+            for k in 0..lines {
+                body.push_str(&format!("<w:p><w:r><w:t>{r}.{c}.{k}</w:t></w:r></w:p>"));
+            }
+            body.push_str("</w:tc>");
+        }
+        body.push_str("</w:tr>");
+    }
+    body.push_str("</w:tbl><w:p><w:r><w:t>After the table.</w:t></w:r></w:p>");
+    body
 }
 
 pub(crate) fn test_app() -> TestApp {
@@ -81,7 +132,11 @@ pub(crate) fn test_app() -> TestApp {
 }
 
 pub(crate) fn open_view(app: &mut TestApp, bytes: &[u8], size: Size<Pixels>) -> TestAppWindow<WordView> {
-    let doc = open_rich_document(Format::Docx, bytes).unwrap();
+    open_format(app, Format::Docx, bytes, size)
+}
+
+pub(crate) fn open_format(app: &mut TestApp, format: Format, bytes: &[u8], size: Size<Pixels>) -> TestAppWindow<WordView> {
+    let doc = open_rich_document(format, bytes).unwrap();
     let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size))), ..Default::default() };
     app.open_window_with_options(options, move |window, cx| WordView::new(WordEditor::new(doc), window, cx))
 }
@@ -341,4 +396,50 @@ fn type_cost() {
         }
         println!("{pages} pages: typed character {}: the edit {}, the sheet's rebuild {}", summary(typed), summary(edit), summary(sheet));
     }
+}
+
+/// Page view's frames over a long table (review finding 5 on ENG-9525): 1200
+/// rows of 8 cells over 49 pages, with the caret in it. Each frame lays
+/// out the rows of the pages it builds, not the whole table per page.
+#[::core::prelude::v1::test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn long_table_cost() {
+    let bytes = docx(&table_body(1200, 8, 1), "");
+    let mut app = test_app();
+    let mut window = open_view(&mut app, &bytes, size(px(1180.), px(820.)));
+    window.update(|v, _, _| {
+        v.mode = ViewMode::Page;
+        v.set_zoom(1.0);
+    });
+    for _ in 0..200 {
+        draw(&mut app, &window);
+        if window.read(|v, _| v.sheet.slots.iter().all(|s| s.height.is_some())) {
+            break;
+        }
+    }
+    let pages = window.read(|v, _| v.page.plan.pages.len());
+    let copies = |window: &TestAppWindow<WordView>| window.read(|v, _| v.painted.borrow().values().map(|p| p.copies.len()).sum::<usize>());
+    let frames = |app: &mut TestApp, window: &mut TestAppWindow<WordView>| {
+        let times: Vec<f64> = (0..20).map(|_| ms(draw(app, window))).collect();
+        (summary(times), copies(window))
+    };
+    scroll_to(&mut window, 0.0);
+    let (top, at_top) = frames(&mut app, &mut window);
+    // The caret in row 600, the view still at the top: a click there, then a scroll back up.
+    window.update(|v, _, _| {
+        let id = v.editor.rich().tables[0].rows[600].cells[0].paragraph_ids[0].clone();
+        v.editor.set_caret(markie_office::model::TextPosition { paragraph_id: id, offset: 3 }, false);
+    });
+    let (caret, with_caret) = frames(&mut app, &mut window);
+    // A swipe down the table with the caret in it.
+    let height = content_height(&mut window);
+    let mut swipe = Vec::new();
+    for i in 0..60 {
+        scroll_to(&mut window, (height / 2.0) + i as f32 * 40.0);
+        swipe.push(ms(draw(&mut app, &window)));
+    }
+    println!(
+        "long table, {pages} pages: frame at the top {top} ({at_top} text layouts), caret in row 600 {caret} ({with_caret} text layouts), swipe in the middle {}",
+        summary(swipe)
+    );
 }

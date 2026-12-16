@@ -21,6 +21,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 
 use markie_office::model::{Paragraph, Run, RunStyle};
 
@@ -41,6 +42,18 @@ pub struct Slot {
     /// The guess is an estimate (from the text, another zoom or another
     /// width), not this block's height before its content changed.
     pub estimated: bool,
+    /// Page view: where the block may break across pages, as distances from
+    /// its top (each line's or row's bottom), as last measured or scaled
+    /// from another zoom; `None` until then.
+    pub cuts: Option<Rc<[f32]>>,
+    /// Page view: its spacing and Word's keep rules (view_page.rs).
+    pub meta: Option<Rc<crate::view::PageMeta>>,
+    /// Page view: where the lines holding its footnotes' marks end, as
+    /// distances from its top, by each mark's byte, as last measured.
+    pub marks: Option<Rc<[(usize, f32)]>>,
+    /// Page view: where a table's rows may break inside them, as distances
+    /// from its top, as last measured (`pages::Flow::splits`).
+    pub splits: Option<Rc<[f32]>>,
 }
 
 impl Slot {
@@ -262,7 +275,7 @@ mod tests {
     use super::*;
 
     fn slots(heights: &[Option<f32>]) -> Vec<Slot> {
-        heights.iter().enumerate().map(|(i, h)| Slot { id: format!("p{i}"), stamp: 0, height: *h, guess: 10.0, estimated: true }).collect()
+        heights.iter().enumerate().map(|(i, h)| Slot { id: format!("p{i}"), stamp: 0, height: *h, guess: 10.0, estimated: true, cuts: None, meta: None, marks: None, splits: None }).collect()
     }
 
     #[test]

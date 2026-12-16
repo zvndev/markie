@@ -277,6 +277,7 @@ pub fn create_rich_snapshot(format: Format, inputs: &[ParagraphInput], options: 
             tables,
             blocks,
             page_layout: options.page_layout.unwrap_or(DEFAULT_PAGE_LAYOUT),
+            pages: Default::default(),
             comments: vec![],
             styles: vec![],
             images: vec![],

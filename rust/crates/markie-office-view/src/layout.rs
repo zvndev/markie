@@ -445,6 +445,7 @@ mod tests {
             tables: vec![],
             blocks: vec![],
             page_layout: markie_office::model::DEFAULT_PAGE_LAYOUT,
+            pages: Default::default(),
             comments: vec![],
             styles: vec![],
             images: vec![],

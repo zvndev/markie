@@ -118,6 +118,13 @@ fn border(node: Option<&XmlElement>, theme: &ThemeResolver) -> Option<Option<Bor
     Some(Some(Border { style, width_points, space_points, color }))
 }
 
+/// One border container on its own (`w:pgBorders`).
+pub(crate) fn border_set(node: Option<&XmlElement>, theme: &ThemeResolver) -> Borders {
+    let mut out = Borders::default();
+    merge_borders(&mut out, node, theme);
+    out
+}
+
 /// Layer one border container (`w:pBdr`, `w:tblBorders`, `w:tcBorders`).
 fn merge_borders(into: &mut Borders, node: Option<&XmlElement>, theme: &ThemeResolver) {
     let Some(node) = node else { return };
@@ -314,6 +321,7 @@ pub(crate) fn paragraph_display(layers: &[&XmlElement], theme: &ThemeResolver) -
         if let Some(node) = word_child(Some(layer), "pageBreakBefore") {
             out.page_break_before = on(node);
         }
+        keep_rules(&mut out, layer);
         if let Some(node) = word_child(Some(layer), "bidi") {
             out.right_to_left = on(node);
         }
@@ -335,6 +343,24 @@ pub(crate) fn paragraph_display(layers: &[&XmlElement], theme: &ThemeResolver) -
     out.tabs = tabs.into_values().collect();
     out.bar_tabs = bars.into_values().collect();
     out
+}
+
+/// The rows from the top that Word repeats on each page (`w:tblHeader`).
+fn header_rows(rows: &[&XmlElement]) -> usize {
+    rows.iter().take_while(|row| word_child(word_child(Some(row), "trPr"), "tblHeader").is_some_and(on)).count()
+}
+
+/// Word's rules for a paragraph at a page break (lane P, ENG-9525).
+fn keep_rules(out: &mut ParagraphDisplay, layer: &XmlElement) {
+    if let Some(node) = word_child(Some(layer), "keepNext") {
+        out.keep_next = on(node);
+    }
+    if let Some(node) = word_child(Some(layer), "keepLines") {
+        out.keep_lines = on(node);
+    }
+    if let Some(node) = word_child(Some(layer), "widowControl") {
+        out.widows_allowed = !on(node);
+    }
 }
 
 // ---- lists ----
@@ -732,6 +758,7 @@ pub(crate) fn table_layout<'a>(resolver: &'a StyleResolver, table: &'a XmlElemen
     };
     let rows: Vec<&XmlElement> = table.children.iter().filter(|n| is_word(n, "tr")).collect();
     let row_count = rows.len();
+    display.header_rows = header_rows(&rows);
     let mut cells_out = Vec::new();
     for (r, row) in rows.iter().enumerate() {
         let cells: Vec<&XmlElement> = row.children.iter().filter(|n| is_word(n, "tc")).collect();

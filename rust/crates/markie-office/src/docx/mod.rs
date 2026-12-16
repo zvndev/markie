@@ -15,6 +15,7 @@ mod structure;
 mod display;
 mod notes;
 mod drawing;
+mod pages;
 
 use crate::error::{OfficeError, Result};
 use crate::model::*;
@@ -32,6 +33,7 @@ pub use edit::{XmlEncoding, decode_docx_xml, encode_docx_xml};
 pub use links::safe_docx_hyperlink_target;
 pub use media::{Bitmap, inspect_docx_bitmap};
 pub use structure::grapheme_boundary;
+pub use pages::format_page_number;
 
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R: &str = DOCX_R;
@@ -888,8 +890,20 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         })
         .collect();
     join_neighbors(&mut paragraphs, &blocks, &tables);
+    // Sections, headers and footers, for Page view (pages.rs): display only.
+    let pages = pages::read_page_setup(&state, &root, &body_blocks, &resolver);
     // Notes sit after the body's paragraphs, in no block: the view draws them at the end.
-    let (notes, note_paragraphs) = notes::read_notes(&state, &resolver, &note_marks);
+    // Each shown run's span in the part, in order, to find the paragraph a note's mark is in.
+    let mut spans: Vec<(usize, usize, &str, usize)> = Vec::new();
+    if !note_marks.is_empty() {
+        spans = run_spans.iter().flat_map(|(id, s)| s.iter().map(move |&(start, end, offset)| (start, end, id.as_str(), offset))).collect();
+        spans.sort_unstable_by_key(|s| s.0);
+    }
+    let reference = |at: usize| {
+        let span = spans.get(spans.partition_point(|s| s.0 < at).checked_sub(1)?)?;
+        (at < span.1).then(|| NoteReference { paragraph_id: span.2.to_string(), offset: span.3 })
+    };
+    let (notes, note_paragraphs) = notes::read_notes(&state, &resolver, &note_marks, &reference);
     paragraphs.extend(note_paragraphs);
     // Where Word draws each inline picture: at its run, on the text's baseline.
     let inline_drawings: HashSet<usize> = xml_descendants(&root).into_iter().filter(|n| is_word(n, "drawing") && n.children.iter().any(|c| c.local_name == "inline")).map(|n| n.start).collect();
@@ -910,6 +924,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         original_text: if revisions.problem.is_some() { None } else { Some(paragraphs.iter().map(|p| p.original_text.clone().unwrap_or_default()).collect::<Vec<_>>().join("\n")) },
         revisions: revisions.ranges.iter().map(|r| r.revision.clone()).collect(),
         page_layout: docx_page_layout(&root),
+        pages,
         comments,
         styles: read_docx_styles(&state)?,
         images: images.iter().map(|i| Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type, inline_offset: inline_offset(i) }).collect(),
@@ -1096,7 +1111,7 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
         }
     }
     if relationships.iter().flat_map(|(_, r)| r).any(|r| !r.external && (r.kind.ends_with("/header") || r.kind.ends_with("/footer"))) {
-        diagnostics.push(Diagnostic::info("unrendered-header-footer", "Headers and footers are preserved unchanged but are not shown, edited or printed here."));
+        diagnostics.push(Diagnostic::info("unrendered-header-footer", "Headers and footers are preserved unchanged and shown in Page view, but are not edited or printed here."));
     }
     // Protection and tracked-revision settings are honored even without ranges.
     for (part, xml_root) in &roots {

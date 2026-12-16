@@ -1,7 +1,7 @@
 //! Footnotes and endnotes as the Word view shows them before it has pages
 //! (ENG-9524): each mark's number in the text, and each note's paragraphs,
-//! footnotes then endnotes, at the end of the sheet. Page-foot notes come
-//! with real pages.
+//! footnotes then endnotes, at the end of the sheet. Page view sets each
+//! footnote at the foot of the page that holds its mark (ENG-9525).
 //!
 //! Display only, like display.rs. A file with notes opens read-only (its
 //! runs hold `w:footnoteReference`, which the editing reader does not take),
@@ -12,7 +12,7 @@ use super::display::{format_number, paragraph_display, run_display};
 use super::edit::{docx_inline_text, is_word, own, val, word_child};
 use super::parts::{StyleResolver, docx_part_source, read_docx_run_style, related_docx_part};
 use super::{State, runs_once};
-use crate::model::{Note, NoteKind, Paragraph, Run};
+use crate::model::{Note, NoteKind, NoteReference, Paragraph, Run};
 use crate::xml::{XmlElement, parse_xml, xml_descendants};
 use std::collections::HashMap;
 
@@ -32,6 +32,8 @@ pub(crate) struct NoteMarks {
     marks: HashMap<(bool, String), String>,
     /// Each referenced note once, in order of its first reference.
     order: Vec<(NoteKind, String)>,
+    /// Where each note's first reference starts in the document part.
+    starts: HashMap<(bool, String), usize>,
 }
 
 impl NoteMarks {
@@ -72,6 +74,7 @@ impl NoteMarks {
                 *next = next.saturating_add(1);
                 mark
             };
+            out.starts.insert(key.clone(), node.start);
             out.marks.insert(key, mark);
             out.order.push((kind, id.to_string()));
         }
@@ -95,8 +98,9 @@ impl NoteMarks {
 }
 
 /// The referenced notes, footnotes first, and their paragraphs. Paragraph
-/// ids start `note~`, so they never meet the body's.
-pub(crate) fn read_notes(state: &State, resolver: &StyleResolver, marks: &NoteMarks) -> (Vec<Note>, Vec<Paragraph>) {
+/// ids start `note~`, so they never meet the body's. `reference` finds the
+/// body paragraph and byte a reference starting at a document offset sits in.
+pub(crate) fn read_notes(state: &State, resolver: &StyleResolver, marks: &NoteMarks, reference: &dyn Fn(usize) -> Option<NoteReference>) -> (Vec<Note>, Vec<Paragraph>) {
     let mut notes = Vec::new();
     let mut paragraphs = Vec::new();
     if marks.is_empty() {
@@ -107,14 +111,16 @@ pub(crate) fn read_notes(state: &State, resolver: &StyleResolver, marks: &NoteMa
         let by_id: HashMap<&str, &XmlElement> = root.children.iter().filter(|n| is_word(n, element(kind))).filter_map(|n| Some((own(Some(n), "id")?, n))).collect();
         for (_, id) in marks.order.iter().filter(|(k, _)| *k == kind) {
             let Some(note) = by_id.get(id.as_str()) else { continue };
-            let mark = marks.marks.get(&(kind == NoteKind::Footnote, id.clone())).cloned().unwrap_or_default();
+            let key = (kind == NoteKind::Footnote, id.clone());
+            let mark = marks.marks.get(&key).cloned().unwrap_or_default();
             let mut ids = Vec::new();
             for (k, p) in note.children.iter().filter(|n| is_word(n, "p")).enumerate() {
                 let paragraph = note_paragraph(resolver, p, format!("note~{name}~{id}~{k}"), &mark);
                 ids.push(paragraph.id.clone());
                 paragraphs.push(paragraph);
             }
-            notes.push(Note { kind, mark, paragraph_ids: ids });
+            let reference = marks.starts.get(&key).and_then(|&at| reference(at));
+            notes.push(Note { kind, mark, paragraph_ids: ids, reference });
         }
     }
     (notes, paragraphs)

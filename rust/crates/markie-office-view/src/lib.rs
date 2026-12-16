@@ -16,6 +16,7 @@ pub mod editor;
 pub mod flow;
 pub mod icons;
 pub mod layout;
+pub mod pages;
 mod sheet;
 pub mod text;
 mod tools;

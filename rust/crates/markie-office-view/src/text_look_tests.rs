@@ -29,11 +29,11 @@ fn paragraph(window: &Window, starts: &str) -> String {
 }
 
 fn caret_x(window: &Window, id: &str, index: usize) -> f32 {
-    window.read(|v, _| f32::from(v.painted.borrow().get(id).unwrap_or_else(|| panic!("{id} is drawn")).layout.caret(index).0.x))
+    window.read(|v, _| f32::from(v.painted.borrow().get(id).unwrap_or_else(|| panic!("{id} is drawn")).layout().caret(index).0.x))
 }
 
 fn bounds(window: &Window, id: &str) -> Option<Bounds<Pixels>> {
-    window.read(|v, _| v.painted.borrow().get(id).map(|p| p.layout.bounds()))
+    window.read(|v, _| v.painted.borrow().get(id).map(|p| p.layout().bounds()))
 }
 
 /// How wide bytes `from..to` of a paragraph are drawn.
@@ -138,7 +138,7 @@ fn inline_pictures_shrink_to_their_line_and_wrap() {
     let bytes = write_zip(&entries, Default::default()).unwrap();
     let mut app = test_app();
     let window = opened(&mut app, &bytes);
-    let boxes = |id: &str| window.read(|v, _| v.painted.borrow().get(id).unwrap_or_else(|| panic!("{id} is drawn")).layout.box_bounds());
+    let boxes = |id: &str| window.read(|v, _| v.painted.borrow().get(id).unwrap_or_else(|| panic!("{id} is drawn")).layout().box_bounds());
     let id = paragraph(&window, "Wide");
     let line = bounds(&window, &id).unwrap();
     assert!(line.size.width < px(120.), "the paragraph is narrow: {line:?}");
@@ -157,6 +157,11 @@ fn inline_pictures_shrink_to_their_line_and_wrap() {
 fn note_marks_are_drawn_in_the_text_and_notes_at_the_end() {
     let mut app = test_app();
     let mut window = drawn(&mut app, "34-footnotes-endnotes.docx");
+    // Continuous view: Page view sets footnotes at their page's foot (page_tests.rs).
+    window.update(|v, _, _| v.mode = crate::view::ViewMode::Continuous);
+    for _ in 0..4 {
+        draw(&mut app, &window);
+    }
     let body = paragraph(&window, "The awnings arrive in March");
     let marks = window.update(|v, _, cx| {
         let colors = v.page_colors(cx);
@@ -241,7 +246,7 @@ fn right_to_left_paragraphs_start_at_the_right() {
     // gaps end at the left of a word starting with ה, so its width cancels out.
     let line = "שוק האביב נפתח בשבת בבוקר ליד השער הצפוני.";
     let id = paragraph(&window, line);
-    let xs = window.read(|v, _| v.painted.borrow().get(&id).unwrap().layout.glyph_xs());
+    let xs = window.read(|v, _| v.painted.borrow().get(&id).unwrap().layout().glyph_xs());
     let x = |byte: usize| f32::from(xs.iter().find(|g| g.0 == byte).unwrap_or_else(|| panic!("a glyph for byte {byte}")).1);
     let (lid, shaar, last) = (line.find("ליד").unwrap(), line.find("השער").unwrap(), line.find("הצפוני").unwrap());
     let before_last = x(shaar + "השע".len()) - x(last);
@@ -320,7 +325,7 @@ fn underlines_run_under_right_to_left_words() {
         let id = paragraph(&window, starts);
         let (strokes, xs) = window.read(|v, _| {
             let painted = v.painted.borrow();
-            let layout = &painted.get(&id).unwrap().layout;
+            let layout = painted.get(&id).unwrap().layout();
             (layout.underlines(), layout.glyph_xs())
         });
         let left = xs.iter().map(|g| f32::from(g.1)).fold(f32::MAX, f32::min);

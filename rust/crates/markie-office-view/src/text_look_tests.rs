@@ -163,6 +163,21 @@ fn right_to_left_paragraphs_start_at_the_right() {
         let b = bounds(&window, &id).unwrap();
         assert!(caret_x(&window, &id, 0) > f32::from(b.center().x), "{starts} starts right of the middle");
     }
+    // The space after a right-to-left word falls on its left, toward the next
+    // word, so the last two words are as far apart as two in the middle. Both
+    // gaps end at the left of a word starting with ה, so its width cancels out.
+    let line = "שוק האביב נפתח בשבת בבוקר ליד השער הצפוני.";
+    let id = paragraph(&window, line);
+    let xs = window.read(|v, _| v.painted.borrow().get(&id).unwrap().layout.glyph_xs());
+    let x = |byte: usize| f32::from(xs.iter().find(|g| g.0 == byte).unwrap_or_else(|| panic!("a glyph for byte {byte}")).1);
+    let (lid, shaar, last) = (line.find("ליד").unwrap(), line.find("השער").unwrap(), line.find("הצפוני").unwrap());
+    let before_last = x(shaar + "השע".len()) - x(last);
+    let in_middle = x(lid + "לי".len()) - x(shaar);
+    assert!((before_last - in_middle).abs() < 1.0, "the last gap {before_last} matches a middle one {in_middle}");
+    // The first word's letters end at the line's right edge, not a space short of it.
+    let edge = f32::from(bounds(&window, &id).unwrap().right());
+    let first_right = xs.iter().filter(|g| g.0 < "שוק".len()).map(|g| f32::from(g.1)).fold(f32::MIN, f32::max);
+    assert!(first_right < edge && edge - first_right < 12.0, "the first word's last letter starts {first_right}, the edge is {edge}");
 }
 
 /// Hebrew words a little wider than their line, in right-to-left paragraphs

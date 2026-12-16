@@ -535,7 +535,15 @@ fn tokens(spec: &Spec, window: &mut Window) -> Vec<Token> {
             let token_text = &piece[from..j];
             let trimmed = token_text.trim_end().len();
             let width = head.width();
-            let fit = head.x_for_index(trimmed);
+            let fit = if group.alone && token_text.chars().any(is_rtl) {
+                // CoreText hangs a right-to-left word's trailing spaces left
+                // of x = 0, so the word's end is its width less their advances.
+                let font = head.runs.iter().find(|r| r.glyphs.iter().any(|g| g.index >= trimmed)).or(head.runs.last()).map(|r| r.font_id);
+                let spaces = font.map_or(px(0.), |f| token_text[trimmed..].chars().filter_map(|c| advance(&system, f, shape_size, c)).fold(px(0.), |a, b| a + b));
+                (width - spaces).max(px(0.))
+            } else {
+                head.x_for_index(trimmed)
+            };
             let tab = tab.then(|| {
                 // The run the tab belongs to styles its leader.
                 let mut covered = 0;
@@ -689,10 +697,22 @@ fn split_token(token: Token, room: Pixels, text: &str) -> (Token, Token) {
     )
 }
 
+/// The spaces a token ends with, as wide as they are drawn; none for a tab.
+fn trailing_space(t: &Token) -> Pixels {
+    if t.tab.is_some() { px(0.) } else { (t.width - t.fit).max(px(0.)) }
+}
+
 /// The order a right-to-left line shows its tokens in, from the left: runs
 /// of right-to-left tokens read from the right, and a run of left-to-right
 /// ones (with the neutral tokens between them) keeps its own order.
-fn visual_order(row: &[Token], text: &str) -> Vec<usize> {
+///
+/// Also how far right each token's letters are drawn in its slot. A slot is
+/// as wide as its token with the trailing spaces, and the letters are drawn
+/// from the slot's left, so the gap is on the right. In a right-to-left line
+/// the gap belongs on the left, toward the next word: a right-to-left token
+/// is drawn past its own spaces, and a left-to-right run past its last
+/// token's.
+fn visual_order(row: &[Token], text: &str) -> (Vec<usize>, Vec<Pixels>) {
     let class = |t: &Token| -> Option<bool> {
         if t.object.is_some() {
             return None;
@@ -717,14 +737,19 @@ fn visual_order(row: &[Token], text: &str) -> Vec<usize> {
         i = j;
     }
     let mut order = Vec::with_capacity(row.len());
+    let mut shifts = vec![px(0.); row.len()];
     for &(a, b, ltr) in spans.iter().rev() {
         if ltr {
+            shifts[a..b].fill(trailing_space(&row[b - 1]));
             order.extend(a..b);
         } else {
+            for (k, t) in row.iter().enumerate().take(b).skip(a) {
+                shifts[k] = trailing_space(t);
+            }
             order.extend((a..b).rev());
         }
     }
-    order
+    (order, shifts)
 }
 
 fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
@@ -876,14 +901,13 @@ fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
         let empty_x = x;
         let count = row.len();
         // A right-to-left line shows its tokens from the right; the spaces
-        // after its last word fall at its left end, past the text.
-        let order: Vec<usize> = if spec.rtl { visual_order(&row, text) } else { (0..count).collect() };
+        // after its last word fall at its left end, past the text. The last
+        // token is always in the leftmost run.
+        let (order, shifts) = if spec.rtl { visual_order(&row, text) } else { ((0..count).collect(), vec![px(0.); count]) };
         if spec.rtl
-            && let (Some(&leftmost), Some(last_token)) = (order.first(), row.last())
-            && leftmost + 1 == count
-            && text[last_token.start..last_token.end].chars().any(is_rtl)
+            && let Some(last_token) = row.last()
         {
-            x -= last_token.width - last_token.fit;
+            x -= trailing_space(last_token);
         }
         let mut slots: Vec<Option<Token>> = row.into_iter().map(Some).collect();
         let mut pieces = Vec::with_capacity(count);
@@ -894,7 +918,7 @@ fn build(spec: &Rc<Spec>, wrap: Option<Pixels>, window: &mut Window) -> Laid {
             let boxed = t.object.is_some() && t.end == t.start && t.line.len() == 0;
             let piece_top = if boxed { above - t.ascent } else { above - (half + t.line.ascent) };
             let breakable = t.breakable;
-            pieces.push(Piece { start: t.start, end: t.end, x, width: t.width, top: piece_top, line_height: t.line_height, rise: t.rise, line: t.line, leader, object: t.object });
+            pieces.push(Piece { start: t.start, end: t.end, x: x + shifts[k], width: t.width, top: piece_top, line_height: t.line_height, rise: t.rise, line: t.line, leader, object: t.object });
             x += t.width;
             if n + 1 < count && breakable {
                 x += gap;
@@ -960,6 +984,20 @@ impl FlowLayout {
             None => line.pieces.iter().find(|p| index <= p.start).map_or(line.empty_x, |p| p.x),
         };
         (point(laid.origin.x + x, laid.origin.y + line.top), line.height)
+    }
+
+    /// Where each glyph is drawn: its byte in the text and its window x.
+    #[cfg(test)]
+    pub(crate) fn glyph_xs(&self) -> Vec<(usize, Pixels)> {
+        let laid = self.0.borrow();
+        let Some(laid) = laid.as_ref() else { return Vec::new() };
+        let mut out = Vec::new();
+        for p in laid.lines.iter().flat_map(|l| l.pieces.iter()) {
+            for g in p.line.runs.iter().flat_map(|r| r.glyphs.iter()) {
+                out.push((p.start + g.index, laid.origin.x + p.x + g.position.x));
+            }
+        }
+        out
     }
 
     /// Window rectangles covering bytes `range`, one per line it spans: what
@@ -1396,13 +1434,20 @@ fn stroke(o: &Stroke, window: &mut Window) {
     if width <= px(0.) {
         return;
     }
+    if u.stroke == FlowStroke::Wavy {
+        // GPUI's wave is three strokes tall. LibreOffice's is about three
+        // device pixels, so the stroke is at least half a pixel (one device
+        // pixel at 2x).
+        let wave = (o.size * 0.03).max(px(0.5)) * if u.heavy { 2.0 } else { 1.0 };
+        let tops: &[Pixels] = if u.double { &[top - wave, top + wave * 3.0] } else { &[top] };
+        for &y in tops {
+            window.paint_underline(point(o.from, y), width, &UnderlineStyle { thickness: wave, color: Some(u.color), wavy: true });
+        }
+        return;
+    }
     let tops: &[Pixels] = &if u.double { [top - thick / 2.0, top + thick * 1.5] } else { [top, top] };
     let count = if u.double { 2 } else { 1 };
     for &y in &tops[..count] {
-        if u.stroke == FlowStroke::Wavy {
-            window.paint_underline(point(o.from, y), width, &UnderlineStyle { thickness: thick, color: Some(u.color), wavy: true });
-            continue;
-        }
         // On and off lengths, in thicknesses.
         let pattern: &[f32] = match u.stroke {
             FlowStroke::Solid | FlowStroke::Wavy => &[],

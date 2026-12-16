@@ -244,3 +244,44 @@ mod tests {
         assert_eq!(word_at(text, 5), 0..5);
     }
 }
+
+/// Uppercase that keeps every character's byte length, so carets and
+/// selections over the shown text still match the document. A letter whose
+/// capital is longer (ß) stays as it is.
+pub fn upper_same_length(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) if u.len_utf8() == c.len_utf8() => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// Byte spans of `text` split where lowercase letters start and stop:
+/// `(start, end, lowercase)`.
+pub fn case_spans(text: &str) -> Vec<(usize, usize, bool)> {
+    let mut out: Vec<(usize, usize, bool)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let lower = c.is_lowercase();
+        match out.last_mut() {
+            Some(last) if last.2 == lower => last.1 = i + c.len_utf8(),
+            _ => out.push((i, i + c.len_utf8(), lower)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::*;
+
+    #[test]
+    fn capitals_keep_byte_lengths() {
+        assert_eq!(upper_same_length("Small caps é"), "SMALL CAPS É");
+        assert_eq!(upper_same_length("straße"), "STRAßE");
+        assert_eq!(case_spans("Ab cD"), vec![(0, 1, false), (1, 2, true), (2, 3, false), (3, 4, true), (4, 5, false)]);
+    }
+}

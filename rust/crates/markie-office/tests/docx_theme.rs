@@ -243,13 +243,20 @@ fn does_not_guess_fonts_or_colors_for_untrusted_settings() {
     }
 }
 #[test]
-fn keeps_supplied_theme_font_lang_selection_unresolved() {
-    for language in ["ja-JP", "en-US", "ar-SA"] {
+fn keeps_non_latin_theme_font_lang_selection_unresolved() {
+    for language in ["ja-JP", "ar-SA", "vi-VN"] {
         let inner = format!(r#"w:themeFontLang w:val="{language}""#);
         let d = variant(&move |p| { let i = inner.clone(); rewrite(p, SETTINGS_PART, |x| x.replacen("/>", &format!("><{i}/></w:settings>"), 1)) });
         let r = rs(&d, 0, 0); assert_eq!((r.font_family, r.color.as_deref()), (None, Some("336699")), "{language}");
         assert_eq!(rs(&d, 1, 1).font_family.as_deref(), Some("Courier New"));
     }
+}
+#[test]
+fn resolves_the_latin_theme_font_under_a_latin_theme_font_lang() {
+    let (d, bytes) = package_variant(&settings_with(r#"w:themeFontLang w:val="en-US" w:eastAsia="zh-CN" w:bidi="ar-SA""#));
+    let r = rs(&d, 0, 0); assert_eq!((r.font_family.as_deref(), r.color.as_deref()), (Some("Georgia"), Some("336699")));
+    assert_eq!(rs(&d, 1, 1).font_family.as_deref(), Some("Courier New"));
+    assert_eq!(export(&d), bytes); assert_eq!(export(&open(&bytes)), bytes);
 }
 #[test]
 fn does_not_label_unsupported_or_mixed_scripts_as_the_latin_theme_font() {

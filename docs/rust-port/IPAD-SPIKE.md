@@ -260,7 +260,7 @@ scripts/ios-sim.sh run                     # build, create and boot the simulato
 scripts/ios-uitest-all.sh <out-dir>        # every lane's tests
 ```
 
-The out dir gets `summary.txt`, with one line per test and the totals, beside `xcodebuild.log`, the screenshots and each lane's log. The script exits non-zero when a test fails or the export check finds no PDF in On My iPad.
+The out dir gets `summary.txt`, with one line per test and the totals, beside `xcodebuild.log`, the screenshots and each lane's log. The script exits non-zero when a test fails or the export check finds no PDF in On My iPad. It sets the simulator to light appearance first, since LaunchLTests counts a launch as drawn by the screen's brightness.
 
 Six tests skip by design:
 
@@ -314,16 +314,13 @@ Lane L's runs of `ios-uitest-all.sh`. The pass bar was two full runs in a row on
 | `31c1662a`, with `rust/ipad` at `85755b00` | "Markie iPad L7", just created | 85 passed, 0 failed, 6 skipped | 44 min | 0 |
 | The same | "Markie iPad L7", straight after | 85 passed, 0 failed, 6 skipped | 94 min | 51, all in A1 |
 | The same | "Markie iPad L", 431 XCUITest launches before | 85 passed, 0 failed, 6 skipped | 90 min | 47, all in HSourceKeys |
+| `b697030f`, after the review fix and lane K's merge | "Markie iPad L8", just created | 102 passed, 0 failed, 6 skipped | 49 min | 0 |
 
 Every run's L2 drew all its launches, with none black and none out of sight. The export check found a PDF in On My iPad each time.
 
-Lane K's keyboard work (#218) and lane Q's Word floats (#219) merged into `rust/ipad` after these runs. They change keyboard, focus and Word view code, not scene sessions or launch. On that merge, `8628f10a`:
+Lane K's keyboard work (#218) and lane Q's Word floats (#219) merged into `rust/ipad` after the first four runs. They change keyboard, focus and Word view code, not scene sessions or launch. On that merge, `8628f10a`, H5, HSourceKeys and L1 passed on "Markie iPad L4" with no stall waits.
 
-- The iOS build compiles, the Mac build compiles, and the Mac tests pass (743).
-- `gpui-pre-ios`'s host tests pass (39).
-- H5, HSourceKeys and L1 pass on "Markie iPad L4", with no stall waits.
-
-Lane K's `IpadKKeyboardTests` run in `ios-uitest-all.sh` from that merge on. Its K10 and K12 skip when XCUITest does not deliver their shortcut to the app.
+The review of #215 then found one more launch gap. iPadOS can restore a scene out of sight before the launch, and that scene stayed free until it came on screen, so the next new window could open in it, out of sight. `b697030f` fills such a scene right after the launch. The last run is on that commit, with lane K's 17 `IpadKKeyboardTests` in the suite for the first time. All 17 passed. Its K10 and K12 skip when XCUITest does not deliver their shortcut to the app; neither did here.
 
 ### Idle stalls
 

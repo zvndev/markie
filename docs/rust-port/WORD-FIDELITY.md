@@ -1,14 +1,15 @@
 # Word fidelity: how Markie RS draws Word files against Word
 
-Task: ENG-9515 (phase 1), under ENG-9427. Kirby: "word docx styling is pretty rough in comparison to how word and google docs renders it, we can definitely improve massively."
+Tasks: ENG-9515 (phase 1) and ENG-9524 (phase 2, lane R), under ENG-9427. Kirby: "word docx styling is pretty rough in comparison to how word and google docs renders it, we can definitely improve massively."
 
-Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit outside lane M's code. This page is the ranked list, the font options and the plan for phase 2.
+Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit outside lane M's code. This page is the ranked list, the font options and the plan for phase 2. Phase 2's lane R, text and fonts, is [below](#fixed-in-phase-2-lane-r).
 
 ## Summary
 
 - **Fixed in phase 1:** thirteen gaps, most of which touch every Word file. Theme fonts, Word's line and paragraph spacing, list markers, table styles, indents, borders and shading, run effects, tab stops, content controls, pictures in files with a floating picture, text boxes printed twice, bold headings and link looks.
-- **Still open:** real pages, headers and footers, floating objects (text boxes, shapes, cover pages), footnotes, nested tables and columns. Pages, headers and footers wait on lane M.
-- **Fonts:** keep Carlito, swap the bundled Caladea for its metric-compatible 2013 build, keep Source Sans 3 for Aptos. Details in [Fonts](#fonts).
+- **Fixed in phase 2, lane R:** ten more. Caladea 1.002 for Cambria, the file's own colors on Light Paper, character spacing, scale and kerning, Word's underline kinds and text effects, nested tables, footnote and endnote marks with the notes at the end, pictures in the line, drop caps, bar tabs and right-to-left paragraphs.
+- **Still open:** real pages, headers and footers, floating objects (text boxes, shapes, cover pages), notes at the page foot and columns. Pages, headers and footers are lane P; floating objects are lane Q.
+- **Fonts:** Carlito for Calibri, the metric-compatible Caladea 1.002 for Cambria (bundled in phase 2), Source Sans 3 for Aptos. Details in [Fonts](#fonts).
 
 ![A made-up report: LibreOffice with Word's fonts, Markie before, Markie after](word-fidelity/22-mixed-report.png)
 
@@ -16,7 +17,7 @@ Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit
 
 | Piece | Where | What it does |
 |---|---|---|
-| Corpus | `rust/scripts/word-fidelity/corpus.py` | Builds 28 made-up Word files, one or more per styling feature, into `rust/crates/markie-office/tests/fixtures/word-fidelity`. Deterministic: two runs give the same bytes. |
+| Corpus | `rust/scripts/word-fidelity/corpus.py` | Builds 35 made-up Word files, one or more per styling feature, into `rust/crates/markie-office/tests/fixtures/word-fidelity`. Deterministic: two runs give the same bytes. |
 | Harness | `rust/scripts/word-fidelity/harness.py run` | Draws every corpus file, and Word's own templates on this Mac, in LibreOffice and in Markie. Writes side-by-side pictures and `REPORT.md`. |
 | Before and after | `harness.py compare BEFORE AFTER` | LibreOffice, Markie before and Markie after in one picture per file. |
 | Markie's half | `rust/scripts/ios-word-fidelity.sh` and `WordFidelityOTests` (iPad branch) | Seeds the files on the simulator named by `MARKIE_SIM_DEVICE` and shoots each one at 75% zoom on light paper, with no keyboard over the page, in one launch per file. |
@@ -81,7 +82,7 @@ Small differences left after these fixes, all against LibreOffice:
 - A list marker wider than its hanging indent, such as `1.1.1.`, runs into its text. Word moves the text to the next tab stop.
 - The third-level bullet of Word's default list, a small Wingdings square, draws larger than in LibreOffice.
 - A dot leader can start up to one and a half dots after the text, since its dots end exactly on the stop.
-- A light run color, such as an accent at 40% lighter, draws darker than Word draws it. That is on purpose: the view keeps Electron's rule (`colors.rs`, from `word-colors.ts`) that darkens a color under 3:1 contrast with the page.
+- A light run color, such as an accent at 40% lighter, draws darker than Word draws it. That is on purpose: the view keeps Electron's rule (`colors.rs`, from `word-colors.ts`) that darkens a color under 3:1 contrast with the page. Phase 2 changed this on Light Paper (R2).
 
 ### Before and after
 
@@ -109,9 +110,39 @@ Run effects (F7). Character spacing, underline styles and outline are rank 11 an
 
 Editing is unchanged. Everything above is display only: the engine fills `RunDisplay`, `ParagraphDisplay`, `TableDisplay` and `CellDisplay`, and no edit path reads them. An untouched or reverted file still saves its original bytes, which the corpus test checks for all 28 files.
 
+## Fixed in phase 2, lane R
+
+Task ENG-9524: text and fonts, ranks 4, 5, 8 to 12, 15 and 17 below, and two calls Kirby made. Each fix has an engine test in `docx_word_fidelity.rs` or a view test in `text_look_tests.rs`, and its own corpus file, 25 to 31.
+
+| # | Gap | Word | Markie before | Fix |
+|---|---|---|---|---|
+| R1 | Cambria's stand-in (rank 10) | Cambria | Caladea 1.001, 4.15% narrower on Basic Latin, so Word 2007 to 2010 headings wrapped early | The ChromeOS Caladea 1.002 (Apache-2.0), as wide as Cambria on every Basic Latin letter. `rust/scripts/word-fidelity/build-caladea.py` rebuilds the four files from Google's ChromiumOS mirror, checks the archive's SHA-256 and subsets them as the other fonts are cut. 64 KB, down from 73 KB |
+| R2 | Run colors on white paper | The run's own color | A color under 3:1 contrast with the page was darkened | Light Paper draws the file's own colors, as Word does on its white page (`colors.rs` `ColorRule`). The theme's paper keeps the darkening. Kirby's call |
+| R3 | Character spacing, scale and kerning (rank 11) | `w:spacing` after every character; `w:w` widens or narrows the letters; pairs kerned only where `w:kern` asks, at that size and up | Ignored, and every run kerned | `flow.rs`. Runs Word does not kern are drawn unkerned: each glyph starts where the advances before it end, since CoreText ignores the `kern` feature switch through GPUI (measured: no change). Word 2013's Title now tightens by half a point |
+| R4 | Underline kinds and colors (rank 12) | Double, thick, dotted, dashed, long dash, dot dash, dot dot dash, wavy, double wavy, the heavy kinds, words only, and `w:u`'s own color | One 1 px line in the text color | `flow.rs` draws them a tenth of the size below the baseline and about a sixteenth thick, unbroken across the gaps of a justified line, and not under the spaces a line wraps after |
+| R5 | Outline, shadow, emboss and engrave (rank 12) | Drawn | Plain text | Copies of the letters under them, as LibreOffice draws them: a light gray shadow down and right, hollow letters for outline, black text turned to the paper over a dark copy for emboss and engrave |
+| R6 | Nested tables (rank 4) | A table inside a cell | Not drawn | The engine lists a cell's paragraphs and tables in order (`TableCell::blocks`); `view_word.rs` draws tables in cells, up to 8 deep |
+| R7 | Footnote and endnote marks (rank 5) | A raised mark in the text; notes at the page foot and the end | Neither drawn | `docx/notes.rs` numbers the marks as Word does: footnotes 1, 2, 3 and endnotes i, ii by default, or the file's format and start, and custom marks. The marks sit in the text, and the notes are drawn at the end of the sheet under Word's short separator rule, footnotes first. Notes at the page foot come with lane P's pages |
+| R8 | Small inline pictures (ranks 8 and 9) | On the text's baseline, with no frame | Above the text, in Electron's picture button with a 1 px border and 10 px margins | A picture in a line is an object in it (`FlowObject`): it stands on the baseline and the line grows to hold it. An anchored picture is still drawn above its paragraph until lane Q places it, now without the frame and margins |
+| R9 | Drop caps (rank 15) | A letter as tall as the first lines, which run beside it | A paragraph of one large letter | The letter's own paragraph draws nothing; the next one draws the letter and moves its first lines in. A letter in the margin leaves the text in place |
+| R10 | Bar tabs and right-to-left paragraphs (rank 17) | A rule at each bar tab; a right-to-left paragraph starts at the right | Bar tabs skipped. Hebrew and Arabic words were garbled: a word's glyphs were split out of order | Bar tabs draw as rules down the paragraph. A right-to-left paragraph starts at the right, mirrors left and right alignment as LibreOffice does, and reads each line from the right. Right-to-left words are shaped whole |
+
+Left, and why:
+
+- **Scale above 100%** spreads the letters apart instead of widening them, and scale below 100% draws the letters smaller, so they are shorter too. GPUI cannot stretch a glyph. Line breaks match Word, since the widths do.
+- **Right-to-left text** is ordered a word at a time: Latin words and numbers inside it keep their order, but this is not the full Unicode bidi algorithm. A caret inside a right-to-left word is placed as if the word ran left to right. A left-to-right paragraph still lays out a Hebrew phrase's words left to right.
+- **Frames that are not drop caps** (`w:framePr` with a position) draw as normal paragraphs. They are positioned objects, like lane Q's text boxes.
+- **Underline position and thickness** are fixed fractions of the size, not each font's own; Calibri, Times New Roman and Arial all sit within a hundredth of an em of them.
+- **Emboss and engrave colors** follow LibreOffice; Word's own PDFs will say whether Word differs.
+- **The drop cap's own paragraph** has no place on screen, so a caret moved into it with the arrow keys is not drawn until it moves on.
+
+On the Mac too: the Word view is the same code, so every fix above draws on the Mac as on the iPad. Beyond Word files, one thing changed: right-to-left text in RTF and ODT files is also shaped a word at a time, which fixes the same garbling there.
+
+Electron and Caladea: Electron on `main` loads the same files, `src/assets/fonts/caladea/Caladea-*.woff2`, through `src/lib/fonts/registry.ts` and `bundled-files.generated.ts`. Those pin 1.001's SHA-256 and the OFL license, and this branch has neither them nor `docs/FONTS.md`. When the branches meet, regenerate them and record the Apache-2.0 license and version 1.002 there, and Electron draws Cambria with 1.002 as well. The download's address and SHA-256 are in `src/assets/fonts/caladea/LICENSE.txt` and in the build script.
+
 ## Open gaps, ranked
 
-Ranked by how often it is hit, how bad it looks, and the cost. Severity: 3 means content is missing or wrong, 2 means the page reads differently, 1 means a detail. Estimates are agent time, one agent unless noted.
+Ranked by how often it is hit, how bad it looks, and the cost. Ranks 4, 5 (marks and end notes), 8 to 12, 15 and 17 are fixed in phase 2, lane R, and kept here for their numbers. Severity: 3 means content is missing or wrong, 2 means the page reads differently, 1 means a detail. Estimates are agent time, one agent unless noted.
 
 | Rank | Gap | Word | Markie now | Hits | Severity | Files a fix touches | Estimate |
 |---|---|---|---|---|---|---|---|
@@ -162,8 +193,8 @@ Markie can't ship Microsoft's fonts. Measured on this Mac against Word's own cop
 |---|---|---|---|---|---|
 | Calibri | Body of Word 2007 to 2022 | Carlito 1.104, bundled | Exact: 1,154 of 1,156 code points match | OFL-1.1 | 0 (270 KB today) |
 | Calibri Light | Headings of Word 2013 to 2022 | Carlito Regular | 1.2% wider, heavier strokes | OFL-1.1 | 0 |
-| Cambria | Headings of Word 2007 to 2010 | Caladea 1.001, bundled today | 4.5% narrower: not metric-compatible | OFL-1.1 | 0 (73 KB) |
-| Cambria | | **Caladea 1.002, ChromeOS 2013 build** | Exact on Basic Latin; 27 of 416 rare symbols differ | Apache-2.0 | +64 KB subset, replacing 73 KB |
+| Cambria | Headings of Word 2007 to 2010 | Caladea 1.001, bundled until phase 2 | 4.5% narrower: not metric-compatible | OFL-1.1 | 73 KB |
+| Cambria | | **Caladea 1.002, ChromeOS 2013 build, bundled in phase 2** | Exact on Basic Latin; 27 of 416 rare symbols differ | Apache-2.0 | 64 KB subset, replacing 73 KB |
 | Aptos | Body of Word 2023 on | **Source Sans 3, bundled** | 2.6% narrower; same a, g, t and y; x-height 1.02x | OFL-1.1 | 0 |
 | Aptos | | Inter Tight | 0.1% narrower, but x-height 1.15x reads bigger | OFL-1.1 | +257 KB |
 | Aptos | | Selawik | 3.3% wider, no italics | OFL-1.1 | +26 KB |
@@ -173,12 +204,12 @@ Markie can't ship Microsoft's fonts. Measured on this Mac against Word's own cop
 
 ### Recommendation
 
-1. **Swap Caladea 1.001 for the ChromeOS Caladea 1.002.** It is the only change that buys fidelity: Cambria headings stop wrapping early. It costs about 9 KB less than today and means shipping the Apache-2.0 text, which Markie already ships for Roboto Slab. Kirby's call.
+1. **Swap Caladea 1.001 for the ChromeOS Caladea 1.002.** Done in phase 2 (R1), on Kirby's call. Cambria headings stop wrapping early, and the files are 9 KB smaller. The Apache-2.0 text ships beside them, as it does for Roboto Slab.
 2. Keep Carlito for Calibri and Calibri Light.
 3. Keep Source Sans 3 for Aptos. Drawing it at 1.027x the run size would match Aptos's width on average; try it only after a check against a Word PDF.
 4. Add nothing for Arial, Times New Roman, Courier New or Georgia.
 
-The line height rule (F2) is keyed by the name in the file, not the stand-in, because Arimo, Gelasio and today's Caladea carry vertical metrics far from the fonts they replace.
+The line height rule (F2) is keyed by the name in the file, not the stand-in, because Arimo, Gelasio and Caladea carry vertical metrics far from the fonts they replace.
 
 ### iPad and Mac fonts
 
@@ -191,7 +222,5 @@ The line height rule (F2) is keyed by the name in the file, not the stand-in, be
 
 ## What we need from Kirby
 
-- **A short session to save Word's own PDFs of the corpus.** Open each file in `rust/crates/markie-office/tests/fixtures/word-fidelity` in Word and save it as PDF into one folder. That replaces LibreOffice as the reference and checks the Aptos line height (win or typo metrics), table autofit and Word 2023 kerning. About 15 minutes for 28 files.
-- **The Caladea swap:** yes or no on bundling the Apache-2.0 Caladea 1.002 in place of the OFL 1.001 build.
-- **Light colors on Light Paper:** keep darkening run colors under 3:1 contrast, or draw them as Word does when the paper is white. A small change in `colors.rs` either way.
+- **A short session to save Word's own PDFs of the corpus.** Open each file in `rust/crates/markie-office/tests/fixtures/word-fidelity` in Word and save it as PDF into one folder. That replaces LibreOffice as the reference and checks the Aptos line height (win or typo metrics), table autofit and Word 2023 kerning. About 15 minutes for 35 files.
 - **Lane P's start:** it waits on lane M's merge.

@@ -225,3 +225,118 @@ fn a_table_of_contents_entry_in_the_hyperlink_style_is_drawn_plain() {
     let heading = d.paragraphs.iter().find(|p| p.style_id.as_deref() == Some("Heading1") && p.text == "Overview").unwrap();
     assert!(!heading.runs[0].display.plain_link);
 }
+
+// ---- Word fidelity phase 2, lane R (ENG-9524) ----
+
+#[test]
+fn reads_character_spacing_scale_and_kerning() {
+    let (d, _) = corpus("25-character-spacing.docx");
+    let kerned = d.paragraphs.iter().find(|p| p.text.contains("kerned at 14 pt")).unwrap();
+    assert_eq!(kerned.runs[0].display.kern_points, Some(14.0));
+    let plain = d.paragraphs.iter().find(|p| p.text.contains("not kerned")).unwrap();
+    assert_eq!(plain.runs[0].display.kern_points, None);
+    assert_eq!(run(&d, "Expanded 1 pt").display.spacing_points, 1.0);
+    assert_eq!(run(&d, ", expanded 3 pt").display.spacing_points, 3.0);
+    assert_eq!(run(&d, "condensed 0.5 pt").display.spacing_points, -0.5);
+    assert_eq!(run(&d, "Scaled 50%").display.scale_percent, Some(50.0));
+    assert_eq!(run(&d, "scaled 200%").display.scale_percent, Some(200.0));
+    assert_eq!(run(&d, " | normal | ").display.scale_percent, None);
+    // Word 2013's Title style tightens by half a point and kerns at 14 pt.
+    let title = d.paragraphs.iter().find(|p| p.style_id.as_deref() == Some("Title")).unwrap();
+    assert_eq!(title.runs[0].display.spacing_points, -0.5);
+    assert_eq!(title.runs[0].display.kern_points, Some(14.0));
+}
+
+#[test]
+fn reads_underline_colors_and_text_effects() {
+    let (d, _) = corpus("26-underlines-effects.docx");
+    assert_eq!(run(&d, "red single").display.underline_color.as_deref(), Some("FF0000"));
+    assert_eq!(run(&d, "accent 1 double").display.underline_color.as_deref(), Some("4472C4"));
+    assert_eq!(run(&d, "accent 1 double").resolved_style.as_ref().unwrap().underline.as_deref(), Some("double"));
+    assert_eq!(run(&d, "wavyHeavy style").resolved_style.as_ref().unwrap().underline.as_deref(), Some("wavyHeavy"));
+    assert_eq!(run(&d, "Outline").display.effect, Some(TextEffect::Outline));
+    assert_eq!(run(&d, "Shadow").display.effect, Some(TextEffect::Shadow));
+    assert_eq!(run(&d, "Both").display.effect, Some(TextEffect::OutlineShadow));
+    assert_eq!(run(&d, "Emboss").display.effect, Some(TextEffect::Emboss));
+    assert_eq!(run(&d, "Engrave").display.effect, Some(TextEffect::Imprint));
+    assert_eq!(run(&d, "Underlines: ").display.effect, None);
+}
+
+#[test]
+fn reads_nested_tables_into_their_cells() {
+    let (d, _) = corpus("27-nested-tables.docx");
+    assert!(!d.can_edit, "a nested table keeps the file read-only");
+    let body: Vec<&str> = d.blocks.iter().filter_map(|b| if let Block::Table(id) = b { Some(id.as_str()) } else { None }).collect();
+    assert_eq!(body.len(), 2, "two body tables");
+    // Each body table, then the tables nested in it: 2 + 2 levels in the form, 1 in the second.
+    assert_eq!(d.tables.len(), 6);
+    let form = d.tables.iter().find(|t| t.id == body[0]).unwrap();
+    let contact = &form.rows[1].cells[1];
+    let kinds: Vec<bool> = contact.blocks.iter().map(|b| matches!(b, Block::Table(_))).collect();
+    assert_eq!(kinds, vec![false, true, false], "paragraph, table, paragraph");
+    let Block::Table(inner) = &contact.blocks[1] else { unreachable!() };
+    let inner = d.tables.iter().find(|t| &t.id == inner).unwrap();
+    let text = |pid: &String| d.paragraph(pid).unwrap().text.clone();
+    assert_eq!(text(&inner.rows[0].cells[1].paragraph_ids[0]), "Jordan Reyes");
+    // The cell's own paragraphs stay its paragraph ids.
+    assert_eq!(contact.paragraph_ids.len(), 2);
+    // A cell with paragraphs only lists no blocks.
+    assert!(form.rows[1].cells[0].blocks.is_empty());
+    // Two levels deep: the stalls cell holds a table whose cell holds another.
+    let stalls = &form.rows[2].cells[1];
+    let Some(Block::Table(level2)) = stalls.blocks.iter().find(|b| matches!(b, Block::Table(_))) else { panic!("no level 2") };
+    let level2 = d.tables.iter().find(|t| &t.id == level2).unwrap();
+    assert!(level2.rows[0].cells[1].blocks.iter().any(|b| matches!(b, Block::Table(_))));
+}
+
+#[test]
+fn numbers_footnote_and_endnote_marks_and_reads_the_notes() {
+    let (d, _) = corpus("28-footnotes-endnotes.docx");
+    let marks: Vec<String> = d.paragraphs.iter().filter(|p| !p.id.starts_with("note~")).flat_map(|p| p.runs.iter()).filter_map(|r| r.display.note_mark.clone()).collect();
+    assert_eq!(marks, ["1", "i", "2", "ii", "3"]);
+    let kinds: Vec<(NoteKind, &str)> = d.notes.iter().map(|n| (n.kind, n.mark.as_str())).collect();
+    assert_eq!(kinds, [(NoteKind::Footnote, "1"), (NoteKind::Footnote, "2"), (NoteKind::Footnote, "3"), (NoteKind::Endnote, "i"), (NoteKind::Endnote, "ii")]);
+    let first = d.paragraph(&d.notes[0].paragraph_ids[0]).unwrap();
+    assert_eq!(first.text, " The supplier confirmed the date by letter.");
+    assert_eq!(first.style_id.as_deref(), Some("FootnoteText"));
+    // The note opens with its own number, in the reference style.
+    assert_eq!(first.runs[0].display.note_mark.as_deref(), Some("1"));
+    assert_eq!(first.runs[0].display.vertical, Some(VerticalAlign::Superscript));
+    // Notes are in no body block, and the file stays read-only.
+    assert!(!d.blocks.iter().any(|b| matches!(b, Block::Paragraph(id) if id.starts_with("note~"))));
+    assert!(!d.can_edit);
+    let (d, _) = corpus("19-footnotes.docx");
+    assert_eq!(d.notes.len(), 2);
+}
+
+#[test]
+fn places_inline_pictures_at_their_run() {
+    let (d, _) = corpus("29-pictures-baseline.docx");
+    let line = paragraph(&d, "A logo ");
+    let offsets: Vec<Option<usize>> = d.images.iter().filter(|i| i.paragraph_id == line.id).map(|i| i.inline_offset).collect();
+    let mid = "A logo ".len();
+    let pair = "A logo  mid-sentence, then two in a row ".len();
+    assert_eq!(offsets, vec![Some(mid), Some(pair), Some(pair)]);
+    let opens = paragraph(&d, " A taller picture");
+    assert_eq!(d.images.iter().find(|i| i.paragraph_id == opens.id).unwrap().inline_offset, Some(0));
+    // A floating picture has no place in the text.
+    let (d, _) = corpus("18-pictures-floating.docx");
+    assert!(d.images.iter().all(|i| i.inline_offset.is_none()));
+}
+
+#[test]
+fn reads_drop_caps_bar_tabs_and_right_to_left_paragraphs() {
+    let (d, _) = corpus("30-drop-caps.docx");
+    let t = d.paragraphs.iter().find(|p| p.text == "T").unwrap();
+    assert_eq!(t.display.drop_cap, Some(DropCap { lines: 3, in_margin: false, gap_points: 0.0 }));
+    let e = d.paragraphs.iter().find(|p| p.text == "E").unwrap();
+    assert_eq!(e.display.drop_cap, Some(DropCap { lines: 2, in_margin: false, gap_points: 7.2 }));
+    assert!(d.paragraphs.iter().find(|p| p.text == "M").unwrap().display.drop_cap.unwrap().in_margin);
+    assert_eq!(paragraph(&d, "he harbor").display.drop_cap, None);
+    let (d, _) = corpus("31-bar-tabs-rtl.docx");
+    let lane = paragraph(&d, "Lane\t");
+    assert_eq!(lane.display.bar_tabs, vec![144.0, 324.0]);
+    assert_eq!(lane.display.tabs.len(), 2, "bar tabs are no stops");
+    assert!(d.paragraphs.iter().filter(|p| p.display.right_to_left).count() == 3);
+    assert!(!paragraph(&d, "A left-to-right").display.right_to_left);
+}

@@ -117,6 +117,26 @@ pub fn display_run_color(authored: &str, page: Rgb) -> Option<RunColor> {
     Some(RunColor::Rgb(candidate))
 }
 
+/// How the view paints the colors a document sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorRule {
+    /// As Word does on its white page: every authored color exactly as the
+    /// file sets it, however faint. Used on Light Paper only.
+    AsAuthored,
+    /// Darken or lighten a color under 3:1 contrast with the paper
+    /// (`display_run_color`). Used on every paper but Light Paper, since the
+    /// theme's paper can be dark or tinted.
+    Readable,
+}
+
+/// The painted color for an authored color under `rule`.
+pub fn paint_color(authored: &str, page: Rgb, rule: ColorRule) -> Option<RunColor> {
+    match rule {
+        ColorRule::AsAuthored => parse_hex(authored).map(RunColor::Rgb),
+        ColorRule::Readable => display_run_color(authored, page),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +175,17 @@ mod tests {
     fn invalid_colors_are_ignored() {
         assert_eq!(display_run_color("auto", WHITE), None);
         assert_eq!(display_run_color("12345", WHITE), None);
+        assert_eq!(paint_color("auto", WHITE, ColorRule::AsAuthored), None);
+    }
+
+    #[test]
+    fn as_authored_keeps_faint_colors_that_readable_would_darken() {
+        // An accent at 40% lighter and a pale yellow, as Word draws them on white.
+        for hex in ["8eaadb", "ffff99", "ffffff"] {
+            let authored = parse_hex(hex).unwrap();
+            assert_eq!(paint_color(hex, WHITE, ColorRule::AsAuthored), Some(RunColor::Rgb(authored)));
+            assert_ne!(paint_color(hex, WHITE, ColorRule::Readable), Some(RunColor::Rgb(authored)));
+        }
+        assert_eq!(paint_color("1f3864", DARK, ColorRule::Readable), display_run_color("1f3864", DARK));
     }
 }

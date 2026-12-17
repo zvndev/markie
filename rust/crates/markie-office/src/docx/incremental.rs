@@ -8,10 +8,11 @@
 //! paragraphs remain byte-identical in `State::source` until export or a
 //! non-incremental operation materializes the package.
 
+use super::display;
 use super::edit::*;
-use super::parts::RunFontRule;
+use super::parts::{RunFontRule, StyleResolver, read_docx_run_style};
 use super::structure::{normalize_docx_range, remove_attribute};
-use super::{DerivedPatch, PendingRunEdit, State, DocxDocument};
+use super::{DerivedInvalidation, DerivedPatch, DocxDocument, PendingRunEdit, State};
 use crate::error::{OfficeError, Result};
 use crate::model::*;
 use crate::xml::{XMLNS_NAMESPACE, XmlElement, escape_xml_text, parse_xml, utf16_len};
@@ -49,6 +50,9 @@ pub(crate) struct BaseParaMeta {
     pub ancestor_ns: Option<Arc<Vec<(String, String)>>>,
     /// Net byte-length delta of applying all `derived_by_para[base_idx]` patches.
     pub derived_len_delta: isize,
+    /// Net byte-length delta of applying non-`proofErr` (`lastRenderedPageBreak` /
+    /// `cache_split`) derived patches for `base_idx`.
+    pub layout_derived_len_delta: isize,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +89,10 @@ pub(crate) struct PatchedParagraph {
     pub ancestor_ns: Option<Arc<Vec<(String, String)>>>,
     pub parent_id: u32,
     pub table_cell: Option<(usize, usize, usize)>,
+    /// True if this patched paragraph still retains raw `<w:proofErr>` markers
+    /// (possible after a non-text `FormatRun`/`FormatParagraph`/`FormatRange` edit
+    /// while `all_derived_invalidated != All`).
+    pub has_proof_err: bool,
     pub runs: Vec<PatchedRun>,
 }
 
@@ -96,8 +104,6 @@ pub(crate) struct StructuralPatch {
     pub base_end: usize,
     pub paragraphs: Vec<PatchedParagraph>,
     pub xml_len: usize,
-    /// Sum of `base_paras[b].derived_len_delta` for `b in base_para_start..base_para_end`.
-    pub base_derived_delta: isize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,10 +154,11 @@ pub struct DocxRangeDelta {
     restore_pending_invalidated: Vec<usize>,
     restore_prev_neighbor: Option<(usize, NeighborFlags)>,
     restore_next_neighbor: Option<NeighborFlags>,
-    restore_all_derived_invalidated: bool,
+    restore_all_derived_invalidated: DerivedInvalidation,
     restore_materialized_len: usize,
     restore_next_id: u64,
     restore_revision: u64,
+    noop_revision_only: bool,
 }
 
 impl DocxRangeDelta {
@@ -159,13 +166,26 @@ impl DocxRangeDelta {
     pub fn approx_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>();
         for p in &self.restore_paragraphs {
-            bytes += std::mem::size_of::<Paragraph>() + p.id.len() + p.text.len() + p.runs.len() * std::mem::size_of::<Run>();
+            bytes += std::mem::size_of::<Paragraph>()
+                + p.id.len()
+                + p.text.len()
+                + p.original_text.as_ref().map_or(0, String::len)
+                + p.runs.len() * std::mem::size_of::<Run>();
             for r in &p.runs {
                 bytes += r.id.len() + r.text.len();
+            }
+            if let Some(orig) = &p.original_runs {
+                bytes += orig.len() * std::mem::size_of::<Run>();
+                for r in orig {
+                    bytes += r.id.len() + r.text.len();
+                }
             }
         }
         for (_, sp) in &self.restore_patches {
             bytes += std::mem::size_of::<StructuralPatch>() + sp.xml_len + sp.paragraphs.len() * std::mem::size_of::<PatchedParagraph>();
+            for pp in &sp.paragraphs {
+                bytes += pp.runs.len() * std::mem::size_of::<PatchedRun>();
+            }
         }
         for (id, pe) in &self.restore_pending_edits {
             bytes += id.len() + pe.text.len() + pe.xml.len() + std::mem::size_of::<PendingRunEdit>();
@@ -232,7 +252,7 @@ pub(crate) fn collect_base_para_meta(
     fields: &FieldScan,
     derived_by_para: &HashMap<usize, Vec<DerivedPatch>>,
     para_starts: &[(usize, String)],
-) -> (Vec<(String, String)>, Vec<BaseParaMeta>, isize) {
+) -> (Vec<(String, String)>, Vec<BaseParaMeta>, isize, isize) {
     let source = state.source.as_str();
     let mut body_ns = xmlns_attrs(root);
     let body = word_child(Some(root), "body").expect("body");
@@ -343,12 +363,25 @@ pub(crate) fn collect_base_para_meta(
 
     let mut base_paras = Vec::with_capacity(para_starts.len());
     let mut total_derived_delta: isize = 0;
+    let mut total_layout_derived_delta: isize = 0;
     for (base_idx, (start, _)) in para_starts.iter().enumerate() {
-        let derived_len_delta: isize = derived_by_para
+        let (derived_len_delta, layout_derived_len_delta): (isize, isize) = derived_by_para
             .get(&base_idx)
-            .map(|dps| dps.iter().map(|dp| dp.replacement.len() as isize - (dp.end - dp.start) as isize).sum())
-            .unwrap_or(0);
+            .map(|dps| {
+                let mut all = 0isize;
+                let mut layout = 0isize;
+                for dp in dps {
+                    let d = dp.replacement.len() as isize - (dp.end - dp.start) as isize;
+                    all += d;
+                    if !dp.is_proof_err {
+                        layout += d;
+                    }
+                }
+                (all, layout)
+            })
+            .unwrap_or((0, 0));
         total_derived_delta += derived_len_delta;
+        total_layout_derived_delta += layout_derived_len_delta;
         if let Some(m) = by_start.remove(start) {
             base_paras.push(BaseParaMeta {
                 start: m.node_start,
@@ -360,6 +393,7 @@ pub(crate) fn collect_base_para_meta(
                 table_cell: m.table_cell,
                 ancestor_ns: m.ancestor_ns,
                 derived_len_delta,
+                layout_derived_len_delta,
             });
         } else {
             // Fallback entry (only reachable if a paragraph wasn't directly under body/tc,
@@ -374,13 +408,18 @@ pub(crate) fn collect_base_para_meta(
                 table_cell: None,
                 ancestor_ns: None,
                 derived_len_delta,
+                layout_derived_len_delta,
             });
         }
     }
-    (body_ns, base_paras, total_derived_delta)
+    (body_ns, base_paras, total_derived_delta, total_layout_derived_delta)
 }
 
-fn ancestor_ns_scope<'a>(body_ns: &'a [(String, String)], ancestor_ns: Option<&'a [(String, String)]>, own_ns: &'a [(String, String)]) -> (Vec<String>, BTreeMap<String, String>) {
+fn ancestor_ns_scope<'a>(
+    body_ns: &'a [(String, String)],
+    ancestor_ns: Option<&'a [(String, String)]>,
+    own_ns: &'a [(String, String)],
+) -> (Vec<String>, BTreeMap<String, String>) {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     let mut ordered: Vec<String> = Vec::new();
     for (name, value) in body_ns.iter().chain(ancestor_ns.unwrap_or(&[]).iter()).chain(own_ns.iter()) {
@@ -391,70 +430,48 @@ fn ancestor_ns_scope<'a>(body_ns: &'a [(String, String)], ancestor_ns: Option<&'
     (ordered, map)
 }
 
-/// Materialize a single untouched base paragraph (applying its derived-marker
-/// removals and any pending run edits) and parse just that one `<w:p>` into a
-/// `PatchedParagraph`.
-fn materialize_base_paragraph(state: &State, doc_para: &Paragraph, base_idx: usize) -> Result<PatchedParagraph> {
-    let meta = &state.edit_index.base_paras[base_idx];
-    let base_xml = &state.source[meta.start..meta.end];
-
-    let mut local_patches: Vec<(usize, usize, &str)> = Vec::new();
-    if let Some(derived) = state.edit_index.derived_by_para.get(&base_idx) {
-        for dp in derived {
-            if !dp.cache_split_run_id.as_ref().is_some_and(|id| state.pending_edits.contains_key(id)) {
-                local_patches.push((dp.start - meta.start, dp.end - meta.start, dp.replacement.as_str()));
-            }
-        }
-    }
-    for run in &doc_para.runs {
-        if let Some(pe) = state.pending_edits.get(&run.id) {
-            local_patches.push((pe.start - meta.start, pe.end - meta.start, pe.xml.as_str()));
-        }
-    }
-
-    let xml = if local_patches.is_empty() {
-        base_xml.to_string()
-    } else {
-        local_patches.sort_by_key(|p| p.0);
-        let mut out = String::with_capacity(base_xml.len());
-        let mut cursor = 0;
-        for (s, e, text) in local_patches {
-            out.push_str(&base_xml[cursor..s]);
-            out.push_str(text);
-            cursor = e;
-        }
-        out.push_str(&base_xml[cursor..]);
-        out
-    };
-
-    // Parse just this single `<w:p>` inside a synthetic wrapper carrying the
-    // exact ancestor namespace declarations from `<w:document>`..`<w:tc>`.
-    let (ordered_anc, anc_map) = ancestor_ns_scope(&state.edit_index.body_ns, meta.ancestor_ns.as_deref().map(Vec::as_slice), &[]);
+fn wrap_with_ns(ordered_ns: &[String], ns_map: &BTreeMap<String, String>, xml: &str) -> Result<(String, usize)> {
     let mut wrap_open = String::from("<_mwrap");
-    for name in &ordered_anc {
-        wrap_open.push_str(&format!(" {name}=\"{}\"", escape_xml_text(&anc_map[name])?.replace('"', "&quot;")));
+    for name in ordered_ns {
+        wrap_open.push_str(&format!(" {name}=\"{}\"", escape_xml_text(&ns_map[name])?.replace('"', "&quot;")));
     }
     wrap_open.push('>');
     let shift = wrap_open.len();
     let wrapped = format!("{wrap_open}{xml}</_mwrap>");
-    let root = parse_xml(&wrapped)?;
-    let p = root.children.first().ok_or_else(|| invalid("invalid-edit", "Failed to parse paragraph fragment."))?;
+    Ok((wrapped, shift))
+}
 
-    let ppr_range = word_child(Some(p), "pPr").map(|n| (n.start - shift, n.end - shift));
+#[allow(clippy::too_many_arguments)]
+fn parse_patched_paragraph_xml(
+    xml: String,
+    para_id: String,
+    run_ids: &[String],
+    run_font_rules: &[Option<RunFontRule>],
+    ancestor_ns: Option<Arc<Vec<(String, String)>>>,
+    parent_id: u32,
+    table_cell: Option<(usize, usize, usize)>,
+    body_ns: &[(String, String)],
+) -> Result<(PatchedParagraph, XmlElement, usize)> {
+    let (ordered_anc, anc_map) = ancestor_ns_scope(body_ns, ancestor_ns.as_deref().map(Vec::as_slice), &[]);
+    let (wrapped, shift) = wrap_with_ns(&ordered_anc, &anc_map, &xml)?;
+    let root = parse_xml(&wrapped)?;
+    let p = root.children.first().ok_or_else(|| invalid("invalid-edit", "Failed to parse paragraph fragment."))?.clone();
+
+    let ppr_range = word_child(Some(&p), "pPr").map(|n| (n.start - shift, n.end - shift));
     let w14_id_attrs: Vec<String> = p
         .attributes
         .iter()
         .filter(|a| a.namespace == W14 && (a.local_name == "paraId" || a.local_name == "textId"))
         .map(|a| a.name.clone())
         .collect();
-    let own_ns = xmlns_attrs(p);
+    let own_ns = xmlns_attrs(&p);
+    let has_proof_err = p.children.iter().any(|n| is_word(n, "proofErr"));
 
     let xml_runs: Vec<&XmlElement> = p.children.iter().filter(|n| is_word(n, "r")).collect();
     let mut runs = Vec::with_capacity(xml_runs.len());
     for (r_idx, r) in xml_runs.iter().enumerate() {
-        let model_run = doc_para.runs.get(r_idx);
-        let run_id = model_run.map(|mr| mr.id.clone()).unwrap_or_default();
-        let font_rule = state.edit_index.run_nodes.get(&run_id).and_then(|n| n.font_rule.clone());
+        let run_id = run_ids.get(r_idx).cloned().unwrap_or_default();
+        let font_rule = run_font_rules.get(r_idx).cloned().flatten();
         let t_node = word_child(Some(r), "t");
         let (t_range, t_name, base_text, base_t_xml) = match t_node {
             Some(t) => {
@@ -484,8 +501,8 @@ fn materialize_base_paragraph(state: &State, doc_para: &Paragraph, base_idx: usi
         });
     }
 
-    Ok(PatchedParagraph {
-        id: doc_para.id.clone(),
+    let pat = PatchedParagraph {
+        id: para_id,
         xml,
         name: p.name.clone(),
         namespace: p.namespace.clone(),
@@ -493,11 +510,67 @@ fn materialize_base_paragraph(state: &State, doc_para: &Paragraph, base_idx: usi
         ppr_range,
         w14_id_attrs,
         own_ns,
-        ancestor_ns: meta.ancestor_ns.clone(),
-        parent_id: meta.parent_id,
-        table_cell: meta.table_cell,
+        ancestor_ns,
+        parent_id,
+        table_cell,
+        has_proof_err,
         runs,
-    })
+    };
+    Ok((pat, p, shift))
+}
+
+/// Materialize a single untouched base paragraph (applying its derived-marker
+/// removals and any pending run edits) and parse just that one `<w:p>` into a
+/// `PatchedParagraph`.
+fn materialize_base_paragraph(state: &State, doc_para: &Paragraph, base_idx: usize, strip_proof_err: bool) -> Result<PatchedParagraph> {
+    let meta = &state.edit_index.base_paras[base_idx];
+    let base_xml = &state.source[meta.start..meta.end];
+
+    let mut local_patches: Vec<(usize, usize, &str)> = Vec::new();
+    if let Some(derived) = state.edit_index.derived_by_para.get(&base_idx) {
+        for dp in derived {
+            if (strip_proof_err || !dp.is_proof_err)
+                && !dp.cache_split_run_id.as_ref().is_some_and(|id| state.pending_edits.contains_key(id))
+            {
+                local_patches.push((dp.start - meta.start, dp.end - meta.start, dp.replacement.as_str()));
+            }
+        }
+    }
+    for run in &doc_para.runs {
+        if let Some(pe) = state.pending_edits.get(&run.id) {
+            local_patches.push((pe.start - meta.start, pe.end - meta.start, pe.xml.as_str()));
+        }
+    }
+
+    let xml = if local_patches.is_empty() {
+        base_xml.to_string()
+    } else {
+        local_patches.sort_by_key(|p| p.0);
+        let mut out = String::with_capacity(base_xml.len());
+        let mut cursor = 0;
+        for (s, e, text) in local_patches {
+            out.push_str(&base_xml[cursor..s]);
+            out.push_str(text);
+            cursor = e;
+        }
+        out.push_str(&base_xml[cursor..]);
+        out
+    };
+
+    let run_ids: Vec<String> = doc_para.runs.iter().map(|r| r.id.clone()).collect();
+    let run_font_rules: Vec<Option<RunFontRule>> =
+        run_ids.iter().map(|id| state.edit_index.run_nodes.get(id).and_then(|n| n.font_rule.clone())).collect();
+    let (pat, _, _) = parse_patched_paragraph_xml(
+        xml,
+        doc_para.id.clone(),
+        &run_ids,
+        &run_font_rules,
+        meta.ancestor_ns.clone(),
+        meta.parent_id,
+        meta.table_cell,
+        &state.edit_index.body_ns,
+    )?;
+    Ok(pat)
 }
 
 fn ppr_slice(p: &PatchedParagraph) -> &str {
@@ -809,6 +882,61 @@ fn shift_sections(pages: &mut PageSetup, block_first: usize, delta: isize) {
     }
 }
 
+fn resolve_run_look(
+    resolver: &StyleResolver,
+    table_run: &[&XmlElement],
+    owner_style_id: Option<&str>,
+    rpr_props: Option<&XmlElement>,
+    run_text: &str,
+    prev_note_mark: Option<String>,
+) -> (RunStyle, RunStyle, Option<RunFontRule>, RunDisplay) {
+    let r_style = val(word_child(rpr_props, "rStyle"));
+    let style = read_docx_run_style(rpr_props);
+    let (resolved, font_rule) = resolver.run_with_font_rule(table_run, owner_style_id, r_style, &style, rpr_props, run_text);
+    let mut display = display::run_display(resolver, table_run, owner_style_id, r_style, rpr_props);
+    display.note_mark = prev_note_mark;
+    (style, resolved, font_rule, display)
+}
+
+fn resolve_built_run(
+    resolver: &StyleResolver,
+    table_run: &[&XmlElement],
+    owner_style_id: Option<&str>,
+    ordered_ns: &[String],
+    ns_map: &BTreeMap<String, String>,
+    br: &mut BuiltRun,
+) -> Result<()> {
+    let parsed_run = match br.rpr_range {
+        Some((a, b)) => {
+            let snippet = format!("{}{}</{}>", &br.xml[..br.start_tag_end], &br.xml[a..b], br.name);
+            let (wrapped, _) = wrap_with_ns(ordered_ns, ns_map, &snippet)?;
+            let root = parse_xml(&wrapped)?;
+            root.children.into_iter().next()
+        }
+        None => None,
+    };
+    let props = word_child(parsed_run.as_ref(), "rPr");
+    let (style, resolved, font_rule, display) = resolve_run_look(
+        resolver,
+        table_run,
+        owner_style_id,
+        props,
+        &br.model.text,
+        br.model.display.note_mark.clone(),
+    );
+    br.model.style = style;
+    br.model.resolved_style = Some(resolved);
+    br.model.display = display;
+    br.font_rule = font_rule;
+    Ok(())
+}
+
+fn has_non_bullet_list(p: &Paragraph) -> bool {
+    p.list_number.is_some()
+        || p.list_kind == Some(ListKind::Numbered)
+        || (p.display.marker.is_some() && p.list_kind != Some(ListKind::Bullet))
+}
+
 impl State {
     pub(crate) fn is_base_para_patched(&self, base_idx: usize) -> bool {
         self.structural_patches
@@ -830,10 +958,13 @@ impl State {
                 len += sp.xml_len as isize - (sp.base_end - sp.base_start) as isize;
                 b = sp.base_para_end;
             } else {
-                let derived_active = self.all_derived_invalidated || self.pending_invalidated.contains(&b);
-                if derived_active && let Some(derived) = self.edit_index.derived_by_para.get(&b) {
+                let include_all = self.all_derived_invalidated == DerivedInvalidation::All || self.pending_invalidated.contains(&b);
+                let include_layout = include_all || self.all_derived_invalidated == DerivedInvalidation::LayoutOnly;
+                if include_layout && let Some(derived) = self.edit_index.derived_by_para.get(&b) {
                     for dp in derived {
-                        if !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id)) {
+                        if (include_all || !dp.is_proof_err)
+                            && !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id))
+                        {
                             len += dp.replacement.len() as isize - (dp.end - dp.start) as isize;
                         }
                     }
@@ -849,18 +980,82 @@ impl State {
         len as usize
     }
 
-    /// Sum of `derived_len_delta` across all base paragraphs that are NOT yet
-    /// invalidated (neither in `pending_invalidated` nor inside any `structural_patches`).
-    pub(crate) fn uninvalidated_derived_delta(&self) -> isize {
-        let mut accounted: isize = 0;
-        for &b in &self.pending_invalidated {
-            accounted += self.edit_index.base_paras[b].derived_len_delta;
+    /// Byte-length delta of upgrading `all_derived_invalidated` from `from` to `to`
+    /// across all base paragraphs outside `skip_range`, existing `structural_patches`,
+    /// and `pending_invalidated`.
+    pub(crate) fn unaccounted_derived_len_delta(
+        &self,
+        from: DerivedInvalidation,
+        to: DerivedInvalidation,
+        skip_range: std::ops::Range<usize>,
+    ) -> isize {
+        if to <= from {
+            return 0;
+        }
+        let total_at = |lvl: DerivedInvalidation| match lvl {
+            DerivedInvalidation::None => 0,
+            DerivedInvalidation::LayoutOnly => self.edit_index.total_layout_derived_len_delta,
+            DerivedInvalidation::All => self.edit_index.total_derived_len_delta,
+        };
+        let para_at = |b: usize, lvl: DerivedInvalidation| {
+            let m = &self.edit_index.base_paras[b];
+            match lvl {
+                DerivedInvalidation::None => 0,
+                DerivedInvalidation::LayoutOnly => m.layout_derived_len_delta,
+                DerivedInvalidation::All => m.derived_len_delta,
+            }
+        };
+        let mut delta = total_at(to) - total_at(from);
+        for b in skip_range.clone() {
+            delta -= para_at(b, to) - para_at(b, from);
         }
         for sp in self.structural_patches.values() {
-            accounted += sp.base_derived_delta;
+            for b in sp.base_para_start..sp.base_para_end {
+                if !skip_range.contains(&b) {
+                    delta -= para_at(b, to) - para_at(b, from);
+                }
+            }
         }
-        self.edit_index.total_derived_len_delta - accounted
+        for &b in &self.pending_invalidated {
+            if !skip_range.contains(&b) && !self.is_base_para_patched(b) {
+                delta -= para_at(b, to) - para_at(b, from);
+            }
+        }
+        delta
     }
+}
+
+struct SingleParaSplice {
+    body_block_first: Option<usize>,
+    table_cell_loc: Option<(usize, usize, usize, usize)>,
+    table_id: Option<String>,
+    merge_base_start: usize,
+    merge_base_end: usize,
+    patch_live_start: usize,
+    patch_old_live_end: usize,
+    prefix_patched: Vec<PatchedParagraph>,
+    suffix_patched: Vec<PatchedParagraph>,
+    table_cell: Option<(usize, usize, usize)>,
+}
+
+struct SplicePlan {
+    first: usize,
+    last: usize,
+    body_block_first: Option<usize>,
+    table_cell_loc: Option<(usize, usize, usize, usize)>,
+    table_id: Option<String>,
+    merge_base_start: usize,
+    merge_base_end: usize,
+    patch_live_start: usize,
+    patch_old_live_end: usize,
+    prefix_patched: Vec<PatchedParagraph>,
+    suffix_patched: Vec<PatchedParagraph>,
+    new_patched_paras: Vec<PatchedParagraph>,
+    new_models: Vec<Paragraph>,
+    next_id: u64,
+    target_derived: DerivedInvalidation,
+    selection: TextRange,
+    size_limit_msg: &'static str,
 }
 
 impl DocxDocument {
@@ -898,22 +1093,24 @@ impl DocxDocument {
             return Ok(InPlaceRangeOutcome::Fallback);
         }
 
-        // Fall back for numbered lists, zero-run first paragraph, or cross-style multiline paste
-        // so `StyleResolver` and list counters stay 100% exact.
+        // Fall back for zero-run first paragraph or list changes that could shift
+        // list numbering in or after the edited range (including a bullet item that
+        // resets a deeper numbered level in a following paragraph).
         let lines: Vec<&str> = text.split('\n').collect();
-        if self.doc.paragraphs[first].runs.is_empty() {
+        if self.doc.paragraphs[first].runs.is_empty() || self.state.edit_index.style_resolver.is_none() {
             return Ok(InPlaceRangeOutcome::Fallback);
         }
-        if first != last && lines.len() > 1 && self.doc.paragraphs[first].style_id != self.doc.paragraphs[last].style_id {
-            return Ok(InPlaceRangeOutcome::Fallback);
-        }
+        let mut has_bullet_in_range = false;
         for p in &self.doc.paragraphs[first..=last] {
-            if p.list_number.is_some()
-                || p.list_kind == Some(ListKind::Numbered)
-                || (p.display.marker.is_some() && p.list_kind != Some(ListKind::Bullet))
-            {
+            if has_non_bullet_list(p) {
                 return Ok(InPlaceRangeOutcome::Fallback);
             }
+            if p.list_kind == Some(ListKind::Bullet) {
+                has_bullet_in_range = true;
+            }
+        }
+        if has_bullet_in_range && self.doc.paragraphs[(last + 1)..].iter().any(has_non_bullet_list) {
+            return Ok(InPlaceRangeOutcome::Fallback);
         }
 
         // Verify structural editability, shared parent, consecutive siblings, and no gaps.
@@ -967,14 +1164,14 @@ impl DocxDocument {
 
         // Materialize `first` and `last` into `PatchedParagraph` views (O(1 paragraph)).
         let first_pat = match self.state.live_origins[first] {
-            LiveOrigin::Base(b) => materialize_base_paragraph(&self.state, &self.doc.paragraphs[first], b)?,
+            LiveOrigin::Base(b) => materialize_base_paragraph(&self.state, &self.doc.paragraphs[first], b, true)?,
             LiveOrigin::Patched { patch_key, slot } => self.state.structural_patches[&patch_key].paragraphs[slot].clone(),
         };
         let last_pat = if last == first {
             first_pat.clone()
         } else {
             match self.state.live_origins[last] {
-                LiveOrigin::Base(b) => materialize_base_paragraph(&self.state, &self.doc.paragraphs[last], b)?,
+                LiveOrigin::Base(b) => materialize_base_paragraph(&self.state, &self.doc.paragraphs[last], b, true)?,
                 LiveOrigin::Patched { patch_key, slot } => self.state.structural_patches[&patch_key].paragraphs[slot].clone(),
             }
         };
@@ -1058,12 +1255,33 @@ impl DocxDocument {
             }
         };
 
+        // If upgrading `all_derived_invalidated` to `All` while an existing structural
+        // patch outside `merge_base_start..merge_base_end` still contains `<w:proofErr>`
+        // (from an earlier format-only edit), fall back once so `invalidate_docx_derived`
+        // strips every `<w:proofErr>` cleanly.
+        if self.state.all_derived_invalidated != DerivedInvalidation::All
+            && self
+                .state
+                .structural_patches
+                .values()
+                .any(|sp| (sp.base_para_end <= merge_base_start || sp.base_para_start >= merge_base_end) && sp.paragraphs.iter().any(|p| p.has_proof_err))
+        {
+            return Ok(InPlaceRangeOutcome::Fallback);
+        }
+        // Similarly, if an untouched prefix/suffix sibling inside an overlapped patch still
+        // holds `<w:proofErr>`, fall back so it is stripped identically to `replace_docx_range`.
+        if self.state.all_derived_invalidated != DerivedInvalidation::All
+            && (prefix_patched.iter().any(|p| p.has_proof_err) || suffix_patched.iter().any(|p| p.has_proof_err))
+        {
+            return Ok(InPlaceRangeOutcome::Fallback);
+        }
+
         // Build all new `PatchedParagraph`s and `Paragraph` models (tentatively advancing `next_id`,
         // rolling it back if `max_entry_bytes` fails!).
-        let prev_next_id = self.state.next_id;
         let mut temp_state_next_id = self.state.next_id;
         let first_model = &self.doc.paragraphs[first];
         let last_model = &self.doc.paragraphs[last];
+        let resolver = self.state.edit_index.style_resolver.as_ref().expect("checked style_resolver");
 
         let mut new_patched_paras: Vec<PatchedParagraph> = Vec::with_capacity(lines.len());
         let mut new_models: Vec<Paragraph> = Vec::with_capacity(lines.len());
@@ -1106,6 +1324,13 @@ impl DocxDocument {
         for (index, built_runs) in per_line_runs.into_iter().enumerate() {
             let last_line = index == lines.len() - 1;
             let (owner, owner_model) = if last_line && index > 0 { (&last_pat, last_model) } else { (&first_pat, first_model) };
+            let (owner_ordered_ns, owner_ns_map) = ancestor_ns_scope(
+                &self.state.edit_index.body_ns,
+                owner.ancestor_ns.as_deref().map(Vec::as_slice),
+                &owner.own_ns,
+            );
+            let owner_cell_layers = owner.table_cell.and_then(|tc| self.state.edit_index.cell_style_layers.get(&tc));
+            let owner_table_run: Vec<&XmlElement> = owner_cell_layers.map_or(Vec::new(), |(_, r)| r.iter().collect());
             let id = if index == 0 { first_model.id.clone() } else { fresh_id("p~") };
             let mut runs_with_ids = Vec::with_capacity(built_runs.len());
             let opening = para_open_tag(owner, index > 0);
@@ -1123,6 +1348,14 @@ impl DocxDocument {
             };
             let mut model_runs = Vec::with_capacity(built_runs.len());
             for mut br in built_runs {
+                resolve_built_run(
+                    resolver,
+                    &owner_table_run,
+                    owner_model.style_id.as_deref(),
+                    &owner_ordered_ns,
+                    &owner_ns_map,
+                    &mut br,
+                )?;
                 let run_id = fresh_id("r~");
                 let r_start = xml.len();
                 xml.push_str(&br.xml);
@@ -1196,9 +1429,680 @@ impl DocxDocument {
                 ancestor_ns: owner.ancestor_ns.clone(),
                 parent_id: owner.parent_id,
                 table_cell: owner.table_cell,
+                has_proof_err: false,
                 runs: runs_with_ids,
             });
         }
+
+        // Caret position after edit (`structure.rs` lines 216-219).
+        let caret_para_id = new_models.last().unwrap().id.clone();
+        let caret_offset = (if lines.len() == 1 { start.offset } else { 0 }) + lines[lines.len() - 1].len();
+        let pos = TextPosition { paragraph_id: caret_para_id, offset: caret_offset };
+        let selection = TextRange { anchor: pos.clone(), focus: pos };
+
+        self.commit_structural_splice(SplicePlan {
+            first,
+            last,
+            body_block_first,
+            table_cell_loc,
+            table_id,
+            merge_base_start,
+            merge_base_end,
+            patch_live_start,
+            patch_old_live_end,
+            prefix_patched,
+            suffix_patched,
+            new_patched_paras,
+            new_models,
+            next_id: temp_state_next_id,
+            target_derived: DerivedInvalidation::All,
+            selection,
+            size_limit_msg: "Range edit exceeds the document-part size limit.",
+        })
+    }
+
+    fn locate_single_paragraph_splice(&self, first: usize) -> Option<SingleParaSplice> {
+        let table_cell = match self.state.live_origins.get(first).copied()? {
+            LiveOrigin::Base(b) => {
+                let m = self.state.edit_index.base_paras.get(b)?;
+                if !m.can_structural_edit {
+                    return None;
+                }
+                m.table_cell
+            }
+            LiveOrigin::Patched { patch_key, slot } => {
+                let p = self.state.structural_patches.get(&patch_key)?.paragraphs.get(slot)?;
+                p.table_cell
+            }
+        };
+        let (body_block_first, table_cell_loc, table_id) = match table_cell {
+            None => {
+                let first_id = &self.doc.paragraphs[first].id;
+                let b0 = self.doc.blocks.iter().position(|b| matches!(b, Block::Paragraph(id) if id == first_id))?;
+                (Some(b0), None, None)
+            }
+            Some((t_idx, r_idx, c_idx)) => {
+                let first_id = &self.doc.paragraphs[first].id;
+                let cell = &self.doc.tables[t_idx].rows[r_idx].cells[c_idx];
+                let cell_start = cell.paragraph_ids.iter().position(|id| id == first_id)?;
+                (None, Some((t_idx, r_idx, c_idx, cell_start)), Some(self.doc.tables[t_idx].id.clone()))
+            }
+        };
+        let (merge_base_start, merge_base_end, prefix_patched, suffix_patched, patch_live_start, patch_old_live_end) =
+            match self.state.live_origins[first] {
+                LiveOrigin::Base(b) => (b, b + 1, Vec::new(), Vec::new(), first, first + 1),
+                LiveOrigin::Patched { patch_key, slot } => {
+                    let sp = &self.state.structural_patches[&patch_key];
+                    let prefix = sp.paragraphs[..slot].to_vec();
+                    let tail = sp.paragraphs[slot + 1..].to_vec();
+                    let tail_len = tail.len();
+                    (sp.base_para_start, sp.base_para_end, prefix, tail, first - slot, first + 1 + tail_len)
+                }
+            };
+        Some(SingleParaSplice {
+            body_block_first,
+            table_cell_loc,
+            table_id,
+            merge_base_start,
+            merge_base_end,
+            patch_live_start,
+            patch_old_live_end,
+            prefix_patched,
+            suffix_patched,
+            table_cell,
+        })
+    }
+
+    fn noop_revision_patch(&mut self, first: usize, selection: TextRange) -> InPlaceRangeOutcome {
+        let prev_revision = self.doc.revision;
+        self.doc.revision = prev_revision + 1;
+        let inverse = DocxRangeDelta {
+            first,
+            current_count: 0,
+            restore_paragraphs: Vec::new(),
+            body_block_first: None,
+            table_cell_loc: None,
+            patch_live_start: 0,
+            patch_current_live_count: 0,
+            merge_base_start: 0,
+            merge_base_end: 0,
+            restore_patches: Vec::new(),
+            restore_pending_edits: Vec::new(),
+            restore_pending_invalidated: Vec::new(),
+            restore_prev_neighbor: None,
+            restore_next_neighbor: None,
+            restore_all_derived_invalidated: self.state.all_derived_invalidated,
+            restore_materialized_len: self.state.materialized_len,
+            restore_next_id: self.state.next_id,
+            restore_revision: prev_revision,
+            noop_revision_only: true,
+        };
+        InPlaceRangeOutcome::Applied(Box::new(DocxRangePatch {
+            inverse,
+            selection,
+            first,
+            old_count: 0,
+            new_count: 0,
+            body_block_first: None,
+            table_id: None,
+            removed_ids: Vec::new(),
+            inserted_ids: Vec::new(),
+            changed_neighbors: Vec::new(),
+            word_delta: 0,
+            utf16_delta: 0,
+        }))
+    }
+
+    /// Attempt a single-paragraph formatting operation (`FormatRun`, `FormatParagraph`,
+    /// or `FormatRange`) incrementally in place, producing a compact reversible
+    /// `DocxRangeDelta` instead of cloning the full document.
+    pub fn apply_format_in_place(&mut self, operation: &Operation) -> Result<InPlaceRangeOutcome> {
+        if !self.doc.can_edit {
+            return Err(invalid("read-only", "This package cannot be safely edited by the current engine."));
+        }
+        if self.state.live_origins.len() != self.doc.paragraphs.len() {
+            return Ok(InPlaceRangeOutcome::Fallback);
+        }
+        let Some(resolver) = self.state.edit_index.style_resolver.clone() else {
+            return Ok(InPlaceRangeOutcome::Fallback);
+        };
+        let Some(lists) = self.state.edit_index.list_display.clone() else {
+            return Ok(InPlaceRangeOutcome::Fallback);
+        };
+
+        match operation {
+            Operation::FormatRun { run_id, style } => {
+                // Locate owning paragraph & run index (O(1) via edit_index / patched_run_locs, fallback scan).
+                let (first, run_idx) = if let Some(&(patch_key, slot, r_idx)) = self.state.patched_run_locs.get(run_id) {
+                    let Some(pat_para) = self.state.structural_patches.get(&patch_key).and_then(|sp| sp.paragraphs.get(slot)) else {
+                        return Ok(InPlaceRangeOutcome::Fallback);
+                    };
+                    let Some(p_idx) = self.doc.paragraphs.iter().position(|p| p.id == pat_para.id) else {
+                        return Ok(InPlaceRangeOutcome::Fallback);
+                    };
+                    (p_idx, r_idx)
+                } else if let Some(node) = self.state.edit_index.run_nodes.get(run_id)
+                    && !self.state.is_base_para_patched(node.base_para_idx)
+                {
+                    let Some(p_idx) = self
+                        .doc
+                        .paragraphs
+                        .get(node.base_para_idx)
+                        .filter(|p| p.id == node.paragraph_id)
+                        .map(|_| node.base_para_idx)
+                        .or_else(|| self.doc.paragraphs.iter().position(|p| p.id == node.paragraph_id))
+                    else {
+                        return Ok(InPlaceRangeOutcome::Fallback);
+                    };
+                    (p_idx, node.run_index)
+                } else {
+                    let Some((p_idx, r_idx)) = self.doc.paragraphs.iter().enumerate().find_map(|(pi, p)| {
+                        p.runs.iter().position(|r| &r.id == run_id).map(|ri| (pi, ri))
+                    }) else {
+                        return Ok(InPlaceRangeOutcome::Fallback);
+                    };
+                    (p_idx, r_idx)
+                };
+
+                if !self.doc.paragraphs[first].revision_ids.is_empty() {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                }
+                let Some(loc) = self.locate_single_paragraph_splice(first) else {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                };
+
+                let strip_proof = match self.state.live_origins[first] {
+                    LiveOrigin::Base(b) => {
+                        self.state.all_derived_invalidated == DerivedInvalidation::All || self.state.pending_invalidated.contains(&b)
+                    }
+                    LiveOrigin::Patched { .. } => false,
+                };
+                let pat = match self.state.live_origins[first] {
+                    LiveOrigin::Base(b) => materialize_base_paragraph(&self.state, &self.doc.paragraphs[first], b, strip_proof)?,
+                    LiveOrigin::Patched { patch_key, slot } => self.state.structural_patches[&patch_key].paragraphs[slot].clone(),
+                };
+                if pat.runs.len() != self.doc.paragraphs[first].runs.len() || run_idx >= pat.runs.len() {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                }
+
+                let (ordered_ns, ns_map) = ancestor_ns_scope(
+                    &self.state.edit_index.body_ns,
+                    pat.ancestor_ns.as_deref().map(Vec::as_slice),
+                    &pat.own_ns,
+                );
+                let target_run = &pat.runs[run_idx];
+                let run_xml = &pat.xml[target_run.start..target_run.end];
+                let (wrapped, shift) = wrap_with_ns(&ordered_ns, &ns_map, run_xml)?;
+                let parsed_root = parse_xml(&wrapped)?;
+                let run_el = parsed_root.children.first().ok_or_else(|| invalid("invalid-edit", "Failed to parse run fragment."))?;
+                let patch = format_run_patch(&wrapped, run_el, style)?;
+                let local_start = target_run.start + (patch.start - shift);
+                let local_end = target_run.start + (patch.end - shift);
+                let mut new_xml = String::with_capacity(pat.xml.len() + patch.text.len());
+                new_xml.push_str(&pat.xml[..local_start]);
+                new_xml.push_str(&patch.text);
+                new_xml.push_str(&pat.xml[local_end..]);
+
+                let pos = TextPosition { paragraph_id: self.doc.paragraphs[first].id.clone(), offset: 0 };
+                let selection = TextRange { anchor: pos.clone(), focus: pos };
+                if new_xml == pat.xml {
+                    return Ok(self.noop_revision_patch(first, selection));
+                }
+
+                let old_model = &self.doc.paragraphs[first];
+                let run_ids: Vec<String> = pat.runs.iter().map(|r| r.id.clone()).collect();
+                let mut font_rules: Vec<Option<RunFontRule>> = pat.runs.iter().map(|r| r.font_rule.clone()).collect();
+                let (mut new_pat, new_p_el, _) = parse_patched_paragraph_xml(
+                    new_xml,
+                    pat.id.clone(),
+                    &run_ids,
+                    &font_rules,
+                    pat.ancestor_ns.clone(),
+                    pat.parent_id,
+                    pat.table_cell,
+                    &self.state.edit_index.body_ns,
+                )?;
+                let cell_layers = loc.table_cell.and_then(|tc| self.state.edit_index.cell_style_layers.get(&tc));
+                let table_run: Vec<&XmlElement> = cell_layers.map_or(Vec::new(), |(_, r)| r.iter().collect());
+                let new_xml_runs: Vec<&XmlElement> = new_p_el.children.iter().filter(|n| is_word(n, "r")).collect();
+                if new_xml_runs.len() != old_model.runs.len() {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                }
+                let rpr_props = word_child(Some(new_xml_runs[run_idx]), "rPr");
+                let mut new_model = old_model.clone();
+                let (r_style, resolved, font_rule, r_display) = resolve_run_look(
+                    &resolver,
+                    &table_run,
+                    new_model.style_id.as_deref(),
+                    rpr_props,
+                    &new_model.runs[run_idx].text,
+                    new_model.runs[run_idx].display.note_mark.clone(),
+                );
+                new_model.runs[run_idx].style = r_style;
+                new_model.runs[run_idx].resolved_style = Some(resolved);
+                new_model.runs[run_idx].display = r_display;
+                if let Some(orig) = &mut new_model.original_runs
+                    && let Some(orig_r) = orig.get_mut(run_idx)
+                {
+                    orig_r.style = new_model.runs[run_idx].style.clone();
+                    orig_r.resolved_style = new_model.runs[run_idx].resolved_style.clone();
+                    orig_r.display = new_model.runs[run_idx].display.clone();
+                }
+                font_rules[run_idx] = font_rule;
+                new_pat.runs[run_idx].font_rule = font_rules[run_idx].clone();
+
+                self.commit_structural_splice(SplicePlan {
+                    first,
+                    last: first,
+                    body_block_first: loc.body_block_first,
+                    table_cell_loc: loc.table_cell_loc,
+                    table_id: loc.table_id,
+                    merge_base_start: loc.merge_base_start,
+                    merge_base_end: loc.merge_base_end,
+                    patch_live_start: loc.patch_live_start,
+                    patch_old_live_end: loc.patch_old_live_end,
+                    prefix_patched: loc.prefix_patched,
+                    suffix_patched: loc.suffix_patched,
+                    new_patched_paras: vec![new_pat],
+                    new_models: vec![new_model],
+                    next_id: self.state.next_id,
+                    target_derived: DerivedInvalidation::LayoutOnly,
+                    selection,
+                    size_limit_msg: "Document edits exceed the part size limit.",
+                })
+            }
+
+            Operation::FormatRange { paragraph_id, start, end, style } => {
+                let Some(first) = self.doc.paragraphs.iter().position(|p| p.id == *paragraph_id) else {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                };
+                if !self.doc.paragraphs[first].revision_ids.is_empty() {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                }
+                let p_text = &self.doc.paragraphs[first].text;
+                if *end <= *start || *end > p_text.len() {
+                    return Err(invalid("invalid-range", "Select a nonempty text range inside one paragraph."));
+                }
+                if !p_text.is_char_boundary(*start) || !p_text.is_char_boundary(*end) {
+                    return Err(invalid("invalid-range", "Selection cannot split a Unicode character."));
+                }
+                let Some(loc) = self.locate_single_paragraph_splice(first) else {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                };
+
+                let strip_proof = match self.state.live_origins[first] {
+                    LiveOrigin::Base(b) => {
+                        self.state.all_derived_invalidated == DerivedInvalidation::All || self.state.pending_invalidated.contains(&b)
+                    }
+                    LiveOrigin::Patched { .. } => false,
+                };
+                let pat = match self.state.live_origins[first] {
+                    LiveOrigin::Base(b) => materialize_base_paragraph(&self.state, &self.doc.paragraphs[first], b, strip_proof)?,
+                    LiveOrigin::Patched { patch_key, slot } => self.state.structural_patches[&patch_key].paragraphs[slot].clone(),
+                };
+                let old_model = &self.doc.paragraphs[first];
+                if pat.runs.len() != old_model.runs.len() {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                }
+
+                // Identify overlapping runs and check they are plain editable text runs.
+                let mut cursor = 0usize;
+                let mut overlaps: Vec<(usize, usize, usize)> = Vec::new();
+                for (r_idx, run) in old_model.runs.iter().enumerate() {
+                    let local_start = start.saturating_sub(cursor);
+                    let local_end = run.text.len().min(end.saturating_sub(cursor));
+                    if local_start < local_end {
+                        if pat.runs[r_idx].t_range.is_none() {
+                            return Ok(InPlaceRangeOutcome::Fallback);
+                        }
+                        overlaps.push((r_idx, local_start, local_end));
+                    }
+                    cursor += run.text.len();
+                }
+                if overlaps.is_empty() {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                }
+
+                let (ordered_ns, ns_map) = ancestor_ns_scope(
+                    &self.state.edit_index.body_ns,
+                    pat.ancestor_ns.as_deref().map(Vec::as_slice),
+                    &pat.own_ns,
+                );
+                // Assign fresh IDs in the exact order of `format_docx_text_range`:
+                // In reverse order of overlapping runs, each iteration allocates `middle`
+                // (when `a > 0`) via `ensure_identity`, then `apply_docx_xml_operation` ->
+                // `patch_docx_source` -> `index_docx_identities` immediately allocates
+                // `suffix` (when `b < run.len()`).
+                let mut temp_next_id = self.state.next_id;
+                let mut fresh_r = || {
+                    let id = format!("r~{temp_next_id}");
+                    temp_next_id += 1;
+                    id
+                };
+                let mut middle_ids: HashMap<usize, String> = HashMap::new();
+                let mut suffix_ids: HashMap<usize, String> = HashMap::new();
+                for &(r_idx, a, b) in overlaps.iter().rev() {
+                    if a > 0 {
+                        middle_ids.insert(r_idx, fresh_r());
+                    } else {
+                        middle_ids.insert(r_idx, old_model.runs[r_idx].id.clone());
+                    }
+                    if b < old_model.runs[r_idx].text.len() {
+                        suffix_ids.insert(r_idx, fresh_r());
+                    }
+                }
+
+                // Build replacement fragments for each overlapping run.
+                let mut replacement_by_run: HashMap<usize, (String, Vec<String>)> = HashMap::new();
+                for &(r_idx, a, b) in &overlaps {
+                    let pr = &pat.runs[r_idx];
+                    let mr = &old_model.runs[r_idx];
+                    let mut pieces_xml = String::new();
+                    let mut pieces_ids = Vec::new();
+                    if a > 0 {
+                        let pre = build_sliced_run(&pat, pr, mr, &mr.text[..a])?;
+                        pieces_xml.push_str(&pre.xml);
+                        pieces_ids.push(mr.id.clone());
+                    }
+                    let mid = build_sliced_run(&pat, pr, mr, &mr.text[a..b])?;
+                    let (wrapped, shift) = wrap_with_ns(&ordered_ns, &ns_map, &mid.xml)?;
+                    let parsed_root = parse_xml(&wrapped)?;
+                    let run_el = parsed_root.children.first().ok_or_else(|| invalid("invalid-edit", "Failed to parse run fragment."))?;
+                    let r_patch = format_run_patch(&wrapped, run_el, style)?;
+                    let ls = r_patch.start - shift;
+                    let le = r_patch.end - shift;
+                    pieces_xml.push_str(&mid.xml[..ls]);
+                    pieces_xml.push_str(&r_patch.text);
+                    pieces_xml.push_str(&mid.xml[le..]);
+                    pieces_ids.push(middle_ids[&r_idx].clone());
+                    if b < mr.text.len() {
+                        let suf = build_sliced_run(&pat, pr, mr, &mr.text[b..])?;
+                        pieces_xml.push_str(&suf.xml);
+                        pieces_ids.push(suffix_ids[&r_idx].clone());
+                    }
+                    replacement_by_run.insert(r_idx, (pieces_xml, pieces_ids));
+                }
+
+                // Splice replacement fragments into `pat.xml` preserving any untouched runs and `<w:proofErr>`.
+                let mut new_xml = String::with_capacity(pat.xml.len() + 256);
+                let mut new_run_ids = Vec::with_capacity(old_model.runs.len() + overlaps.len() * 2);
+                let mut xml_cursor = 0usize;
+                for (r_idx, pr) in pat.runs.iter().enumerate() {
+                    new_xml.push_str(&pat.xml[xml_cursor..pr.start]);
+                    if let Some((rep_xml, ids)) = replacement_by_run.get(&r_idx) {
+                        new_xml.push_str(rep_xml);
+                        new_run_ids.extend(ids.iter().cloned());
+                    } else {
+                        new_xml.push_str(&pat.xml[pr.start..pr.end]);
+                        new_run_ids.push(pr.id.clone());
+                    }
+                    xml_cursor = pr.end;
+                }
+                new_xml.push_str(&pat.xml[xml_cursor..]);
+
+                let pos = TextPosition { paragraph_id: old_model.id.clone(), offset: *end };
+                let selection = TextRange { anchor: pos.clone(), focus: pos };
+                if new_xml == pat.xml {
+                    return Ok(self.noop_revision_patch(first, selection));
+                }
+
+                let empty_rules: Vec<Option<RunFontRule>> = vec![None; new_run_ids.len()];
+                let (mut new_pat, new_p_el, _) = parse_patched_paragraph_xml(
+                    new_xml,
+                    pat.id.clone(),
+                    &new_run_ids,
+                    &empty_rules,
+                    pat.ancestor_ns.clone(),
+                    pat.parent_id,
+                    pat.table_cell,
+                    &self.state.edit_index.body_ns,
+                )?;
+                let new_xml_runs: Vec<&XmlElement> = new_p_el.children.iter().filter(|n| is_word(n, "r")).collect();
+                if new_xml_runs.len() != new_run_ids.len() {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                }
+
+                let cell_layers = loc.table_cell.and_then(|tc| self.state.edit_index.cell_style_layers.get(&tc));
+                let table_run: Vec<&XmlElement> = cell_layers.map_or(Vec::new(), |(_, r)| r.iter().collect());
+                let mut new_runs = Vec::with_capacity(new_xml_runs.len());
+                for (i, r_el) in new_xml_runs.iter().enumerate() {
+                    let r_text = new_pat.runs[i].base_text.clone();
+                    let rpr_props = word_child(Some(r_el), "rPr");
+                    let (r_style, resolved, font_rule, r_display) =
+                        resolve_run_look(&resolver, &table_run, old_model.style_id.as_deref(), rpr_props, &r_text, None);
+                    new_pat.runs[i].font_rule = font_rule;
+                    new_runs.push(Run {
+                        id: new_run_ids[i].clone(),
+                        text: r_text,
+                        style: r_style,
+                        resolved_style: Some(resolved),
+                        can_edit: new_pat.runs[i].t_range.is_some(),
+                        hyperlink_id: None,
+                        target: None,
+                        page_breaks: Vec::new(),
+                        display: r_display,
+                    });
+                }
+                let mut new_model = old_model.clone();
+                new_model.original_runs = old_model.original_runs.as_ref().map(|_| {
+                    new_runs
+                        .iter()
+                        .map(|r| {
+                            let mut o = r.clone();
+                            o.can_edit = false;
+                            o
+                        })
+                        .collect()
+                });
+                new_model.runs = new_runs;
+
+                self.commit_structural_splice(SplicePlan {
+                    first,
+                    last: first,
+                    body_block_first: loc.body_block_first,
+                    table_cell_loc: loc.table_cell_loc,
+                    table_id: loc.table_id,
+                    merge_base_start: loc.merge_base_start,
+                    merge_base_end: loc.merge_base_end,
+                    patch_live_start: loc.patch_live_start,
+                    patch_old_live_end: loc.patch_old_live_end,
+                    prefix_patched: loc.prefix_patched,
+                    suffix_patched: loc.suffix_patched,
+                    new_patched_paras: vec![new_pat],
+                    new_models: vec![new_model],
+                    next_id: temp_next_id,
+                    target_derived: DerivedInvalidation::LayoutOnly,
+                    selection,
+                    size_limit_msg: "Document edits exceed the part size limit.",
+                })
+            }
+
+            Operation::FormatParagraph { paragraph_id, format } => {
+                let Some(first) = self.doc.paragraphs.iter().position(|p| p.id == *paragraph_id) else {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                };
+                if let Some(Some(style_id)) = &format.style_id {
+                    // If `styles.xml` doesn't already define this style, fall back so
+                    // `ensure_docx_named_style` can add a builtin or report the canonical error.
+                    if !resolver.has_paragraph_style(style_id) {
+                        return Ok(InPlaceRangeOutcome::Fallback);
+                    }
+                }
+                if format.style_id.is_some() {
+                    let old_p = &self.doc.paragraphs[first];
+                    // Changing style on or to a numbered/list paragraph can alter list counters.
+                    if old_p.list_kind.is_some() || old_p.list_number.is_some() || old_p.display.marker.is_some() {
+                        return Ok(InPlaceRangeOutcome::Fallback);
+                    }
+                    let new_style = format.style_id.as_ref().and_then(|s| s.as_deref());
+                    let new_chain = resolver.style_chain("paragraph", new_style.or(resolver.default_paragraph_id()));
+                    if display::paragraph_numbering(None, &new_chain).is_some() {
+                        return Ok(InPlaceRangeOutcome::Fallback);
+                    }
+                }
+
+                let Some(loc) = self.locate_single_paragraph_splice(first) else {
+                    return Ok(InPlaceRangeOutcome::Fallback);
+                };
+
+                let strip_proof = match self.state.live_origins[first] {
+                    LiveOrigin::Base(b) => {
+                        self.state.all_derived_invalidated == DerivedInvalidation::All || self.state.pending_invalidated.contains(&b)
+                    }
+                    LiveOrigin::Patched { .. } => false,
+                };
+                let pat = match self.state.live_origins[first] {
+                    LiveOrigin::Base(b) => materialize_base_paragraph(&self.state, &self.doc.paragraphs[first], b, strip_proof)?,
+                    LiveOrigin::Patched { patch_key, slot } => self.state.structural_patches[&patch_key].paragraphs[slot].clone(),
+                };
+                let old_model = &self.doc.paragraphs[first];
+                let (ordered_anc, anc_map) = ancestor_ns_scope(
+                    &self.state.edit_index.body_ns,
+                    pat.ancestor_ns.as_deref().map(Vec::as_slice),
+                    &[],
+                );
+                let (wrapped, shift) = wrap_with_ns(&ordered_anc, &anc_map, &pat.xml)?;
+                let parsed_root = parse_xml(&wrapped)?;
+                let p_el = parsed_root.children.first().ok_or_else(|| invalid("invalid-edit", "Failed to parse paragraph fragment."))?;
+                let patch = format_paragraph_patch(&wrapped, p_el, format)?;
+                let local_start = patch.start - shift;
+                let local_end = patch.end - shift;
+                let mut new_xml = String::with_capacity(pat.xml.len() + patch.text.len());
+                new_xml.push_str(&pat.xml[..local_start]);
+                new_xml.push_str(&patch.text);
+                new_xml.push_str(&pat.xml[local_end..]);
+
+                let pos = TextPosition { paragraph_id: old_model.id.clone(), offset: 0 };
+                let selection = TextRange { anchor: pos.clone(), focus: pos };
+                if new_xml == pat.xml {
+                    return Ok(self.noop_revision_patch(first, selection));
+                }
+
+                let run_ids: Vec<String> = pat.runs.iter().map(|r| r.id.clone()).collect();
+                let font_rules: Vec<Option<RunFontRule>> = pat.runs.iter().map(|r| r.font_rule.clone()).collect();
+                let (mut new_pat, new_p_el, _) = parse_patched_paragraph_xml(
+                    new_xml,
+                    pat.id.clone(),
+                    &run_ids,
+                    &font_rules,
+                    pat.ancestor_ns.clone(),
+                    pat.parent_id,
+                    pat.table_cell,
+                    &self.state.edit_index.body_ns,
+                )?;
+                let ppr = word_child(Some(&new_p_el), "pPr");
+                let style_id = val(word_child(ppr, "pStyle")).map(str::to_string);
+                let cell_layers = loc.table_cell.and_then(|tc| self.state.edit_index.cell_style_layers.get(&tc));
+                let table_paragraph: Vec<&XmlElement> = cell_layers.map_or(Vec::new(), |(p, _)| p.iter().collect());
+                let table_run: Vec<&XmlElement> = cell_layers.map_or(Vec::new(), |(_, r)| r.iter().collect());
+                let inherited = if loc.table_cell.is_some() {
+                    resolver.paragraph_in_table(style_id.as_deref(), &table_paragraph)
+                } else {
+                    resolver.paragraph(style_id.as_deref())
+                };
+                let spacing = word_child(ppr, "spacing");
+                let spacing_number = |name: &str, divisor: f64| {
+                    own(spacing, name).filter(|t| digits(t)).and_then(|t| t.parse::<f64>().ok()).map(|v| v / divisor)
+                };
+                let rule = own(spacing, "lineRule");
+                let style_chain = resolver.style_chain("paragraph", style_id.as_deref().or(resolver.default_paragraph_id()));
+                let list = display::paragraph_numbering(ppr, &style_chain);
+                let mut display_layers = resolver.paragraph_layers(style_id.as_deref(), &table_paragraph);
+                if let Some(properties) = list.as_ref().and_then(|(num, level)| lists.level(num, *level)).and_then(|l| l.properties.as_ref()) {
+                    display_layers.push(properties);
+                }
+                display_layers.extend(ppr);
+                let mut paragraph_display = display::paragraph_display(&display_layers, resolver.theme());
+                paragraph_display.marker = old_model.display.marker.clone();
+
+                let mut new_model = old_model.clone();
+                new_model.style_id = style_id.clone();
+                new_model.alignment = val(word_child(ppr, "jc")).map(str::to_string).or(inherited.alignment.flatten());
+                new_model.spacing_before_points = spacing_number("before", 20.0).or(inherited.spacing_before_points.flatten());
+                new_model.spacing_after_points = spacing_number("after", 20.0).or(inherited.spacing_after_points.flatten());
+                new_model.line_spacing_multiple = if spacing.is_none() || rule.is_none() || rule == Some("auto") {
+                    spacing_number("line", 240.0).or(inherited.line_spacing_multiple.flatten())
+                } else {
+                    None
+                };
+                new_model.display = paragraph_display;
+
+                // If `style_id` changed, re-resolve every run's inherited look against the new paragraph style.
+                if format.style_id.is_some() {
+                    let new_xml_runs: Vec<&XmlElement> = new_p_el.children.iter().filter(|n| is_word(n, "r")).collect();
+                    if new_xml_runs.len() != new_model.runs.len() {
+                        return Ok(InPlaceRangeOutcome::Fallback);
+                    }
+                    for (i, r_el) in new_xml_runs.iter().enumerate() {
+                        let rpr_props = word_child(Some(r_el), "rPr");
+                        let (r_style, resolved, font_rule, r_display) = resolve_run_look(
+                            &resolver,
+                            &table_run,
+                            style_id.as_deref(),
+                            rpr_props,
+                            &new_model.runs[i].text,
+                            new_model.runs[i].display.note_mark.clone(),
+                        );
+                        new_model.runs[i].style = r_style;
+                        new_model.runs[i].resolved_style = Some(resolved);
+                        new_model.runs[i].display = r_display;
+                        if let Some(orig) = &mut new_model.original_runs
+                            && let Some(orig_r) = orig.get_mut(i)
+                        {
+                            orig_r.style = new_model.runs[i].style.clone();
+                            orig_r.resolved_style = new_model.runs[i].resolved_style.clone();
+                            orig_r.display = new_model.runs[i].display.clone();
+                        }
+                        new_pat.runs[i].font_rule = font_rule;
+                    }
+                }
+
+                self.commit_structural_splice(SplicePlan {
+                    first,
+                    last: first,
+                    body_block_first: loc.body_block_first,
+                    table_cell_loc: loc.table_cell_loc,
+                    table_id: loc.table_id,
+                    merge_base_start: loc.merge_base_start,
+                    merge_base_end: loc.merge_base_end,
+                    patch_live_start: loc.patch_live_start,
+                    patch_old_live_end: loc.patch_old_live_end,
+                    prefix_patched: loc.prefix_patched,
+                    suffix_patched: loc.suffix_patched,
+                    new_patched_paras: vec![new_pat],
+                    new_models: vec![new_model],
+                    next_id: self.state.next_id,
+                    target_derived: DerivedInvalidation::LayoutOnly,
+                    selection,
+                    size_limit_msg: "Document edits exceed the part size limit.",
+                })
+            }
+
+            _ => Ok(InPlaceRangeOutcome::Fallback),
+        }
+    }
+
+    fn commit_structural_splice(&mut self, plan: SplicePlan) -> Result<InPlaceRangeOutcome> {
+        let SplicePlan {
+            first,
+            last,
+            body_block_first,
+            table_cell_loc,
+            table_id,
+            merge_base_start,
+            merge_base_end,
+            patch_live_start,
+            patch_old_live_end,
+            prefix_patched,
+            suffix_patched,
+            new_patched_paras,
+            new_models,
+            next_id,
+            target_derived,
+            selection,
+            size_limit_msg,
+        } = plan;
+        let old_count = last + 1 - first;
 
         // Build merged `StructuralPatch`.
         let mut merged_paras = Vec::with_capacity(prefix_patched.len() + new_patched_paras.len() + suffix_patched.len());
@@ -1208,40 +2112,26 @@ impl DocxDocument {
         let merged_xml_len: usize = merged_paras.iter().map(|p| p.xml.len()).sum();
         let merged_base_start = self.state.edit_index.base_paras[merge_base_start].start;
         let merged_base_end = self.state.edit_index.base_paras[merge_base_end - 1].end;
-        let merged_base_derived_delta: isize = self.state.edit_index.base_paras[merge_base_start..merge_base_end]
-            .iter()
-            .map(|m| m.derived_len_delta)
-            .sum();
 
         // Compute exact next `materialized_len` and validate against `max_entry_bytes` before mutating.
         let old_region_len = self.state.region_materialized_len(merge_base_start, merge_base_end);
         let mut next_mat_len = self.state.materialized_len as isize - old_region_len as isize + merged_xml_len as isize;
         let prev_all_derived = self.state.all_derived_invalidated;
-        if !prev_all_derived {
-            // Flipping `all_derived_invalidated` to `true` applies derived patches to every
-            // base paragraph outside `merge_base_start..merge_base_end`, existing `structural_patches`,
-            // and `pending_invalidated`.
-            let mut region_uninvalidated: isize = 0;
-            let mut b = merge_base_start;
-            while b < merge_base_end {
-                if let Some(sp) = self.state.structural_patches.get(&b) {
-                    b = sp.base_para_end;
-                } else {
-                    if !self.state.pending_invalidated.contains(&b) {
-                        region_uninvalidated += self.state.edit_index.base_paras[b].derived_len_delta;
-                    }
-                    b += 1;
-                }
-            }
-            let outside_uninvalidated = self.state.uninvalidated_derived_delta() - region_uninvalidated;
-            next_mat_len += outside_uninvalidated;
+        let next_all_derived = prev_all_derived.max(target_derived);
+        if next_all_derived > prev_all_derived {
+            next_mat_len += self.state.unaccounted_derived_len_delta(
+                prev_all_derived,
+                next_all_derived,
+                merge_base_start..merge_base_end,
+            );
         }
         if next_mat_len < 0 || (next_mat_len as usize) > self.state.limits.max_entry_bytes {
-            return Err(invalid("edit-limit", "Range edit exceeds the document-part size limit."));
+            return Err(invalid("edit-limit", size_limit_msg));
         }
 
         // ---- Commit in place (infallible from here on) ----
         let prev_materialized_len = self.state.materialized_len;
+        let prev_next_id = self.state.next_id;
         let prev_revision = self.doc.revision;
         let new_count = new_models.len();
         let inserted_ids: Vec<String> = new_models.iter().map(|p| p.id.clone()).collect();
@@ -1263,7 +2153,6 @@ impl DocxDocument {
             base_end: merged_base_end,
             paragraphs: merged_paras,
             xml_len: merged_xml_len,
-            base_derived_delta: merged_base_derived_delta,
         };
         let patch_new_live_count = merged_patch.paragraphs.len();
         insert_patch_run_locs(&mut self.state.patched_run_locs, merge_base_start, &merged_patch);
@@ -1292,9 +2181,9 @@ impl DocxDocument {
         debug_assert_eq!(new_origins.len(), patch_new_live_count);
         self.state.live_origins.splice(patch_live_start..patch_old_live_end, new_origins);
 
-        self.state.all_derived_invalidated = true;
+        self.state.all_derived_invalidated = next_all_derived;
         self.state.materialized_len = next_mat_len as usize;
-        self.state.next_id = temp_state_next_id;
+        self.state.next_id = next_id;
 
         // 2. Update `doc.text`, `doc.original_text`, `doc.paragraphs`, `doc.blocks`/`doc.tables`, `doc.pages.sections`.
         let (word_delta, utf16_delta) = splice_doc_text(&mut self.doc, first, old_count, &new_models);
@@ -1317,12 +2206,6 @@ impl DocxDocument {
         self.doc.revision = prev_revision + 1;
         self.doc.modified = self.state.modified();
 
-        // Caret position after edit (`structure.rs` lines 216-219).
-        let caret_para_id = inserted_ids[inserted_ids.len() - 1].clone();
-        let caret_offset = (if lines.len() == 1 { start.offset } else { 0 }) + lines[lines.len() - 1].len();
-        let pos = TextPosition { paragraph_id: caret_para_id, offset: caret_offset };
-        let selection = TextRange { anchor: pos.clone(), focus: pos };
-
         let inverse = DocxRangeDelta {
             first,
             current_count: new_count,
@@ -1342,6 +2225,7 @@ impl DocxDocument {
             restore_materialized_len: prev_materialized_len,
             restore_next_id: prev_next_id,
             restore_revision: prev_revision,
+            noop_revision_only: false,
         };
 
         Ok(InPlaceRangeOutcome::Applied(Box::new(DocxRangePatch {
@@ -1361,15 +2245,49 @@ impl DocxDocument {
     }
 
     /// Reverse a `DocxRangeDelta` in place during undo or redo, returning the
-    /// symmetric delta that replays it in the opposite direction.
-    pub fn restore_range_in_place(&mut self, delta: DocxRangeDelta) -> Result<DocxRangePatch> {
+    /// symmetric delta that replays it in the opposite direction. On error,
+    /// the original `delta` is returned unconsumed so the caller never drops
+    /// a history entry.
+    pub fn restore_range_in_place(
+        &mut self,
+        delta: DocxRangeDelta,
+    ) -> std::result::Result<DocxRangePatch, Box<(DocxRangeDelta, OfficeError)>> {
+        if delta.noop_revision_only {
+            let prev_revision = self.doc.revision;
+            self.doc.revision = delta.restore_revision;
+            let first = delta.first;
+            let pos = TextPosition {
+                paragraph_id: self.doc.paragraphs.get(first).map(|p| p.id.clone()).unwrap_or_default(),
+                offset: 0,
+            };
+            let inverse = DocxRangeDelta { restore_revision: prev_revision, ..delta };
+            return Ok(DocxRangePatch {
+                inverse,
+                selection: TextRange { anchor: pos.clone(), focus: pos },
+                first,
+                old_count: 0,
+                new_count: 0,
+                body_block_first: None,
+                table_id: None,
+                removed_ids: Vec::new(),
+                inserted_ids: Vec::new(),
+                changed_neighbors: Vec::new(),
+                word_delta: 0,
+                utf16_delta: 0,
+            });
+        }
         let first = delta.first;
         let old_count = delta.current_count;
         let new_count = delta.restore_paragraphs.len();
         if first + old_count > self.doc.paragraphs.len()
             || delta.patch_live_start + delta.patch_current_live_count > self.state.live_origins.len()
+            || delta.merge_base_start >= delta.merge_base_end
+            || delta.merge_base_end > self.state.edit_index.base_paras.len()
         {
-            return Err(invalid("invalid-edit", "Structural history delta does not match the current document."));
+            return Err(Box::new((
+                delta,
+                invalid("invalid-edit", "Structural history delta does not match the current document."),
+            )));
         }
 
         let prev_all_derived = self.state.all_derived_invalidated;
@@ -1506,6 +2424,7 @@ impl DocxDocument {
             restore_materialized_len: prev_materialized_len,
             restore_next_id: prev_next_id,
             restore_revision: prev_revision,
+            noop_revision_only: false,
         };
 
         Ok(DocxRangePatch {

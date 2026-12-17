@@ -23,7 +23,7 @@ use crate::model::*;
 use crate::xml::{XMLNS_NAMESPACE, XML_NAMESPACE, XmlElement, escape_xml_text, parse_xml, utf16_len, xml_attribute, xml_descendants};
 use crate::zip::{DEFAULT_ZIP_LIMITS, ZipEntry, ZipLimits, read_zip, resolve_zip_limits, write_zip};
 use edit::*;
-use incremental::{BaseParaMeta, LiveOrigin, StructuralPatch, collect_base_para_meta};
+use incremental::{BaseParaMeta, LiveOrigin, PatchedParagraph, StructuralPatch, collect_base_para_meta};
 use links::*;
 use media::*;
 use parts::*;
@@ -106,18 +106,37 @@ pub(crate) struct DerivedPatch {
     pub(crate) end: usize,
     pub(crate) replacement: String,
     pub(crate) cache_split_run_id: Option<String>,
+    pub(crate) is_proof_err: bool,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DerivedInvalidation {
+    #[default]
+    None,
+    /// Strip `w:lastRenderedPageBreak` and merge cache-split runs across untouched
+    /// base paragraphs (matching `invalidate_docx_derived(state, false, None)`).
+    LayoutOnly,
+    /// Strip both `w:lastRenderedPageBreak` and `w:proofErr` across untouched base
+    /// paragraphs (matching `invalidate_docx_derived(state, true, None)`).
+    All,
+}
+
+pub(crate) type CellStyleLayers = (Vec<XmlElement>, Vec<XmlElement>);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EditIndex {
     pub(crate) run_nodes: HashMap<String, TextNode>,
     pub(crate) derived_by_para: HashMap<usize, Vec<DerivedPatch>>,
     pub(crate) total_derived_len_delta: isize,
+    pub(crate) total_layout_derived_len_delta: isize,
     pub(crate) inline_images_by_para: HashMap<String, Vec<(usize, usize)>>,
     pub(crate) page_breaks_by_para: HashMap<String, Vec<usize>>,
     pub(crate) hyperlinks_by_para: HashMap<String, Vec<usize>>,
     pub(crate) base_paras: Vec<BaseParaMeta>,
     pub(crate) body_ns: Vec<(String, String)>,
+    pub(crate) style_resolver: Option<Arc<StyleResolver>>,
+    pub(crate) list_display: Option<Arc<display::ListDisplay>>,
+    pub(crate) cell_style_layers: HashMap<(usize, usize, usize), CellStyleLayers>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,7 +188,7 @@ pub(crate) struct State {
     pub(crate) structural_patches: BTreeMap<usize, StructuralPatch>,
     pub(crate) live_origins: Vec<LiveOrigin>,
     pub(crate) patched_run_locs: HashMap<String, (usize, usize, usize)>,
-    pub(crate) all_derived_invalidated: bool,
+    pub(crate) all_derived_invalidated: DerivedInvalidation,
     base_matches_original: bool,
     pub(crate) materialized_len: usize,
     pub(crate) limits: ZipLimits,
@@ -202,7 +221,7 @@ impl State {
         self.structural_patches.clear();
         self.live_origins.clear();
         self.patched_run_locs.clear();
-        self.all_derived_invalidated = false;
+        self.all_derived_invalidated = DerivedInvalidation::None;
     }
     /// Entries (minus deletions) then new overrides, as `docxEntries` lists them.
     pub(crate) fn all_part_names(&self) -> Vec<String> {
@@ -224,10 +243,10 @@ impl State {
         !self.pending_edits.is_empty()
             || !self.pending_invalidated.is_empty()
             || !self.structural_patches.is_empty()
-            || self.all_derived_invalidated
+            || self.all_derived_invalidated != DerivedInvalidation::None
     }
     fn pending_patches(&self) -> Vec<Patch> {
-        let derived_count = if self.all_derived_invalidated {
+        let derived_count = if self.all_derived_invalidated != DerivedInvalidation::None {
             self.edit_index.derived_by_para.len() * 2
         } else {
             self.pending_invalidated.len() * 2
@@ -240,23 +259,41 @@ impl State {
             }
             patches.push(Patch::new(sp.base_start, sp.base_end, joined));
         }
-        if self.all_derived_invalidated {
-            for (&base_idx, derived) in &self.edit_index.derived_by_para {
-                if self.is_base_para_patched(base_idx) {
-                    continue;
-                }
-                for dp in derived {
-                    if !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id)) {
-                        patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+        match self.all_derived_invalidated {
+            DerivedInvalidation::All => {
+                for (&base_idx, derived) in &self.edit_index.derived_by_para {
+                    if self.is_base_para_patched(base_idx) {
+                        continue;
                     }
-                }
-            }
-        } else {
-            for &base_idx in &self.pending_invalidated {
-                if let Some(derived) = self.edit_index.derived_by_para.get(&base_idx) {
                     for dp in derived {
                         if !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id)) {
                             patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+                        }
+                    }
+                }
+            }
+            DerivedInvalidation::LayoutOnly => {
+                for (&base_idx, derived) in &self.edit_index.derived_by_para {
+                    if self.is_base_para_patched(base_idx) {
+                        continue;
+                    }
+                    let include_proof = self.pending_invalidated.contains(&base_idx);
+                    for dp in derived {
+                        if (include_proof || !dp.is_proof_err)
+                            && !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id))
+                        {
+                            patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+                        }
+                    }
+                }
+            }
+            DerivedInvalidation::None => {
+                for &base_idx in &self.pending_invalidated {
+                    if let Some(derived) = self.edit_index.derived_by_para.get(&base_idx) {
+                        for dp in derived {
+                            if !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id)) {
+                                patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+                            }
                         }
                     }
                 }
@@ -1178,6 +1215,25 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     {
         read_table(table, &state, &table_layouts, &paragraph_ids, &mut tables);
     }
+    if editable {
+        for (t_idx, table) in body.children.iter().filter(|n| is_word(n, "tbl")).enumerate() {
+            if let Some(layout) = table_layouts.get(&table.start) {
+                for (r_idx, cells) in layout.cells.iter().enumerate() {
+                    for (c_idx, (_, paragraph_layers, run_layers)) in cells.iter().enumerate() {
+                        if !paragraph_layers.is_empty() || !run_layers.is_empty() {
+                            edit_index.cell_style_layers.insert(
+                                (t_idx, r_idx, c_idx),
+                                (
+                                    paragraph_layers.iter().map(|n| (*n).clone()).collect(),
+                                    run_layers.iter().map(|n| (*n).clone()).collect(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let blocks: Vec<Block> = body_blocks
         .iter()
         .filter_map(|n| {
@@ -1188,6 +1244,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     join_neighbors(&mut paragraphs, &blocks, &tables);
     // Sections, headers and footers, for Page view (pages.rs): display only.
     let pages = pages::read_page_setup(&state, &root, &body_blocks, &resolver);
+    drop(cell_layers);
+    drop(table_layouts);
     // Notes sit after the body's paragraphs, in no block: the view draws them at the end.
     // Each shown run's span in the part, in order, to find the paragraph a note's mark is in.
     let mut spans: Vec<(usize, usize, &str, usize)> = Vec::new();
@@ -1237,11 +1295,14 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         edit_index.page_breaks_by_para.entry(pb.paragraph_id.clone()).or_default().push(pb_idx);
     }
     if editable {
-        let (body_ns, base_paras, total_derived_len_delta) =
+        let (body_ns, base_paras, total_derived_len_delta, total_layout_derived_len_delta) =
             collect_base_para_meta(&state, &root, &fields, &edit_index.derived_by_para, &para_starts);
         edit_index.body_ns = body_ns;
         edit_index.base_paras = base_paras;
         edit_index.total_derived_len_delta = total_derived_len_delta;
+        edit_index.total_layout_derived_len_delta = total_layout_derived_len_delta;
+        edit_index.style_resolver = Some(Arc::new(resolver));
+        edit_index.list_display = Some(Arc::new(lists));
         state.live_origins = (0..paragraphs.len()).map(LiveOrigin::Base).collect();
     } else {
         state.live_origins.clear();
@@ -1251,7 +1312,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     state.pending_invalidated.clear();
     state.structural_patches.clear();
     state.patched_run_locs.clear();
-    state.all_derived_invalidated = false;
+    state.all_derived_invalidated = DerivedInvalidation::None;
     state.base_matches_original = state.source.len() == state.original_source.len() && *state.source == *state.original_source;
     state.materialized_len = state.source.len();
     let doc = RichDocument {
@@ -1385,7 +1446,7 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
         structural_patches: BTreeMap::new(),
         live_origins: Vec::new(),
         patched_run_locs: HashMap::new(),
-        all_derived_invalidated: false,
+        all_derived_invalidated: DerivedInvalidation::None,
         base_matches_original: true,
         materialized_len: source_len,
         limits,
@@ -1558,11 +1619,23 @@ fn collect_paragraph_derived(state: &State, paragraph: &XmlElement, run_nodes: &
                 first_open_preserved: spaced,
             });
         }
-        patches.push(DerivedPatch { start: run.start_tag_end, end: run.end_tag_start, replacement: contents, cache_split_run_id });
+        patches.push(DerivedPatch {
+            start: run.start_tag_end,
+            end: run.end_tag_start,
+            replacement: contents,
+            cache_split_run_id,
+            is_proof_err: false,
+        });
     }
     for node in &nodes {
         if (is_word(node, "lastRenderedPageBreak") || is_word(node, "proofErr")) && !merged_children.contains(&node.start) {
-            patches.push(DerivedPatch { start: node.start, end: node.end, replacement: String::new(), cache_split_run_id: None });
+            patches.push(DerivedPatch {
+                start: node.start,
+                end: node.end,
+                replacement: String::new(),
+                cache_split_run_id: None,
+                is_proof_err: is_word(node, "proofErr"),
+            });
         }
     }
     Ok(patches)
@@ -1606,7 +1679,7 @@ impl DocxDocument {
     /// Whether applying `edits` would newly strip paragraph proofing or
     /// pagination caches (`w:proofErr`, `w:lastRenderedPageBreak`).
     pub fn edits_invalidate_derived(&self, edits: &[TextEdit]) -> bool {
-        if self.state.all_derived_invalidated {
+        if self.state.all_derived_invalidated == DerivedInvalidation::All {
             return false;
         }
         edits.iter().any(|e| {
@@ -1703,7 +1776,7 @@ impl DocxDocument {
 
         let mut next_len = self.state.materialized_len as isize;
         let mut newly_invalidated: BTreeSet<usize> = BTreeSet::new();
-        let uninvalidate_candidates: BTreeSet<usize> = if self.state.all_derived_invalidated {
+        let uninvalidate_candidates: BTreeSet<usize> = if self.state.all_derived_invalidated == DerivedInvalidation::All {
             BTreeSet::new()
         } else {
             uninvalidate
@@ -1717,7 +1790,7 @@ impl DocxDocument {
         let mut resolved: Vec<(usize, usize, String, String, bool)> = Vec::with_capacity(edits.len());
 
         // Pass 1: newly invalidate derived caches on untouched base paragraphs.
-        if !self.state.all_derived_invalidated {
+        if self.state.all_derived_invalidated != DerivedInvalidation::All {
             for (target, _) in &targets {
                 let Target::Base { node, .. } = target else { continue };
                 let b = node.base_para_idx;
@@ -1726,7 +1799,13 @@ impl DocxDocument {
                     && !self.state.pending_invalidated.contains(&b)
                     && newly_invalidated.insert(b)
                 {
-                    next_len += self.state.edit_index.base_paras[b].derived_len_delta;
+                    let m = &self.state.edit_index.base_paras[b];
+                    let prev_d = if self.state.all_derived_invalidated == DerivedInvalidation::LayoutOnly {
+                        m.layout_derived_len_delta
+                    } else {
+                        0
+                    };
+                    next_len += m.derived_len_delta - prev_d;
                 }
             }
         }
@@ -1760,7 +1839,7 @@ impl DocxDocument {
                     } else {
                         None
                     };
-                    let derived_active = self.state.all_derived_invalidated
+                    let derived_active = self.state.all_derived_invalidated != DerivedInvalidation::None
                         || self.state.pending_invalidated.contains(&b)
                         || newly_invalidated.contains(&b);
                     let prev_len = if let Some(existing) = self.state.pending_edits.get(&edit.run_id) {
@@ -1835,7 +1914,12 @@ impl DocxDocument {
             });
             if !has_remaining_pending {
                 confirmed_uninvalidate.insert(b);
-                next_len -= meta.derived_len_delta;
+                let remaining_d = if self.state.all_derived_invalidated == DerivedInvalidation::LayoutOnly {
+                    meta.layout_derived_len_delta
+                } else {
+                    0
+                };
+                next_len -= meta.derived_len_delta - remaining_d;
             }
         }
 
@@ -2059,21 +2143,68 @@ impl DocxDocument {
     /// Approximate heap bytes retained by a snapshot of this document, used for
     /// bounded undo-history memory accounting.
     pub fn approx_bytes(&self) -> usize {
+        self.approx_bytes_dedup(&mut HashSet::new())
+    }
+
+    /// Approximate heap bytes uniquely owned by this snapshot plus any `Arc`-shared
+    /// backing allocations (`source`, `original_source`, `original`, `entries`,
+    /// `identities`, `edit_index`, `original_run_nodes`) not yet recorded in `seen`.
+    pub fn approx_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             + self.doc.text.len()
-            + self.state.source.len()
-            + self.doc.paragraphs.len() * std::mem::size_of::<Paragraph>();
+            + self.doc.original_text.as_ref().map_or(0, String::len)
+            + self.doc.paragraphs.len() * std::mem::size_of::<Paragraph>()
+            + self.doc.blocks.len() * std::mem::size_of::<Block>()
+            + self.doc.tables.len() * std::mem::size_of::<Table>()
+            + std::mem::size_of_val(self.doc.pages.sections.as_slice())
+            + self.state.live_origins.len() * std::mem::size_of::<LiveOrigin>()
+            + self.state.patched_run_locs.len() * (std::mem::size_of::<String>() + 24);
         for p in &self.doc.paragraphs {
-            bytes += p.id.len() + p.text.len() + p.runs.len() * std::mem::size_of::<Run>();
+            bytes += p.id.len()
+                + p.text.len()
+                + p.original_text.as_ref().map_or(0, String::len)
+                + p.runs.len() * std::mem::size_of::<Run>();
             for r in &p.runs {
                 bytes += r.id.len() + r.text.len();
+            }
+            if let Some(orig) = &p.original_runs {
+                bytes += orig.len() * std::mem::size_of::<Run>();
+                for r in orig {
+                    bytes += r.id.len() + r.text.len();
+                }
             }
         }
         for (name, data) in self.state.part_overrides.iter() {
             bytes += name.len() + data.len();
         }
+        for pe in self.state.pending_edits.values() {
+            bytes += pe.text.len() + pe.xml.len() + std::mem::size_of::<PendingRunEdit>();
+        }
         for sp in self.state.structural_patches.values() {
-            bytes += sp.xml_len;
+            bytes += sp.xml_len + sp.paragraphs.len() * std::mem::size_of::<PatchedParagraph>();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.source) as usize) {
+            bytes += self.state.source.len();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.original_source) as usize) {
+            bytes += self.state.original_source.len();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.original) as usize) {
+            bytes += self.state.original.len();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.entries) as usize) {
+            bytes += self.state.entries.iter().map(|e| e.name.len() + e.data.len() + std::mem::size_of::<ZipEntry>()).sum::<usize>();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.identities) as usize) {
+            bytes += self.state.identities.len() * (std::mem::size_of::<usize>() + std::mem::size_of::<String>() + 12);
+        }
+        if seen.insert(Arc::as_ptr(&self.state.edit_index) as usize) {
+            let ei = &self.state.edit_index;
+            bytes += ei.run_nodes.len() * (std::mem::size_of::<String>() + std::mem::size_of::<TextNode>() + 16)
+                + ei.base_paras.len() * std::mem::size_of::<BaseParaMeta>();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.original_run_nodes) as usize) {
+            bytes += self.state.original_run_nodes.len() * (std::mem::size_of::<String>() * 3 + 32);
         }
         bytes
     }
@@ -2365,7 +2496,7 @@ impl State {
             structural_patches: BTreeMap::new(),
             live_origins: Vec::new(),
             patched_run_locs: HashMap::new(),
-            all_derived_invalidated: false,
+            all_derived_invalidated: DerivedInvalidation::None,
             base_matches_original: true,
             materialized_len: 0,
             limits: DEFAULT_ZIP_LIMITS,

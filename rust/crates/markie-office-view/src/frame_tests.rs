@@ -338,10 +338,13 @@ fn zoom_cost() {
     }
 }
 
-/// Like `fixture`, with valid `<w:tblGrid>` on each table so the document
-/// opens editable. When `word_markers` is true, paragraphs also carry Word's
-/// `w:proofErr` and `w:lastRenderedPageBreak` markers as Word-saved files do.
+/// Like `fixture` (same grid-less tables as `scripts/bench/gen-fixtures.py`).
+/// When `word_markers` is true, paragraphs also carry Word's `w:proofErr` and
+/// `w:lastRenderedPageBreak` markers as Word-saved files do.
 pub(crate) fn editable_fixture(pages: usize, word_markers: bool) -> Vec<u8> {
+    if !word_markers {
+        return fixture(pages);
+    }
     const WORDS: [&str; 24] = [
         "markdown", "editor", "document", "paragraph", "heading", "table", "render", "native", "window", "scroll", "layout", "pixel",
         "frame", "cursor", "select", "search", "folder", "library", "export", "theme", "glyph", "shader", "buffer", "anchor",
@@ -387,9 +390,7 @@ pub(crate) fn editable_fixture(pages: usize, word_markers: bool) -> Vec<u8> {
             let cells: String = (0..3)
                 .map(|c| format!("<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>", WORDS[(p + c) % WORDS.len()]))
                 .collect();
-            body.push_str(
-                r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2880"/><w:gridCol w:w="2880"/><w:gridCol w:w="2880"/></w:tblGrid>"#,
-            );
+            body.push_str(r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>"#);
             for _ in 0..4 {
                 body.push_str(&format!("<w:tr>{cells}</w:tr>"));
             }

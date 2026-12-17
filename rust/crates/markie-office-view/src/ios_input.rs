@@ -75,6 +75,54 @@ impl WordMap {
         true
     }
 
+    /// Incrementally splice `old_count` paragraphs starting at `first` with
+    /// `inserted` `(id, utf16_len)` entries, keeping `ids`, `starts`, `lens`,
+    /// and `index` consistent without rebuilding the whole map.
+    pub fn splice(
+        &mut self,
+        first: usize,
+        old_count: usize,
+        removed_ids: &[String],
+        inserted: impl IntoIterator<Item = (String, usize)>,
+    ) -> bool {
+        if first + old_count > self.ids.len() || removed_ids.len() != old_count {
+            return false;
+        }
+        let inserted: Vec<(String, usize)> = inserted.into_iter().collect();
+        let new_count = inserted.len();
+        for id in removed_ids {
+            self.index.remove(id);
+        }
+        let delta = new_count as isize - old_count as isize;
+        if delta != 0 {
+            let shift_from = first + old_count;
+            for v in self.index.values_mut() {
+                if *v >= shift_from {
+                    *v = (*v as isize + delta) as usize;
+                }
+            }
+        }
+        self.ids.splice(first..first + old_count, inserted.iter().map(|(id, _)| id.clone()));
+        self.lens.splice(first..first + old_count, inserted.iter().map(|(_, len)| *len));
+        self.starts.splice(first..first + old_count, std::iter::repeat_n(0, new_count));
+        for (k, (id, _)) in inserted.iter().enumerate() {
+            self.index.insert(id.clone(), first + k);
+        }
+        if !self.starts.is_empty() {
+            let start_idx = first.min(self.starts.len() - 1);
+            let mut start = if start_idx == 0 {
+                0
+            } else {
+                self.starts[start_idx - 1] + self.lens[start_idx - 1] + 1
+            };
+            for i in start_idx..self.starts.len() {
+                self.starts[i] = start;
+                start += self.lens[i] + 1;
+            }
+        }
+        true
+    }
+
     pub fn len(&self) -> usize {
         self.starts.last().map_or(0, |s| s + self.lens.last().copied().unwrap_or(0))
     }
@@ -112,10 +160,12 @@ impl WordMap {
 #[cfg(target_os = "ios")]
 mod imp {
     use super::*;
+    use crate::editor::IncrementalEdit;
     use crate::text;
     use crate::view::WordView;
     use gpui_kit::*;
     use markie_office::model::TextPosition;
+    use std::collections::HashSet;
 
     impl WordView {
         fn display_utf16_len(&self, paragraph: &markie_office::model::Paragraph) -> usize {
@@ -144,26 +194,46 @@ mod imp {
                 let updated = if let Some(old_key) = map.key.clone()
                     && old_key.2 == key.2
                     && map.structure_generation == structure_gen
-                    && map.ids.len() == doc.paragraphs.len()
-                    && let Some(mut changed) = self.editor.paragraphs_changed_since(map.text_seq)
+                    && let Some(edits) = self.editor.incremental_edits_since(map.text_seq)
                 {
-                    if let Some((pid, ..)) = &old_key.3
-                        && let Some(&idx) = map.index.get(pid)
-                    {
-                        changed.push(idx);
+                    let mut dirty_ids: HashSet<String> = HashSet::new();
+                    let mut ok = true;
+                    for edit in edits {
+                        match edit {
+                            IncrementalEdit::Text(ids) => {
+                                dirty_ids.extend(ids);
+                            }
+                            IncrementalEdit::ParagraphSplice { first, old_count, removed_ids, inserted_ids, .. } => {
+                                for rid in &removed_ids {
+                                    dirty_ids.remove(rid);
+                                }
+                                let placeholders: Vec<(String, usize)> = inserted_ids.iter().map(|id| (id.clone(), 0)).collect();
+                                if !map.splice(first, old_count, &removed_ids, placeholders) {
+                                    ok = false;
+                                    break;
+                                }
+                                dirty_ids.extend(inserted_ids);
+                            }
+                        }
                     }
-                    if let Some((pid, ..)) = &key.3
-                        && let Some(&idx) = map.index.get(pid)
-                    {
-                        changed.push(idx);
+                    if ok && map.ids.len() == doc.paragraphs.len() {
+                        if let Some((pid, ..)) = &old_key.3 {
+                            dirty_ids.insert(pid.clone());
+                        }
+                        if let Some((pid, ..)) = &key.3 {
+                            dirty_ids.insert(pid.clone());
+                        }
+                        let mut changed: Vec<usize> = dirty_ids.iter().filter_map(|id| map.index.get(id).copied()).collect();
+                        changed.sort_unstable();
+                        changed.dedup();
+                        let updates: Vec<(usize, usize)> = changed
+                            .into_iter()
+                            .filter_map(|i| doc.paragraphs.get(i).map(|p| (i, self.display_utf16_len(p))))
+                            .collect();
+                        map.update_lengths(key.clone(), text_seq, &updates)
+                    } else {
+                        false
                     }
-                    changed.sort_unstable();
-                    changed.dedup();
-                    let updates: Vec<(usize, usize)> = changed
-                        .into_iter()
-                        .filter_map(|i| doc.paragraphs.get(i).map(|p| (i, self.display_utf16_len(p))))
-                        .collect();
-                    map.update_lengths(key.clone(), text_seq, &updates)
                 } else {
                     false
                 };
@@ -340,5 +410,33 @@ mod tests {
             WordMap::build((3, 0, false, None), 1, 3, [("a".to_string(), 0), ("b".to_string(), 0), ("c".to_string(), 0)])
         );
         assert!(!m.update_lengths((4, 0, false, None), 4, &[(99, 1)]));
+    }
+
+    #[test]
+    fn incremental_splice_updates_match_full_rebuild() {
+        let mut m = map();
+        // Split paragraph "a" into "a" (2) and "a2" (3).
+        assert!(m.splice(0, 1, &["a".to_string()], [("a".to_string(), 2), ("a2".to_string(), 3)]));
+        assert!(m.update_lengths((1, 0, false, None), 1, &[]));
+        assert_eq!(
+            m,
+            WordMap::build(
+                (1, 0, false, None),
+                1,
+                1,
+                [("a".to_string(), 2), ("a2".to_string(), 3), ("b".to_string(), 0), ("c".to_string(), 3)],
+            )
+        );
+        // Join "a2" and "b" into "a2" (7).
+        assert!(m.splice(1, 2, &["a2".to_string(), "b".to_string()], [("a2".to_string(), 7)]));
+        assert!(m.update_lengths((2, 0, false, None), 2, &[]));
+        assert_eq!(
+            m,
+            WordMap::build((2, 0, false, None), 1, 2, [("a".to_string(), 2), ("a2".to_string(), 7), ("c".to_string(), 3)])
+        );
+        // Cross-paragraph delete collapsing all 3 into 1.
+        assert!(m.splice(0, 3, &["a".to_string(), "a2".to_string(), "c".to_string()], [("a".to_string(), 4)]));
+        assert!(m.update_lengths((3, 0, false, None), 3, &[]));
+        assert_eq!(m, WordMap::build((3, 0, false, None), 1, 3, [("a".to_string(), 4)]));
     }
 }

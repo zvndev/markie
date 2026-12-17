@@ -378,6 +378,7 @@ pub(crate) struct LevelDisplay {
 
 /// List levels by `numId`, leniently: a list Markie cannot edit still gets
 /// its own markers.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ListDisplay {
     /// numId to (counter key, levels).
     nums: HashMap<String, (String, HashMap<u32, LevelDisplay>)>,

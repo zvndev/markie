@@ -599,3 +599,128 @@ fn incremental_typing_undo_and_redo_match_drawing_every_block() {
         assert_eq!(extent(&lazy), extent(&all), "extent after table cell typing {chunk:?}");
     }
 }
+
+/// Incremental structural splices (Enter mid-paragraph, Enter at end,
+/// Backspace-join, Delete-join, cross-paragraph delete, table-cell Enter/join,
+/// and undo/redo) must match drawing every block pixel for pixel in both Page
+/// and Continuous views without rebuilding the whole sheet.
+#[::core::prelude::v1::test]
+fn incremental_structural_splices_match_drawing_every_block() {
+    for mode in [ViewMode::Page, ViewMode::Continuous] {
+        let mut app = test_app();
+        let mut all = editable(&mut app, 120);
+        let mut lazy = editable(&mut app, 120);
+        for (window, every) in [(&mut all, true), (&mut lazy, false)] {
+            window.update(|v, _, _| {
+                v.draw_all = every;
+                v.mode = mode;
+            });
+        }
+        settle(&mut app, &mut all);
+        settle(&mut app, &mut lazy);
+
+        // Reveal paragraph 60 in both views.
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| {
+                let mid = v.editor.rich().paragraphs[60].id.clone();
+                v.editor.set_caret(TextPosition { paragraph_id: mid, offset: 15 }, false);
+                v.edited(window, cx);
+            });
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        same_view(&all, &lazy, &format!("{mode:?}: before splices"));
+        let sg0 = lazy.read(|v, _| v.editor.structure_generation());
+
+        let step = |app: &mut TestApp, all: &mut Window, lazy: &mut Window, label: &str, f: fn(&mut WordView)| {
+            for window in [&mut *all, &mut *lazy] {
+                window.update(|v, window, cx| {
+                    f(v);
+                    v.edited(window, cx);
+                });
+                draw(app, window);
+                draw(app, window);
+            }
+            assert_eq!(lazy.read(|v, _| v.editor.structure_generation()), sg0, "{mode:?}: {label} stayed in place");
+            same_view(all, lazy, &format!("{mode:?}: {label}"));
+            assert_eq!(extent(lazy), extent(all), "{mode:?}: extent after {label}");
+        };
+
+        // 1. Enter mid-paragraph
+        step(&mut app, &mut all, &mut lazy, "enter mid", |v| {
+            assert!(v.editor.split());
+        });
+        // 2. Enter at paragraph end
+        step(&mut app, &mut all, &mut lazy, "enter end", |v| {
+            let pid = v.editor.focus.paragraph_id.clone();
+            let end = v.editor.paragraph(&pid).unwrap().text.len();
+            v.editor.set_caret(TextPosition { paragraph_id: pid, offset: end }, false);
+            assert!(v.editor.split());
+        });
+        // 3. Backspace at paragraph start (joins back)
+        step(&mut app, &mut all, &mut lazy, "backspace join", |v| {
+            assert!(v.editor.backspace());
+        });
+        // 4. Delete at paragraph end (joins with next)
+        step(&mut app, &mut all, &mut lazy, "delete join", |v| {
+            let pid = v.editor.focus.paragraph_id.clone();
+            let end = v.editor.paragraph(&pid).unwrap().text.len();
+            v.editor.set_caret(TextPosition { paragraph_id: pid, offset: end }, false);
+            assert!(v.editor.delete_forward());
+        });
+        // 5. Cross-paragraph selection delete
+        step(&mut app, &mut all, &mut lazy, "cross-para delete", |v| {
+            let a = v.editor.rich().paragraphs[60].id.clone();
+            let b = v.editor.rich().paragraphs[62].id.clone();
+            v.editor.select(TextPosition { paragraph_id: a, offset: 5 }, TextPosition { paragraph_id: b, offset: 8 });
+            assert!(v.editor.backspace());
+        });
+        // 6. Undo all 5 structural edits incrementally
+        for i in 0..5 {
+            step(&mut app, &mut all, &mut lazy, &format!("undo {i}"), |v| v.editor.undo());
+        }
+        // 7. Redo 3 structural edits incrementally
+        for i in 0..3 {
+            step(&mut app, &mut all, &mut lazy, &format!("redo {i}"), |v| v.editor.redo());
+        }
+        // 7b. In-place single-paragraph formatting (bold + alignment + undo)
+        step(&mut app, &mut all, &mut lazy, "bold caret run", |v| {
+            assert!(v.editor.toggle_bold());
+        });
+        step(&mut app, &mut all, &mut lazy, "align center", |v| {
+            assert!(v.editor.align("center"));
+        });
+        step(&mut app, &mut all, &mut lazy, "undo align", |v| v.editor.undo());
+        step(&mut app, &mut all, &mut lazy, "undo bold", |v| v.editor.undo());
+
+        // 8. Table-cell Enter & Backspace join
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| {
+                assert!(v.editor.insert_table(2, 2));
+                v.edited(window, cx);
+            });
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        let sg_table = lazy.read(|v, _| v.editor.structure_generation());
+        for (label, op) in [
+            ("table cell type", (|v: &mut WordView| { assert!(v.editor.replace_selection("CellOne")); }) as fn(&mut WordView)),
+            ("table cell enter", |v: &mut WordView| { assert!(v.editor.split()); }),
+            ("table cell type2", |v: &mut WordView| { assert!(v.editor.replace_selection("CellTwo")); }),
+            ("table cell undo", |v: &mut WordView| v.editor.undo()),
+            ("table cell undo2", |v: &mut WordView| v.editor.undo()),
+        ] {
+            for window in [&mut all, &mut lazy] {
+                window.update(|v, window, cx| {
+                    op(v);
+                    v.edited(window, cx);
+                });
+                draw(&mut app, window);
+                draw(&mut app, window);
+            }
+            assert_eq!(lazy.read(|v, _| v.editor.structure_generation()), sg_table, "{mode:?}: {label}");
+            same_view(&all, &lazy, &format!("{mode:?}: {label}"));
+            assert_eq!(extent(&lazy), extent(&all), "{mode:?}: extent after {label}");
+        }
+    }
+}

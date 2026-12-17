@@ -338,84 +338,381 @@ fn zoom_cost() {
     }
 }
 
-/// One typed character in the middle of a long document, through the input
-/// handler as a key typed on the Mac or the iPad arrives: the edit, the
-/// incremental sheet update, and the frame it paints, in both Mac and
-/// iPad-sized windows at 50 and 500 pages.
+/// Like `fixture` (same grid-less tables as `scripts/bench/gen-fixtures.py`).
+/// When `word_markers` is true, paragraphs also carry Word's `w:proofErr` and
+/// `w:lastRenderedPageBreak` markers as Word-saved files do.
+pub(crate) fn editable_fixture(pages: usize, word_markers: bool) -> Vec<u8> {
+    if !word_markers {
+        return fixture(pages);
+    }
+    const WORDS: [&str; 24] = [
+        "markdown", "editor", "document", "paragraph", "heading", "table", "render", "native", "window", "scroll", "layout", "pixel",
+        "frame", "cursor", "select", "search", "folder", "library", "export", "theme", "glyph", "shader", "buffer", "anchor",
+    ];
+    let mut seed = 50u64;
+    let mut next = move |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as usize) % n
+    };
+    let mut sentence = || {
+        let len = 8 + next(10);
+        let mut words: Vec<String> = (0..len).map(|_| WORDS[next(WORDS.len())].to_string()).collect();
+        words[0][..1].make_ascii_uppercase();
+        format!("{}.", words.join(" "))
+    };
+    let mut body = String::new();
+    for p in 0..pages {
+        body.push_str(&format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Page {}: {}</w:t></w:r></w:p>"#,
+            p + 1,
+            WORDS[p % WORDS.len()]
+        ));
+        for k in 0..6 {
+            let text = (0..4).map(|_| sentence()).collect::<Vec<_>>().join(" ");
+            if word_markers {
+                let split = text.len() / 2;
+                let first = &text[..split];
+                let second = &text[split..];
+                if k % 2 == 0 {
+                    body.push_str(&format!(
+                        r#"<w:p><w:proofErr w:type="spellStart"/><w:r><w:t xml:space="preserve">{first}</w:t><w:lastRenderedPageBreak/><w:t xml:space="preserve">{second}</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p>"#
+                    ));
+                } else {
+                    body.push_str(&format!(
+                        r#"<w:p><w:proofErr w:type="gramStart"/><w:r><w:t xml:space="preserve">{text}</w:t><w:lastRenderedPageBreak/></w:r><w:proofErr w:type="gramEnd"/></w:p>"#
+                    ));
+                }
+            } else {
+                body.push_str(&format!(r#"<w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#));
+            }
+        }
+        if p % 5 == 2 {
+            let cells: String = (0..3)
+                .map(|c| format!("<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>", WORDS[(p + c) % WORDS.len()]))
+                .collect();
+            body.push_str(r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>"#);
+            for _ in 0..4 {
+                body.push_str(&format!("<w:tr>{cells}</w:tr>"));
+            }
+            body.push_str("</w:tbl>");
+        }
+        if p + 1 < pages {
+            body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+        }
+    }
+    docx(&body, "")
+}
+
+/// Common editing operations in the middle of a long document, through the
+/// editor and view as user input arrives: typing, Enter, Backspace, Delete,
+/// selection deletes, one-line paste, first-key on Word-saved paragraphs with
+/// proofing/pagination markers, undo, and export, in both Mac and iPad-sized
+/// windows at 50 and 500 pages.
 #[::core::prelude::v1::test]
 #[ignore = "benchmark: run with --release -- --ignored --nocapture"]
 fn type_cost() {
+    use markie_office::model::{Block, TextPosition};
+
+    let measure = |app: &mut TestApp,
+                   window: &mut TestAppWindow<WordView>,
+                   f: &mut dyn FnMut(&mut WordView, &mut Window, &mut Context<WordView>)|
+     -> (f64, f64) {
+        let start = Instant::now();
+        let edit_ms = window.update(|v, window, cx| {
+            let t = Instant::now();
+            f(v, window, cx);
+            ms(t.elapsed())
+        });
+        draw(app, window);
+        (ms(start.elapsed()), edit_ms)
+    };
+
     for (label, viewport) in [("Mac 1440x900", size(px(1440.), px(900.))), ("iPad 1180x820", size(px(1180.), px(820.)))] {
         for pages in [50usize, 500] {
-            // The fixture's tables open read-only, so the same text without them:
-            // per page a heading line and six paragraphs of four sentences.
-            let mut seed = 50u64;
-            let mut word = move || {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                ["markdown", "editor", "document", "paragraph", "heading", "table", "render", "native", "window", "scroll", "layout", "pixel"][((seed >> 33) as usize) % 12]
-            };
-            let mut lines = Vec::new();
-            for p in 0..pages {
-                lines.push(format!("Page {}", p + 1));
-                for _ in 0..6 {
-                    lines.push((0..4).map(|_| format!("{}.", (0..12).map(|_| word()).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(" "));
-                }
-            }
-            let doc = markie_office::rich_document::create_rich_document(Format::Docx, &lines.join("\n")).unwrap();
+            let bytes = editable_fixture(pages, false);
             let mut app = test_app();
-            let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), viewport))), ..Default::default() };
-            let mut window = app.open_window_with_options(options, move |window, cx| WordView::new(WordEditor::new(doc.clone()), window, cx));
+            let mut window = open_view(&mut app, &bytes, viewport);
             for _ in 0..300 {
                 draw(&mut app, &window);
+                if window.read(|v, _| v.sheet.slots.iter().all(|s| s.height.is_some())) {
+                    break;
+                }
             }
             let editable = window.read(|v, _| v.editor.can_mutate());
-            assert!(editable, "the fixture opens editable");
-            // The caret in the middle paragraph, revealed.
+            assert!(editable, "the editable fixture must open editable");
+
+            // Find two consecutive runs of 6 plain body paragraphs near the
+            // middle of the document (no headings, tables, or page breaks
+            // between them).
+            let (page_a, page_b): (Vec<String>, Vec<String>) = window.read(|v, _| {
+                let doc = v.editor.rich();
+                let mut runs: Vec<Vec<String>> = Vec::new();
+                let mut cur: Vec<String> = Vec::new();
+                for b in &doc.blocks {
+                    match b {
+                        Block::Paragraph(id)
+                            if doc.paragraph(id).is_some_and(|p| {
+                                p.style_id.is_none() && p.text.len() > 80 && p.runs.iter().all(|r| r.page_breaks.is_empty())
+                            }) =>
+                        {
+                            cur.push(id.clone());
+                        }
+                        _ => {
+                            if cur.len() >= 6 {
+                                runs.push(std::mem::take(&mut cur));
+                            } else {
+                                cur.clear();
+                            }
+                        }
+                    }
+                }
+                if cur.len() >= 6 {
+                    runs.push(cur);
+                }
+                let mid = runs.len() / 2;
+                (runs[mid].clone(), runs[mid + 1].clone())
+            });
+
+            // Reveal the middle region before timing.
             window.update(|v, window, cx| {
-                let middle = v.editor.rich().paragraphs[v.editor.rich().paragraphs.len() / 2].id.clone();
-                v.editor.set_caret(markie_office::model::TextPosition { paragraph_id: middle, offset: 0 }, false);
+                v.editor.set_caret(TextPosition { paragraph_id: page_a[0].clone(), offset: 20 }, false);
                 v.edited(window, cx);
             });
             draw(&mut app, &window);
             draw(&mut app, &window);
+
+            // 1. Typing inside a paragraph
             let mut typed = Vec::new();
-            let mut engine = Vec::new();
-            let mut update = Vec::new();
+            let mut typed_eng = Vec::new();
             for c in "markie types here".chars() {
-                let start = Instant::now();
-                let edit_ms = window.update(|v, window, cx| {
-                    let t = Instant::now();
-                    v.replace_text_in_range(None, &c.to_string(), window, cx);
-                    ms(t.elapsed())
+                let s = c.to_string();
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    v.replace_text_in_range(None, &s, window, cx);
                 });
-                engine.push(edit_ms);
-                update.push(ms(start.elapsed()));
-                draw(&mut app, &window);
-                typed.push(ms(start.elapsed()));
+                typed.push(tot);
+                typed_eng.push(eng);
             }
-            let mut undos = Vec::new();
-            for _ in 0..5 {
-                let start = Instant::now();
+
+            // 2. Plain Backspace inside a paragraph
+            let mut plain_bs = Vec::new();
+            let mut plain_bs_eng = Vec::new();
+            for _ in 0..8 {
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    assert!(v.editor.backspace());
+                    v.edited(window, cx);
+                });
+                plain_bs.push(tot);
+                plain_bs_eng.push(eng);
+            }
+
+            // 3. Enter mid-paragraph (5 iterations)
+            let mut enter_mid = Vec::new();
+            let mut enter_mid_eng = Vec::new();
+            for pid in &page_a[1..6] {
                 window.update(|v, window, cx| {
-                    v.editor.undo();
+                    let mid = v.editor.paragraph(pid).unwrap().text.len() / 2;
+                    let mid = crate::text::snap_back(&v.editor.paragraph(pid).unwrap().text, mid);
+                    v.editor.set_caret(TextPosition { paragraph_id: pid.clone(), offset: mid }, false);
                     v.edited(window, cx);
                 });
                 draw(&mut app, &window);
-                undos.push(ms(start.elapsed()));
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    assert!(v.editor.split());
+                    v.edited(window, cx);
+                });
+                enter_mid.push(tot);
+                enter_mid_eng.push(eng);
             }
+
+            // 4. Enter at paragraph end (5 iterations)
+            let mut enter_end = Vec::new();
+            let mut enter_end_eng = Vec::new();
+            for pid in &page_a[1..6] {
+                window.update(|v, window, cx| {
+                    let end = v.editor.paragraph(pid).unwrap().text.len();
+                    v.editor.set_caret(TextPosition { paragraph_id: pid.clone(), offset: end }, false);
+                    v.edited(window, cx);
+                });
+                draw(&mut app, &window);
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    assert!(v.editor.split());
+                    v.edited(window, cx);
+                });
+                enter_end.push(tot);
+                enter_end_eng.push(eng);
+            }
+
+            // 5. Backspace at paragraph start (joins with previous, 5 iterations)
+            let mut bs_start = Vec::new();
+            let mut bs_start_eng = Vec::new();
+            for pid in &page_a[1..6] {
+                window.update(|v, window, cx| {
+                    let idx = v.editor.paragraph_index(pid).unwrap();
+                    let next_id = v.editor.rich().paragraphs[idx + 1].id.clone();
+                    v.editor.set_caret(TextPosition { paragraph_id: next_id, offset: 0 }, false);
+                    v.edited(window, cx);
+                });
+                draw(&mut app, &window);
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    assert!(v.editor.backspace());
+                    v.edited(window, cx);
+                });
+                bs_start.push(tot);
+                bs_start_eng.push(eng);
+            }
+
+            // 6. Delete at paragraph end (joins with next, 5 iterations)
+            let mut del_end = Vec::new();
+            let mut del_end_eng = Vec::new();
+            for pid in &page_a[1..6] {
+                window.update(|v, window, cx| {
+                    let end = v.editor.paragraph(pid).unwrap().text.len();
+                    v.editor.set_caret(TextPosition { paragraph_id: pid.clone(), offset: end }, false);
+                    v.edited(window, cx);
+                });
+                draw(&mut app, &window);
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    assert!(v.editor.delete_forward());
+                    v.edited(window, cx);
+                });
+                del_end.push(tot);
+                del_end_eng.push(eng);
+            }
+
+            // 7. Delete selection inside one paragraph (5 iterations)
+            let mut del_sel_in = Vec::new();
+            let mut del_sel_in_eng = Vec::new();
+            for pid in &page_b[0..5] {
+                window.update(|v, window, cx| {
+                    v.editor.select(
+                        TextPosition { paragraph_id: pid.clone(), offset: 5 },
+                        TextPosition { paragraph_id: pid.clone(), offset: 30 },
+                    );
+                    v.edited(window, cx);
+                });
+                draw(&mut app, &window);
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    assert!(v.editor.backspace());
+                    v.edited(window, cx);
+                });
+                del_sel_in.push(tot);
+                del_sel_in_eng.push(eng);
+            }
+
+            // 8. Delete selection across paragraphs (3 iterations)
+            let mut del_sel_cross = Vec::new();
+            let mut del_sel_cross_eng = Vec::new();
+            for pair in page_b[0..6].as_chunks::<2>().0 {
+                let (a, b) = (pair[0].clone(), pair[1].clone());
+                window.update(|v, window, cx| {
+                    v.editor.select(
+                        TextPosition { paragraph_id: a.clone(), offset: 10 },
+                        TextPosition { paragraph_id: b.clone(), offset: 15 },
+                    );
+                    v.edited(window, cx);
+                });
+                draw(&mut app, &window);
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    assert!(v.editor.backspace());
+                    v.edited(window, cx);
+                });
+                del_sel_cross.push(tot);
+                del_sel_cross_eng.push(eng);
+            }
+
+            // 9. Paste one line (5 iterations)
+            let mut paste_line = Vec::new();
+            let mut paste_line_eng = Vec::new();
+            for _ in 0..5 {
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    assert!(v.editor.paste("pasted single line "));
+                    v.edited(window, cx);
+                });
+                paste_line.push(tot);
+                paste_line_eng.push(eng);
+            }
+
+            // 10. Undo (covering paste, cross-para delete, in-para delete, joins, enters)
+            let mut undos = Vec::new();
+            let mut undos_eng = Vec::new();
+            for _ in 0..10 {
+                let (tot, eng) = measure(&mut app, &mut window, &mut |v, window, cx| {
+                    v.editor.undo();
+                    v.edited(window, cx);
+                });
+                undos.push(tot);
+                undos_eng.push(eng);
+            }
+
             let export_ms = window.read(|v, _| {
                 let t = Instant::now();
                 let bytes = v.editor.export().unwrap();
                 assert!(!bytes.is_empty());
                 ms(t.elapsed())
             });
-            println!(
-                "{label}, {pages} pages: typed character {}: engine {}, update {}, undo {}, export {export_ms:.1} ms",
-                summary(typed),
-                summary(engine),
-                summary(update),
-                summary(undos),
-            );
+
+            // 11. First key in untouched paragraphs of a Word-saved file carrying
+            // w:proofErr and w:lastRenderedPageBreak markers.
+            let word_bytes = editable_fixture(pages, true);
+            let mut wapp = test_app();
+            let mut wwin = open_view(&mut wapp, &word_bytes, viewport);
+            for _ in 0..300 {
+                draw(&mut wapp, &wwin);
+                if wwin.read(|v, _| v.sheet.slots.iter().all(|s| s.height.is_some())) {
+                    break;
+                }
+            }
+            assert!(wwin.read(|v, _| v.editor.can_mutate()));
+            let word_paras: Vec<String> = wwin.read(|v, _| {
+                let doc = v.editor.rich();
+                let body_paras: Vec<String> = doc
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Paragraph(id) => {
+                            let p = doc.paragraph(id)?;
+                            (p.style_id.is_none() && p.text.len() > 80 && p.runs.iter().all(|r| r.page_breaks.is_empty())).then(|| id.clone())
+                        }
+                        Block::Table(_) => None,
+                    })
+                    .collect();
+                let mid = body_paras.len() / 2;
+                body_paras[mid..mid + 6].to_vec()
+            });
+            wwin.update(|v, window, cx| {
+                v.editor.set_caret(TextPosition { paragraph_id: word_paras[0].clone(), offset: 5 }, false);
+                v.edited(window, cx);
+            });
+            draw(&mut wapp, &wwin);
+            draw(&mut wapp, &wwin);
+            let mut first_key = Vec::new();
+            let mut first_key_eng = Vec::new();
+            for pid in &word_paras {
+                wwin.update(|v, window, cx| {
+                    v.editor.set_caret(TextPosition { paragraph_id: pid.clone(), offset: 5 }, false);
+                    v.edited(window, cx);
+                });
+                draw(&mut wapp, &wwin);
+                let (tot, eng) = measure(&mut wapp, &mut wwin, &mut |v, window, cx| {
+                    v.replace_text_in_range(None, "x", window, cx);
+                });
+                first_key.push(tot);
+                first_key_eng.push(eng);
+            }
+
+            println!("=== {label}, {pages} pages ===");
+            println!("  typed char:          {} (engine: {})", summary(typed), summary(typed_eng));
+            println!("  plain backspace:     {} (engine: {})", summary(plain_bs), summary(plain_bs_eng));
+            println!("  enter mid-para:      {} (engine: {})", summary(enter_mid), summary(enter_mid_eng));
+            println!("  enter para-end:      {} (engine: {})", summary(enter_end), summary(enter_end_eng));
+            println!("  backspace para-start:{} (engine: {})", summary(bs_start), summary(bs_start_eng));
+            println!("  delete para-end:     {} (engine: {})", summary(del_end), summary(del_end_eng));
+            println!("  delete sel in-para:  {} (engine: {})", summary(del_sel_in), summary(del_sel_in_eng));
+            println!("  delete sel cross:    {} (engine: {})", summary(del_sel_cross), summary(del_sel_cross_eng));
+            println!("  paste one line:      {} (engine: {})", summary(paste_line), summary(paste_line_eng));
+            println!("  first key Word-file: {} (engine: {})", summary(first_key), summary(first_key_eng));
+            println!("  undo (mixed):        {} (engine: {})", summary(undos), summary(undos_eng));
+            println!("  export:              {export_ms:.1} ms");
         }
     }
 }

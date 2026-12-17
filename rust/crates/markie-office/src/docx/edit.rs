@@ -316,7 +316,7 @@ pub(crate) fn open_tag(source: &str, node: &XmlElement) -> String {
 /// Rebuilds a property container from its own raw children: changed Word
 /// properties replace in place, removed ones drop, new ones go before the
 /// first schema-later sibling. Unmodeled children keep their order verbatim.
-fn ordered_properties(state: &State, current: Option<&XmlElement>, changes: &[(&str, Option<String>)], order: &[&str]) -> String {
+fn ordered_properties(source: &str, current: Option<&XmlElement>, changes: &[(&str, Option<String>)], order: &[&str]) -> String {
     struct Item {
         key: Option<String>,
         xml: String,
@@ -329,7 +329,7 @@ fn ordered_properties(state: &State, current: Option<&XmlElement>, changes: &[(&
                 .iter()
                 .map(|n| Item {
                     key: any_word(n).then(|| n.local_name.clone()),
-                    xml: raw(state, n).to_string(),
+                    xml: source[n.start..n.end].to_string(),
                     rank: if any_word(n) { rank(&n.local_name) } else { -1 },
                 })
                 .collect()
@@ -356,17 +356,21 @@ fn ordered_properties(state: &State, current: Option<&XmlElement>, changes: &[(&
     items.into_iter().map(|i| i.xml).collect()
 }
 
-pub(crate) fn property_patch(state: &State, parent: &XmlElement, kind: &str, changes: &[(&str, Option<String>)], order: &[&str]) -> Result<Patch> {
+pub(crate) fn property_patch_source(source: &str, parent: &XmlElement, kind: &str, changes: &[(&str, Option<String>)], order: &[&str]) -> Result<Patch> {
     let current = word_child(Some(parent), kind);
-    let content = ordered_properties(state, current, changes, order);
+    let content = ordered_properties(source, current, changes, order);
     if let Some(c) = current {
-        return Ok(Patch::new(c.start, c.end, if content.is_empty() { String::new() } else { wrap(&state.source, c, &content) }));
+        return Ok(Patch::new(c.start, c.end, if content.is_empty() { String::new() } else { wrap(source, c, &content) }));
     }
     let created = if content.is_empty() { String::new() } else { element(&parent.namespace, kind, &[], Some(&content))? };
     if parent.self_closing() {
-        return Ok(Patch::keep(parent.start, parent.end, wrap(&state.source, parent, &created)));
+        return Ok(Patch::keep(parent.start, parent.end, wrap(source, parent, &created)));
     }
     Ok(Patch::new(parent.start_tag_end, parent.start_tag_end, created))
+}
+
+pub(crate) fn property_patch(state: &State, parent: &XmlElement, kind: &str, changes: &[(&str, Option<String>)], order: &[&str]) -> Result<Patch> {
+    property_patch_source(&state.source, parent, kind, changes, order)
 }
 
 fn number(value: f64, min: f64, max: f64, field: &str) -> Result<f64> {
@@ -386,7 +390,7 @@ fn xml_string(value: &str, field: &str, max: usize) -> Result<String> {
 
 pub(crate) const UNDERLINES: &[&str] = &["none", "single", "double", "dotted", "dash", "wave"];
 
-fn format_run(state: &State, run: &XmlElement, style: &RunFormat) -> Result<Patch> {
+pub(crate) fn format_run_patch(source: &str, run: &XmlElement, style: &RunFormat) -> Result<Patch> {
     let ns = &run.namespace;
     let mut changes: Vec<(&str, Option<String>)> = Vec::new();
     for (value, name) in [(style.bold, "b"), (style.italic, "i")] {
@@ -432,7 +436,11 @@ fn format_run(state: &State, run: &XmlElement, style: &RunFormat) -> Result<Patc
                 .transpose()?,
         ));
     }
-    property_patch(state, run, "rPr", &changes, R_ORDER)
+    property_patch_source(source, run, "rPr", &changes, R_ORDER)
+}
+
+fn format_run(state: &State, run: &XmlElement, style: &RunFormat) -> Result<Patch> {
+    format_run_patch(&state.source, run, style)
 }
 
 /// Ordered attribute map (JavaScript object insertion order).
@@ -450,7 +458,7 @@ impl Attrs {
     }
 }
 
-fn format_paragraph(state: &State, paragraph: &XmlElement, format: &ParagraphFormat) -> Result<Patch> {
+pub(crate) fn format_paragraph_patch(source: &str, paragraph: &XmlElement, format: &ParagraphFormat) -> Result<Patch> {
     let ns = &paragraph.namespace;
     let mut changes: Vec<(&str, Option<String>)> = Vec::new();
     if let Some(id) = &format.style_id {
@@ -507,7 +515,11 @@ fn format_paragraph(state: &State, paragraph: &XmlElement, format: &ParagraphFor
         let pairs: Vec<(&str, String)> = attrs.0.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         changes.push(("spacing", if pairs.is_empty() { None } else { Some(element(ns, "spacing", &pairs, None)?) }));
     }
-    property_patch(state, paragraph, "pPr", &changes, P_ORDER)
+    property_patch_source(source, paragraph, "pPr", &changes, P_ORDER)
+}
+
+fn format_paragraph(state: &State, paragraph: &XmlElement, format: &ParagraphFormat) -> Result<Patch> {
+    format_paragraph_patch(&state.source, paragraph, format)
 }
 
 pub(crate) fn docx_page_layout(root: &XmlElement) -> PageLayout {
@@ -591,7 +603,7 @@ fn page_layout(state: &State, root: &XmlElement, change: &PageLayoutChange) -> R
     )?;
     if let Some(s) = section {
         let changes = [("pgSz", Some(size)), ("pgMar", Some(margins))];
-        return Ok(Patch::new(s.start, s.end, wrap(&state.source, s, &ordered_properties(state, Some(s), &changes, SECTION_ORDER))));
+        return Ok(Patch::new(s.start, s.end, wrap(&state.source, s, &ordered_properties(&state.source, Some(s), &changes, SECTION_ORDER))));
     }
     Ok(Patch::new(body.end_tag_start, body.end_tag_start, element(ns, "sectPr", &[], Some(&format!("{size}{margins}")))?))
 }

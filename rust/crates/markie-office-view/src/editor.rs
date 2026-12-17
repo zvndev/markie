@@ -21,7 +21,7 @@ fn fresh_structure_generation() -> u64 {
     NEXT_STRUCTURE_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-use markie_office::docx::inspect_docx_bitmap;
+use markie_office::docx::{DocxRangeDelta, DocxRangePatch, InPlaceRangeOutcome, inspect_docx_bitmap};
 use markie_office::model::*;
 use markie_office::rich_document::{
     Capabilities, OfficeDocument, apply_rich_operations, export_rich_document, replace_rich_range, replace_rich_text,
@@ -30,24 +30,216 @@ use markie_office::rich_document::{
 
 use crate::text::{next_boundary, prev_boundary, snap_back};
 
-const UNDO_LIMIT: usize = 100;
-const TEXT_EDIT_LOG_LIMIT: usize = 64;
+const UNDO_LIMIT: usize = 500;
+const HISTORY_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+const EDIT_LOG_LIMIT: usize = 128;
+
+/// An incremental document change recorded by `WordEditor` so views can update
+/// touched blocks and caches without rebuilding the whole sheet.
+#[derive(Clone, Debug)]
+pub enum IncrementalEdit {
+    /// In-place run-text edit touching these live paragraph IDs.
+    Text(Vec<String>),
+    /// In-place structural DOCX splice replacing `old_count` paragraphs at
+    /// `first` with `new_count` paragraphs.
+    ParagraphSplice {
+        first: usize,
+        old_count: usize,
+        new_count: usize,
+        body_block_first: Option<usize>,
+        table_id: Option<String>,
+        removed_ids: Vec<String>,
+        inserted_ids: Vec<String>,
+        changed_neighbor_ids: Vec<String>,
+    },
+}
 
 /// Pictures larger than this are refused before decoding, as in Electron.
 pub const MAX_PICTURE_BYTES: usize = 8 * 1024 * 1024;
 
-enum HistoryState {
-    Snapshot(OfficeDocument),
-    /// An in-place DOCX run-text edit: `inverse` restores the prior run text
-    /// and `revision` restores `doc.revision`.
-    TextDelta { inverse: Vec<TextEdit>, revision: u64 },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteDirection {
+    Backward,
+    Forward,
 }
 
-struct HistoryEntry {
-    state: HistoryState,
-    anchor: TextPosition,
-    focus: TextPosition,
-    generation: u64,
+#[derive(Clone, Debug)]
+enum OpenGroup {
+    Closed,
+    Typing {
+        last_was_separator: bool,
+        expected_caret: TextPosition,
+    },
+    Deleting {
+        direction: DeleteDirection,
+        last_was_separator: bool,
+        expected_caret: TextPosition,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EditIntent {
+    Typing {
+        was_collapsed: bool,
+        first_is_word: bool,
+        last_was_separator: bool,
+    },
+    Deleting {
+        direction: DeleteDirection,
+        deleted_is_word: bool,
+    },
+    Standalone,
+}
+
+enum HistoryOp {
+    Snapshot(Box<OfficeDocument>),
+    /// An in-place DOCX run-text edit: `inverse` restores the prior run text,
+    /// `newly_invalidated` lists base paragraphs whose derived caches were
+    /// stripped on this edit, and `revision` restores `doc.revision`.
+    TextDelta {
+        inverse: Vec<TextEdit>,
+        newly_invalidated: Vec<usize>,
+        revision: u64,
+    },
+    /// An in-place structural DOCX range edit (split, join, selection delete,
+    /// multiline paste) and its compact reversible delta.
+    RangeDelta(Box<DocxRangeDelta>),
+}
+
+fn office_doc_approx_bytes(doc: &OfficeDocument) -> usize {
+    match doc {
+        OfficeDocument::Docx(d) => d.approx_bytes(),
+        OfficeDocument::Rtf(_) | OfficeDocument::Odt(_) => {
+            let mut bytes = std::mem::size_of::<OfficeDocument>()
+                + doc.text.len()
+                + doc.paragraphs.len() * std::mem::size_of::<Paragraph>();
+            for p in &doc.paragraphs {
+                bytes += p.id.len() + p.text.len() + p.runs.len() * std::mem::size_of::<Run>();
+                for r in &p.runs {
+                    bytes += r.id.len() + r.text.len();
+                }
+            }
+            bytes
+        }
+    }
+}
+
+impl HistoryOp {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            HistoryOp::Snapshot(doc) => std::mem::size_of::<Self>() + office_doc_approx_bytes(doc),
+            HistoryOp::TextDelta { inverse, newly_invalidated, .. } => {
+                std::mem::size_of::<Self>()
+                    + inverse.iter().map(|e| std::mem::size_of::<TextEdit>() + e.run_id.len() + e.text.len()).sum::<usize>()
+                    + newly_invalidated.len() * std::mem::size_of::<usize>()
+            }
+            HistoryOp::RangeDelta(delta) => std::mem::size_of::<Self>() + delta.approx_bytes(),
+        }
+    }
+}
+
+struct HistoryStep {
+    ops: Vec<HistoryOp>,
+    before_anchor: TextPosition,
+    before_focus: TextPosition,
+    after_anchor: TextPosition,
+    after_focus: TextPosition,
+    before_generation: u64,
+    after_generation: u64,
+    bytes: usize,
+}
+
+impl HistoryStep {
+    fn new(
+        op: HistoryOp,
+        before_anchor: TextPosition,
+        before_focus: TextPosition,
+        after_anchor: TextPosition,
+        after_focus: TextPosition,
+        before_generation: u64,
+        after_generation: u64,
+    ) -> Self {
+        let bytes = std::mem::size_of::<Self>() + op.approx_bytes();
+        Self {
+            ops: vec![op],
+            before_anchor,
+            before_focus,
+            after_anchor,
+            after_focus,
+            before_generation,
+            after_generation,
+            bytes,
+        }
+    }
+
+    fn recompute_bytes(&mut self) {
+        self.bytes = std::mem::size_of::<Self>() + self.ops.iter().map(HistoryOp::approx_bytes).sum::<usize>();
+    }
+
+    /// Append `op` into this compound step, compacting adjacent `TextDelta`s or
+    /// adjacent `Snapshot`s so typing a word stays O(1) in history memory.
+    /// Returns the change in `self.bytes`.
+    fn push_op(&mut self, op: HistoryOp, forward_text_edits: Option<&[TextEdit]>) -> isize {
+        let old_bytes = self.bytes;
+        match (self.ops.last_mut(), op) {
+            (
+                Some(HistoryOp::TextDelta { inverse: prev_inv, newly_invalidated: prev_inval, .. }),
+                HistoryOp::TextDelta { inverse, newly_invalidated, revision },
+            ) => {
+                // Keep a separate op in the rare case where the new edit returns a run
+                // to the exact pre-step text (e.g., selecting "ab" and retyping "ab"),
+                // so Undo still restores revision & derived-cache invalidation cleanly.
+                let restores_initial = forward_text_edits.is_some_and(|fwd| {
+                    prev_inv.iter().any(|prev_e| fwd.iter().any(|fe| fe.run_id == prev_e.run_id && fe.text == prev_e.text))
+                });
+                if restores_initial {
+                    self.ops.push(HistoryOp::TextDelta { inverse, newly_invalidated, revision });
+                } else {
+                    for edit in inverse {
+                        if !prev_inv.iter().any(|e| e.run_id == edit.run_id) {
+                            prev_inv.push(edit);
+                        }
+                    }
+                    for b in newly_invalidated {
+                        if !prev_inval.contains(&b) {
+                            prev_inval.push(b);
+                        }
+                    }
+                }
+            }
+            (Some(HistoryOp::Snapshot(_)), HistoryOp::Snapshot(_)) => {
+                // The earlier snapshot already captures the state before this step began.
+            }
+            (_, op) => {
+                self.ops.push(op);
+            }
+        }
+        self.recompute_bytes();
+        self.bytes as isize - old_bytes as isize
+    }
+}
+
+fn is_word_grapheme(grapheme: &str) -> bool {
+    grapheme.chars().any(char::is_alphanumeric)
+}
+
+fn first_grapheme(text: &str) -> &str {
+    if text.is_empty() { "" } else { &text[..next_boundary(text, 0)] }
+}
+
+fn last_grapheme(text: &str) -> &str {
+    if text.is_empty() { "" } else { &text[prev_boundary(text, text.len())..] }
+}
+
+fn typing_intent(text: &str, was_collapsed: bool) -> EditIntent {
+    if text.is_empty() || text.contains('\n') {
+        return EditIntent::Standalone;
+    }
+    EditIntent::Typing {
+        was_collapsed,
+        first_is_word: is_word_grapheme(first_grapheme(text)),
+        last_was_separator: !is_word_grapheme(last_grapheme(text)),
+    }
 }
 
 /// A value shared by every selected run, or a mix.
@@ -130,22 +322,29 @@ pub struct WordEditor {
     generation: u64,
     next_generation: u64,
     saved_generation: u64,
-    /// Monotonic counter bumped on structural changes (anything other than an
-    /// in-place DOCX run-text edit). Used to keep paragraph lookup and sheet
-    /// caches valid across ordinary typing.
+    /// Monotonic counter bumped on full-rebuild structural changes (formatting,
+    /// tables, pictures, breaks, or snapshot undo/redo). Unchanged across
+    /// in-place DOCX run-text edits and in-place paragraph splices.
     structure_generation: u64,
-    /// Monotonic counter for in-place run-text edits (including delta undo/redo).
+    /// Monotonic counter bumped on in-place paragraph splices (Enter,
+    /// Backspace/Delete joins, selection deletes, and their delta undo/redo).
+    splice_seq: u64,
+    /// Monotonic sequence number for all incremental edits (both run-text edits
+    /// and in-place paragraph splices, including delta undo/redo).
     text_seq: u64,
-    /// Recent `(text_seq, changed_paragraph_indices)` entries for incremental
-    /// view updates; cleared on structural changes.
-    text_edits: VecDeque<(u64, Vec<usize>)>,
+    /// Recent `(text_seq, IncrementalEdit)` entries for incremental view
+    /// updates; cleared on full structural rebuilds.
+    edit_log: VecDeque<(u64, IncrementalEdit)>,
     /// Lazily cached `(word_count, utf16_len)` of `doc.text`, updated in O(1)
-    /// across in-place run-text edits and invalidated on structural changes.
+    /// across in-place text and splice edits and invalidated on snapshots.
     stats: Cell<Option<(usize, usize)>>,
     pub anchor: TextPosition,
     pub focus: TextPosition,
-    undo: Vec<HistoryEntry>,
-    redo: Vec<HistoryEntry>,
+    undo: VecDeque<HistoryStep>,
+    redo: VecDeque<HistoryStep>,
+    open_group: OpenGroup,
+    history_bytes: usize,
+    history_memory_limit: usize,
     /// Review: edits inside a paragraph become tracked text changes.
     pub tracking: bool,
     pub review_author: String,
@@ -161,11 +360,11 @@ pub struct WordEditor {
     index: RefCell<ParagraphIndex>,
 }
 
-/// `paragraph_index`'s map and the document it was built from: the
-/// generation and where its paragraphs live.
+/// `paragraph_index`'s map and the `(structure_generation, splice_seq)` it was
+/// built or incrementally updated for.
 #[derive(Default)]
 struct ParagraphIndex {
-    key: Option<(u64, usize, usize)>,
+    key: Option<(u64, u64)>,
     map: HashMap<String, usize>,
 }
 
@@ -248,13 +447,17 @@ impl WordEditor {
             next_generation: 1,
             saved_generation: 0,
             structure_generation: fresh_structure_generation(),
+            splice_seq: 0,
             text_seq: 0,
-            text_edits: VecDeque::new(),
+            edit_log: VecDeque::new(),
             stats: Cell::new(None),
             anchor: start.clone(),
             focus: start,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
+            open_group: OpenGroup::Closed,
+            history_bytes: 0,
+            history_memory_limit: HISTORY_MEMORY_LIMIT,
             tracking: false,
             review_author: "You".into(),
             original_view: false,
@@ -282,21 +485,28 @@ impl WordEditor {
         self.generation
     }
 
-    /// Monotonic counter for structural changes (blocks, formatting, tables,
-    /// pictures, breaks, or snapshot undo/redo). Unchanged across in-place
-    /// run-text edits.
+    /// Monotonic counter for full-rebuild structural changes (formatting,
+    /// tables, pictures, breaks, or snapshot undo/redo). Unchanged across
+    /// in-place DOCX run-text edits and paragraph splices.
     pub fn structure_generation(&self) -> u64 {
         self.structure_generation
     }
 
-    /// Monotonic sequence number for in-place run-text edits.
+    /// Monotonic counter bumped on in-place paragraph splices (Enter,
+    /// Backspace/Delete joins, selection deletes, and their delta undo/redo).
+    pub fn splice_seq(&self) -> u64 {
+        self.splice_seq
+    }
+
+    /// Monotonic sequence number for incremental edits (both run-text edits and
+    /// paragraph splices).
     pub fn text_seq(&self) -> u64 {
         self.text_seq
     }
 
-    /// Paragraph indices changed by in-place run-text edits since `since_seq`,
-    /// or `None` if history wrapped or a structural edit intervened.
-    pub fn paragraphs_changed_since(&self, since_seq: u64) -> Option<Vec<usize>> {
+    /// Incremental edits applied since `since_seq`, in chronological order, or
+    /// `None` if history wrapped or a full structural rebuild intervened.
+    pub fn incremental_edits_since(&self, since_seq: u64) -> Option<Vec<IncrementalEdit>> {
         if since_seq == self.text_seq {
             return Some(Vec::new());
         }
@@ -304,20 +514,56 @@ impl WordEditor {
             return None;
         }
         let needed = (self.text_seq - since_seq) as usize;
-        if needed > self.text_edits.len() {
+        if needed > self.edit_log.len() {
             return None;
         }
-        let start = self.text_edits.len() - needed;
-        if self.text_edits.get(start).is_none_or(|(seq, _)| *seq != since_seq + 1) {
+        let start = self.edit_log.len() - needed;
+        if self.edit_log.get(start).is_none_or(|(seq, _)| *seq != since_seq + 1) {
             return None;
         }
+        Some(self.edit_log.iter().skip(start).map(|(_, edit)| edit.clone()).collect())
+    }
+
+    /// Paragraph indices changed by in-place run-text edits since `since_seq`,
+    /// or `None` if history wrapped, a structural edit intervened, or a
+    /// paragraph splice occurred since `since_seq`.
+    pub fn paragraphs_changed_since(&self, since_seq: u64) -> Option<Vec<usize>> {
+        let edits = self.incremental_edits_since(since_seq)?;
         let mut changed = Vec::new();
-        for (_, indices) in self.text_edits.iter().skip(start) {
-            changed.extend_from_slice(indices);
+        for edit in edits {
+            match edit {
+                IncrementalEdit::Text(ids) => {
+                    for id in ids {
+                        changed.push(self.paragraph_index(&id)?);
+                    }
+                }
+                IncrementalEdit::ParagraphSplice { .. } => return None,
+            }
         }
         changed.sort_unstable();
         changed.dedup();
         Some(changed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_bytes(&self) -> usize {
+        self.history_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_history_memory_limit(&mut self, bytes: usize) {
+        self.history_memory_limit = bytes;
+        self.enforce_history_limits();
     }
 
     pub fn rich(&self) -> &RichDocument {
@@ -339,6 +585,7 @@ impl WordEditor {
 
     pub fn mark_saved(&mut self) {
         self.saved_generation = self.generation;
+        self.close_undo_group();
     }
 
     /// The bytes to save. An untouched or reverted document is its original file.
@@ -362,12 +609,11 @@ impl WordEditor {
     // ----- selection ------------------------------------------------------
 
     pub fn paragraph_index(&self, id: &str) -> Option<usize> {
-        let paragraphs = &self.doc.paragraphs;
-        let key = (self.structure_generation, paragraphs.as_ptr() as usize, paragraphs.len());
+        let key = (self.structure_generation, self.splice_seq);
         let mut index = self.index.borrow_mut();
         if index.key != Some(key) {
             index.map.clear();
-            for (i, p) in paragraphs.iter().enumerate() {
+            for (i, p) in self.doc.paragraphs.iter().enumerate() {
                 // The first of two paragraphs with one id wins, as a search would find it.
                 index.map.entry(p.id.clone()).or_insert(i);
             }
@@ -457,6 +703,7 @@ impl WordEditor {
 
     /// Put the caret (and the anchor too, unless extending).
     pub fn set_caret(&mut self, position: TextPosition, extend: bool) {
+        self.close_undo_group();
         let position = self.clamp(&position);
         if !extend {
             self.anchor = position.clone();
@@ -465,11 +712,13 @@ impl WordEditor {
     }
 
     pub fn select(&mut self, anchor: TextPosition, focus: TextPosition) {
+        self.close_undo_group();
         self.anchor = self.clamp(&anchor);
         self.focus = self.clamp(&focus);
     }
 
     pub fn select_all(&mut self) {
+        self.close_undo_group();
         let (Some(first), Some(last)) = (self.doc.paragraphs.first(), self.doc.paragraphs.last()) else { return };
         let end = self.shown_text_str(last).len();
         self.anchor = TextPosition { paragraph_id: first.id.clone(), offset: 0 };
@@ -536,74 +785,234 @@ impl WordEditor {
 
     // ----- history ----------------------------------------------------------
 
-    fn perform(&mut self, next: OfficeDocument, after: Option<TextRange>) {
-        let prior = std::mem::replace(&mut self.doc, next);
-        self.undo.push(HistoryEntry {
-            state: HistoryState::Snapshot(prior),
-            anchor: self.anchor.clone(),
-            focus: self.focus.clone(),
-            generation: self.generation,
-        });
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.remove(0);
+    fn close_undo_group(&mut self) {
+        self.open_group = OpenGroup::Closed;
+    }
+
+    fn clear_redo(&mut self) {
+        while let Some(step) = self.redo.pop_back() {
+            self.history_bytes = self.history_bytes.saturating_sub(step.bytes);
         }
-        self.redo.clear();
+    }
+
+    fn enforce_history_limits(&mut self) {
+        while self.undo.len() > UNDO_LIMIT {
+            if let Some(evicted) = self.undo.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        while self.history_bytes > self.history_memory_limit && self.undo.len() > 1 {
+            if let Some(evicted) = self.undo.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+    }
+
+    fn should_join_group(&self, intent: EditIntent, pre_anchor: &TextPosition, pre_focus: &TextPosition) -> bool {
+        if self.undo.is_empty() {
+            return false;
+        }
+        match (&self.open_group, intent) {
+            (
+                OpenGroup::Typing { last_was_separator, expected_caret },
+                EditIntent::Typing { was_collapsed: true, first_is_word, .. },
+            ) => pre_anchor == expected_caret && pre_focus == expected_caret && !(*last_was_separator && first_is_word),
+            (
+                OpenGroup::Deleting { direction: prev_dir, last_was_separator, expected_caret },
+                EditIntent::Deleting { direction, deleted_is_word },
+            ) => {
+                pre_anchor == expected_caret
+                    && pre_focus == expected_caret
+                    && *prev_dir == direction
+                    && !(*last_was_separator && deleted_is_word)
+            }
+            _ => false,
+        }
+    }
+
+    fn push_history_op(
+        &mut self,
+        op: HistoryOp,
+        forward_text_edits: Option<&[TextEdit]>,
+        after: Option<TextRange>,
+        intent: EditIntent,
+    ) {
+        let pre_anchor = self.anchor.clone();
+        let pre_focus = self.focus.clone();
+        let pre_generation = self.generation;
+
+        self.clear_redo();
         self.generation = self.next_generation;
         self.next_generation += 1;
-        self.structure_generation = fresh_structure_generation();
-        self.text_edits.clear();
-        self.stats.set(None);
         if let Some(range) = after {
             self.anchor = range.anchor;
             self.focus = range.focus;
         }
         self.anchor = self.clamp(&self.anchor);
         self.focus = self.clamp(&self.focus);
+
+        if self.should_join_group(intent, &pre_anchor, &pre_focus) {
+            if let Some(step) = self.undo.back_mut() {
+                let delta = step.push_op(op, forward_text_edits);
+                self.history_bytes = (self.history_bytes as isize + delta).max(0) as usize;
+                step.after_anchor = self.anchor.clone();
+                step.after_focus = self.focus.clone();
+                step.after_generation = self.generation;
+            }
+        } else {
+            let step = HistoryStep::new(
+                op,
+                pre_anchor,
+                pre_focus,
+                self.anchor.clone(),
+                self.focus.clone(),
+                pre_generation,
+                self.generation,
+            );
+            self.history_bytes += step.bytes;
+            self.undo.push_back(step);
+        }
+
+        self.enforce_history_limits();
+        self.open_group = match intent {
+            EditIntent::Typing { last_was_separator, .. } if self.is_collapsed() => {
+                OpenGroup::Typing { last_was_separator, expected_caret: self.focus.clone() }
+            }
+            EditIntent::Deleting { direction, deleted_is_word } if self.is_collapsed() => OpenGroup::Deleting {
+                direction,
+                last_was_separator: !deleted_is_word,
+                expected_caret: self.focus.clone(),
+            },
+            _ => OpenGroup::Closed,
+        };
         self.error = None;
     }
 
-    fn record_text_patch(&mut self, changed_paragraphs: Vec<usize>, word_delta: isize, utf16_delta: isize) {
+    fn perform(&mut self, next: OfficeDocument, after: Option<TextRange>, intent: EditIntent) {
+        let prior = std::mem::replace(&mut self.doc, next);
+        self.structure_generation = fresh_structure_generation();
+        self.edit_log.clear();
+        self.stats.set(None);
+        self.index.borrow_mut().key = None;
+        self.push_history_op(HistoryOp::Snapshot(Box::new(prior)), None, after, intent);
+    }
+
+    fn record_text_patch(&mut self, changed_ids: Vec<String>, word_delta: isize, utf16_delta: isize) {
         self.text_seq += 1;
-        if self.text_edits.len() >= TEXT_EDIT_LOG_LIMIT {
-            self.text_edits.pop_front();
+        if self.edit_log.len() >= EDIT_LOG_LIMIT {
+            self.edit_log.pop_front();
         }
-        self.text_edits.push_back((self.text_seq, changed_paragraphs));
+        self.edit_log.push_back((self.text_seq, IncrementalEdit::Text(changed_ids)));
         if let Some((words, utf16)) = self.stats.get() {
             self.stats.set(Some(((words as isize + word_delta) as usize, (utf16 as isize + utf16_delta) as usize)));
         }
     }
 
-    fn apply_text_edits(&mut self, edits: &[TextEdit], after: Option<TextRange>) -> Result<(), String> {
-        let use_in_place =
-            matches!(&self.doc, OfficeDocument::Docx(d) if !d.edits_invalidate_derived(edits) && !d.edits_touch_literal_breaks(edits));
+    #[allow(clippy::too_many_arguments)]
+    fn record_range_patch(
+        &mut self,
+        first: usize,
+        old_count: usize,
+        new_count: usize,
+        body_block_first: Option<usize>,
+        table_id: Option<String>,
+        removed_ids: Vec<String>,
+        inserted_ids: Vec<String>,
+        changed_neighbors: Vec<usize>,
+        word_delta: isize,
+        utf16_delta: isize,
+    ) {
+        self.splice_seq += 1;
+        self.text_seq += 1;
+
+        {
+            let mut index = self.index.borrow_mut();
+            if index.key == Some((self.structure_generation, self.splice_seq - 1)) {
+                for id in &removed_ids {
+                    index.map.remove(id);
+                }
+                let delta = new_count as isize - old_count as isize;
+                if delta != 0 {
+                    let shift_from = first + old_count;
+                    for v in index.map.values_mut() {
+                        if *v >= shift_from {
+                            *v = (*v as isize + delta) as usize;
+                        }
+                    }
+                }
+                for (offset, id) in inserted_ids.iter().enumerate() {
+                    index.map.insert(id.clone(), first + offset);
+                }
+                if index.map.len() == self.doc.paragraphs.len() {
+                    index.key = Some((self.structure_generation, self.splice_seq));
+                } else {
+                    index.key = None;
+                }
+            } else {
+                index.key = None;
+            }
+        }
+
+        let changed_neighbor_ids: Vec<String> = changed_neighbors
+            .into_iter()
+            .filter_map(|idx| self.doc.paragraphs.get(idx).map(|p| p.id.clone()))
+            .collect();
+
+        if self.edit_log.len() >= EDIT_LOG_LIMIT {
+            self.edit_log.pop_front();
+        }
+        self.edit_log.push_back((
+            self.text_seq,
+            IncrementalEdit::ParagraphSplice {
+                first,
+                old_count,
+                new_count,
+                body_block_first,
+                table_id,
+                removed_ids,
+                inserted_ids,
+                changed_neighbor_ids,
+            },
+        ));
+        if let Some((words, utf16)) = self.stats.get() {
+            self.stats.set(Some(((words as isize + word_delta) as usize, (utf16 as isize + utf16_delta) as usize)));
+        }
+    }
+
+    fn apply_text_edits(&mut self, edits: &[TextEdit], after: Option<TextRange>, intent: EditIntent) -> Result<(), String> {
+        let use_in_place = matches!(&self.doc, OfficeDocument::Docx(d) if !d.edits_touch_literal_breaks(edits));
         if use_in_place {
             let OfficeDocument::Docx(docx) = &mut self.doc else { unreachable!() };
             if let Some(patch) = docx.replace_text_in_place(edits).map_err(message)? {
-                self.undo.push(HistoryEntry {
-                    state: HistoryState::TextDelta { inverse: patch.inverse, revision: patch.previous_revision },
-                    anchor: self.anchor.clone(),
-                    focus: self.focus.clone(),
-                    generation: self.generation,
-                });
-                if self.undo.len() > UNDO_LIMIT {
-                    self.undo.remove(0);
+                let changed_ids: Vec<String> = patch
+                    .changed_paragraphs
+                    .iter()
+                    .filter_map(|&idx| self.doc.paragraphs.get(idx).map(|p| p.id.clone()))
+                    .collect();
+                self.record_text_patch(changed_ids, patch.word_delta, patch.utf16_delta);
+                self.push_history_op(
+                    HistoryOp::TextDelta {
+                        inverse: patch.inverse,
+                        newly_invalidated: patch.newly_invalidated,
+                        revision: patch.previous_revision,
+                    },
+                    Some(edits),
+                    after,
+                    intent,
+                );
+            } else {
+                if let Some(range) = after {
+                    self.anchor = range.anchor;
+                    self.focus = range.focus;
                 }
-                self.redo.clear();
-                self.generation = self.next_generation;
-                self.next_generation += 1;
-                self.record_text_patch(patch.changed_paragraphs, patch.word_delta, patch.utf16_delta);
+                self.anchor = self.clamp(&self.anchor);
+                self.focus = self.clamp(&self.focus);
+                self.error = None;
             }
-            if let Some(range) = after {
-                self.anchor = range.anchor;
-                self.focus = range.focus;
-            }
-            self.anchor = self.clamp(&self.anchor);
-            self.focus = self.clamp(&self.focus);
-            self.error = None;
             return Ok(());
         }
         let next = replace_rich_text(&self.doc, edits).map_err(message)?;
-        self.perform(next, after);
+        self.perform(next, after, intent);
         Ok(())
     }
 
@@ -613,48 +1022,143 @@ impl WordEditor {
         self.error = Some(if reason.ends_with('.') { format!("{reason} The change was not applied.") } else { format!("{reason}. The change was not applied.") });
     }
 
+    fn apply_history_op(&mut self, op: HistoryOp) -> Result<HistoryOp, (Option<HistoryOp>, String)> {
+        match op {
+            HistoryOp::Snapshot(doc) => {
+                let prior = std::mem::replace(&mut self.doc, *doc);
+                self.structure_generation = fresh_structure_generation();
+                self.edit_log.clear();
+                self.stats.set(None);
+                self.index.borrow_mut().key = None;
+                Ok(HistoryOp::Snapshot(Box::new(prior)))
+            }
+            HistoryOp::TextDelta { inverse, newly_invalidated, revision } => {
+                let OfficeDocument::Docx(docx) = &mut self.doc else {
+                    return Err((
+                        Some(HistoryOp::TextDelta { inverse, newly_invalidated, revision }),
+                        "Document format mismatch.".into(),
+                    ));
+                };
+                match docx.restore_text_patch_in_place(&inverse, &newly_invalidated, revision) {
+                    Ok(Some(patch)) => {
+                        let changed_ids: Vec<String> = patch
+                            .changed_paragraphs
+                            .iter()
+                            .filter_map(|&idx| self.doc.paragraphs.get(idx).map(|p| p.id.clone()))
+                            .collect();
+                        self.record_text_patch(changed_ids, patch.word_delta, patch.utf16_delta);
+                        Ok(HistoryOp::TextDelta {
+                            inverse: patch.inverse,
+                            newly_invalidated: patch.newly_invalidated,
+                            revision: patch.previous_revision,
+                        })
+                    }
+                    Ok(None) => Ok(HistoryOp::TextDelta { inverse, newly_invalidated, revision: self.doc.revision }),
+                    Err(error) => Err((Some(HistoryOp::TextDelta { inverse, newly_invalidated, revision }), message(error))),
+                }
+            }
+            HistoryOp::RangeDelta(delta) => {
+                let OfficeDocument::Docx(docx) = &mut self.doc else {
+                    return Err((Some(HistoryOp::RangeDelta(delta)), "Document format mismatch.".into()));
+                };
+                match docx.restore_range_in_place(*delta) {
+                    Ok(DocxRangePatch {
+                        inverse,
+                        first,
+                        old_count,
+                        new_count,
+                        body_block_first,
+                        table_id,
+                        removed_ids,
+                        inserted_ids,
+                        changed_neighbors,
+                        word_delta,
+                        utf16_delta,
+                        ..
+                    }) => {
+                        self.record_range_patch(
+                            first,
+                            old_count,
+                            new_count,
+                            body_block_first,
+                            table_id,
+                            removed_ids,
+                            inserted_ids,
+                            changed_neighbors,
+                            word_delta,
+                            utf16_delta,
+                        );
+                        Ok(HistoryOp::RangeDelta(Box::new(inverse)))
+                    }
+                    Err(error) => Err((None, message(error))),
+                }
+            }
+        }
+    }
+
     fn restore(&mut self, from_undo: bool) {
         if !self.can_mutate() {
             return;
         }
-        let Some(entry) = (if from_undo { self.undo.pop() } else { self.redo.pop() }) else { return };
-        let current_state = match entry.state {
-            HistoryState::Snapshot(doc) => {
-                let prior = std::mem::replace(&mut self.doc, doc);
-                self.structure_generation = fresh_structure_generation();
-                self.text_edits.clear();
-                self.stats.set(None);
-                HistoryState::Snapshot(prior)
-            }
-            HistoryState::TextDelta { inverse, revision } => {
-                let OfficeDocument::Docx(docx) = &mut self.doc else { return };
-                match docx.restore_text_in_place(&inverse, revision) {
-                    Ok(Some(patch)) => {
-                        self.record_text_patch(patch.changed_paragraphs, patch.word_delta, patch.utf16_delta);
-                        HistoryState::TextDelta { inverse: patch.inverse, revision: patch.previous_revision }
-                    }
-                    Ok(None) => HistoryState::TextDelta { inverse, revision: self.doc.revision },
-                    Err(error) => {
-                        // Keep the step, so it is not lost without a word,
-                        // and say why it did not apply.
-                        let kept = HistoryEntry { state: HistoryState::TextDelta { inverse, revision }, ..entry };
-                        if from_undo { self.undo.push(kept) } else { self.redo.push(kept) }
-                        self.error = Some(format!("{} could not be applied: {}", if from_undo { "Undo" } else { "Redo" }, message(error)));
-                        return;
-                    }
+        self.close_undo_group();
+        let Some(mut step) = (if from_undo { self.undo.pop_back() } else { self.redo.pop_back() }) else { return };
+        self.history_bytes = self.history_bytes.saturating_sub(step.bytes);
+
+        let mut reversed_ops: Vec<HistoryOp> = Vec::with_capacity(step.ops.len());
+        let mut failed: Option<(Option<HistoryOp>, String)> = None;
+        while let Some(op) = step.ops.pop() {
+            match self.apply_history_op(op) {
+                Ok(inv) => reversed_ops.push(inv),
+                Err((kept, reason)) => {
+                    failed = Some((kept, reason));
+                    break;
                 }
             }
+        }
+
+        if let Some((kept, reason)) = failed {
+            if let Some(op) = kept {
+                step.ops.push(op);
+            }
+            while let Some(inv) = reversed_ops.pop() {
+                if let Ok(restored) = self.apply_history_op(inv) {
+                    step.ops.push(restored);
+                }
+            }
+            step.recompute_bytes();
+            self.history_bytes += step.bytes;
+            if from_undo {
+                self.undo.push_back(step);
+            } else {
+                self.redo.push_back(step);
+            }
+            self.error = Some(format!("{} could not be applied: {reason}", if from_undo { "Undo" } else { "Redo" }));
+            return;
+        }
+
+        let mut opposite = HistoryStep {
+            ops: reversed_ops,
+            before_anchor: step.before_anchor.clone(),
+            before_focus: step.before_focus.clone(),
+            after_anchor: step.after_anchor.clone(),
+            after_focus: step.after_focus.clone(),
+            before_generation: step.before_generation,
+            after_generation: step.after_generation,
+            bytes: 0,
         };
-        let current = HistoryEntry {
-            state: current_state,
-            anchor: self.anchor.clone(),
-            focus: self.focus.clone(),
-            generation: self.generation,
-        };
-        if from_undo { self.redo.push(current) } else { self.undo.push(current) }
-        self.generation = entry.generation;
-        self.anchor = self.clamp(&entry.anchor);
-        self.focus = self.clamp(&entry.focus);
+        opposite.recompute_bytes();
+        self.history_bytes += opposite.bytes;
+        if from_undo {
+            self.redo.push_back(opposite);
+            self.generation = step.before_generation;
+            self.anchor = self.clamp(&step.before_anchor);
+            self.focus = self.clamp(&step.before_focus);
+        } else {
+            self.undo.push_back(opposite);
+            self.generation = step.after_generation;
+            self.anchor = self.clamp(&step.after_anchor);
+            self.focus = self.clamp(&step.after_focus);
+        }
         self.error = None;
     }
 
@@ -666,7 +1170,7 @@ impl WordEditor {
         self.restore(false);
     }
 
-    /// Run engine operations as one undo step.
+    /// Run engine operations as one standalone undo step.
     pub fn apply(&mut self, operations: Vec<Operation>) -> bool {
         self.apply_then(operations, None)
     }
@@ -677,7 +1181,7 @@ impl WordEditor {
         }
         match apply_rich_operations(&self.doc, &operations) {
             Ok(next) => {
-                self.perform(next, after);
+                self.perform(next, after, EditIntent::Standalone);
                 true
             }
             Err(error) => {
@@ -751,40 +1255,58 @@ impl WordEditor {
             }
         }
         if !edits.is_empty() {
-            self.apply_text_edits(&edits, None)?;
+            self.apply_text_edits(&edits, None, EditIntent::Standalone)?;
         }
         Ok(count)
     }
 
-    /// Replace the selection with `text` (typing, paste, IME commit, Enter).
+    /// Replace the selection with `text` (typing).
     pub fn replace_selection(&mut self, text: &str) -> bool {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let intent = typing_intent(&normalized, self.is_collapsed());
+        self.replace_selection_with_intent(&normalized, intent)
+    }
+
+    fn replace_selection_with_intent(&mut self, text: &str, intent: EditIntent) -> bool {
         let (start, end) = self.ordered();
-        self.replace_range(start, end, text)
+        self.replace_range_with_intent(start, end, text, intent)
+    }
+
+    /// Commit an IME composition over `start..end` as one standalone undo step.
+    pub fn commit_composition(&mut self, start: TextPosition, end: TextPosition, text: &str) -> bool {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.replace_range_with_intent(start, end, &normalized, EditIntent::Standalone)
     }
 
     pub fn replace_range(&mut self, start: TextPosition, end: TextPosition, text: &str) -> bool {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let at_caret = start == end && self.is_collapsed() && start == self.focus;
+        let intent = typing_intent(&normalized, at_caret);
+        self.replace_range_with_intent(start, end, &normalized, intent)
+    }
+
+    fn replace_range_with_intent(&mut self, start: TextPosition, end: TextPosition, text: &str, intent: EditIntent) -> bool {
         if !self.can_mutate() {
             return false;
         }
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if start.paragraph_id == end.paragraph_id && !text.contains('\n') {
-            return self.replace_in_paragraph(&start.paragraph_id, start.offset, end.offset, &text);
+            return self.replace_in_paragraph(&start.paragraph_id, start.offset, end.offset, text, intent);
         }
         if self.tracking {
             self.reject("Turn off paragraph text tracking before structural or cross-paragraph editing.");
             return false;
         }
         if self.is_docx() {
-            return self.replace_structural(start, end, &text);
+            return self.replace_structural(start, end, text, intent);
         }
         if start.paragraph_id != end.paragraph_id {
             self.reject("Editing across paragraphs is supported for Word documents only.");
             return false;
         }
-        self.paste_paragraphs(&start.paragraph_id, start.offset, end.offset, &text)
+        self.paste_paragraphs(&start.paragraph_id, start.offset, end.offset, text)
     }
 
-    fn replace_in_paragraph(&mut self, paragraph_id: &str, start: usize, end: usize, text: &str) -> bool {
+    fn replace_in_paragraph(&mut self, paragraph_id: &str, start: usize, end: usize, text: &str, intent: EditIntent) -> bool {
         let caret = |offset: usize| {
             let p = TextPosition { paragraph_id: paragraph_id.to_string(), offset };
             TextRange { anchor: p.clone(), focus: p }
@@ -834,7 +1356,7 @@ impl WordEditor {
                 self.select(range.anchor, range.focus);
                 true
             }
-            Ok((edits, after)) => match self.apply_text_edits(&edits, Some(caret(after))) {
+            Ok((edits, after)) => match self.apply_text_edits(&edits, Some(caret(after)), intent) {
                 Ok(()) => true,
                 Err(reason) => {
                     self.reject(reason);
@@ -847,6 +1369,7 @@ impl WordEditor {
                 TextPosition { paragraph_id: paragraph_id.into(), offset: start },
                 TextPosition { paragraph_id: paragraph_id.into(), offset: end },
                 text,
+                intent,
             ),
             Err(reason) => {
                 self.reject(reason);
@@ -855,15 +1378,59 @@ impl WordEditor {
         }
     }
 
-    fn replace_structural(&mut self, start: TextPosition, end: TextPosition, text: &str) -> bool {
+    fn replace_structural(&mut self, start: TextPosition, end: TextPosition, text: &str, intent: EditIntent) -> bool {
         let range = TextRange { anchor: start, focus: end };
+        if let OfficeDocument::Docx(docx) = &mut self.doc {
+            match docx.replace_range_in_place(&range, text) {
+                Ok(InPlaceRangeOutcome::NoOp(selection)) => {
+                    self.select(selection.anchor, selection.focus);
+                    self.error = None;
+                    return true;
+                }
+                Ok(InPlaceRangeOutcome::Applied(patch)) => {
+                    let DocxRangePatch {
+                        inverse,
+                        selection,
+                        first,
+                        old_count,
+                        new_count,
+                        body_block_first,
+                        table_id,
+                        removed_ids,
+                        inserted_ids,
+                        changed_neighbors,
+                        word_delta,
+                        utf16_delta,
+                    } = *patch;
+                    self.record_range_patch(
+                        first,
+                        old_count,
+                        new_count,
+                        body_block_first,
+                        table_id,
+                        removed_ids,
+                        inserted_ids,
+                        changed_neighbors,
+                        word_delta,
+                        utf16_delta,
+                    );
+                    self.push_history_op(HistoryOp::RangeDelta(Box::new(inverse)), None, Some(selection), intent);
+                    return true;
+                }
+                Ok(InPlaceRangeOutcome::Fallback) => {}
+                Err(error) => {
+                    self.reject(error.message);
+                    return false;
+                }
+            }
+        }
         match replace_rich_range(&self.doc, &range, text) {
             Ok((next, selection)) => {
                 if next.revision == self.doc.revision {
                     self.select(selection.anchor, selection.focus);
                     self.error = None;
                 } else {
-                    self.perform(next, Some(selection));
+                    self.perform(next, Some(selection), intent);
                 }
                 true
             }
@@ -928,7 +1495,7 @@ impl WordEditor {
         match result {
             Ok((next, after)) => {
                 let caret = TextPosition { paragraph_id: after, offset: lines.last().map_or(0, |l| l.len()) };
-                self.perform(next, Some(TextRange { anchor: caret.clone(), focus: caret }));
+                self.perform(next, Some(TextRange { anchor: caret.clone(), focus: caret }), EditIntent::Standalone);
                 true
             }
             Err(error) => {
@@ -941,7 +1508,7 @@ impl WordEditor {
     /// Backspace: the selection, else one grapheme back, else a join (Word).
     pub fn backspace(&mut self) -> bool {
         if !self.is_collapsed() {
-            return self.replace_selection("");
+            return self.replace_selection_with_intent("", EditIntent::Standalone);
         }
         let focus = self.focus.clone();
         if focus.offset == 0 {
@@ -951,17 +1518,29 @@ impl WordEditor {
             }
             let prev = &self.doc.paragraphs[index - 1];
             let start = TextPosition { paragraph_id: prev.id.clone(), offset: prev.text.len() };
-            return self.replace_range(start, focus, "");
+            return self.replace_range_with_intent(
+                start,
+                focus,
+                "",
+                EditIntent::Deleting { direction: DeleteDirection::Backward, deleted_is_word: false },
+            );
         }
         let text = self.shown_text(&focus.paragraph_id);
-        let start = TextPosition { paragraph_id: focus.paragraph_id.clone(), offset: prev_boundary(&text, focus.offset) };
-        self.replace_range(start, focus, "")
+        let prev = prev_boundary(&text, focus.offset);
+        let deleted_is_word = is_word_grapheme(&text[prev..focus.offset]);
+        let start = TextPosition { paragraph_id: focus.paragraph_id.clone(), offset: prev };
+        self.replace_range_with_intent(
+            start,
+            focus,
+            "",
+            EditIntent::Deleting { direction: DeleteDirection::Backward, deleted_is_word },
+        )
     }
 
     /// Forward Delete: the selection, else one grapheme on, else a join (Word).
     pub fn delete_forward(&mut self) -> bool {
         if !self.is_collapsed() {
-            return self.replace_selection("");
+            return self.replace_selection_with_intent("", EditIntent::Standalone);
         }
         let focus = self.focus.clone();
         let text = self.shown_text(&focus.paragraph_id);
@@ -972,15 +1551,27 @@ impl WordEditor {
                 return false;
             }
             let end = TextPosition { paragraph_id: next.id.clone(), offset: 0 };
-            return self.replace_range(focus, end, "");
+            return self.replace_range_with_intent(
+                focus,
+                end,
+                "",
+                EditIntent::Deleting { direction: DeleteDirection::Forward, deleted_is_word: false },
+            );
         }
-        let end = TextPosition { paragraph_id: focus.paragraph_id.clone(), offset: next_boundary(&text, focus.offset) };
-        self.replace_range(focus, end, "")
+        let next = next_boundary(&text, focus.offset);
+        let deleted_is_word = is_word_grapheme(&text[focus.offset..next]);
+        let end = TextPosition { paragraph_id: focus.paragraph_id.clone(), offset: next };
+        self.replace_range_with_intent(
+            focus,
+            end,
+            "",
+            EditIntent::Deleting { direction: DeleteDirection::Forward, deleted_is_word },
+        )
     }
 
-    /// Enter splits the paragraph at the caret.
+    /// Enter splits the paragraph at the caret as its own undo step.
     pub fn split(&mut self) -> bool {
-        self.replace_selection("\n")
+        self.replace_selection_with_intent("\n", EditIntent::Standalone)
     }
 
     // ----- clipboard ------------------------------------------------------
@@ -1000,7 +1591,7 @@ impl WordEditor {
 
     pub fn cut(&mut self) -> Option<String> {
         let text = self.copy_text()?;
-        if self.replace_selection("") { Some(text) } else { None }
+        if self.replace_selection_with_intent("", EditIntent::Standalone) { Some(text) } else { None }
     }
 
     pub fn paste(&mut self, text: &str) -> bool {
@@ -1008,7 +1599,7 @@ impl WordEditor {
         if text.is_empty() {
             return false;
         }
-        self.replace_selection(&text)
+        self.replace_selection_with_intent(&text, EditIntent::Standalone)
     }
 
     // ----- formatting -----------------------------------------------------
@@ -1228,6 +1819,10 @@ impl WordEditor {
         }
         if let Some(inserted) = self.doc.paragraphs.iter().find(|p| !before.contains(&p.id)).map(|p| p.id.clone()) {
             self.set_caret(TextPosition { paragraph_id: inserted, offset: 0 }, false);
+            if let Some(step) = self.undo.back_mut() {
+                step.after_anchor = self.anchor.clone();
+                step.after_focus = self.focus.clone();
+            }
         }
         true
     }
@@ -1291,6 +1886,10 @@ impl WordEditor {
         }
         let focus = self.clamp(&self.focus);
         self.set_caret(focus, false);
+        if let Some(step) = self.undo.back_mut() {
+            step.after_anchor = self.anchor.clone();
+            step.after_focus = self.focus.clone();
+        }
         true
     }
 
@@ -1365,6 +1964,7 @@ impl WordEditor {
 
     pub fn set_tracking(&mut self, on: bool) {
         if self.can_mutate() && self.capabilities().review {
+            self.close_undo_group();
             self.tracking = on;
         }
     }
@@ -1373,6 +1973,7 @@ impl WordEditor {
         if on && self.doc.original_text.is_none() {
             return;
         }
+        self.close_undo_group();
         self.original_view = on;
         self.anchor = self.clamp(&self.anchor);
         self.focus = self.clamp(&self.focus);

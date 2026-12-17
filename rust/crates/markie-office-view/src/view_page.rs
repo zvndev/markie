@@ -200,8 +200,8 @@ pub(super) struct PageState {
     pub dirty: bool,
     /// The zoom the plan was made at.
     pub zoom: f32,
-    /// The structural document version and zoom the papers were read at.
-    pub papers_for: Option<(u64, usize, u32)>,
+    /// The structural document version, splice sequence, and zoom the papers were read at.
+    pub papers_for: Option<(u64, u64, u32)>,
     /// Where last frame drew each slice, as it was laid out.
     pub seen: Rc<RefCell<Seen>>,
 }

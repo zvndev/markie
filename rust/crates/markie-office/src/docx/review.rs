@@ -809,10 +809,7 @@ pub(crate) fn format_docx_text_range(state: &State, paragraph_id: &str, start: u
         let suffix = if b < text_node.text.len() { fragment(&text_node.text[b..])? } else { String::new() };
         let selected_offset = current.start + prefix.len();
         let mut split = patch_docx_source(&next, vec![Patch::keep(current.start, current.end, format!("{prefix}{middle}{suffix}"))])?;
-        if !split.identities.contains_key(&selected_offset) {
-            let fresh = split.fresh("r~");
-            split.identities.insert(selected_offset, fresh);
-        }
+        split.ensure_identity(selected_offset, "r~");
         let selected_id = split.identities[&selected_offset].clone();
         next = apply_docx_xml_operation(&split, &Operation::FormatRun { run_id: selected_id, style: style.clone() })?;
     }

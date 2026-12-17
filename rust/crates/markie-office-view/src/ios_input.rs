@@ -18,6 +18,10 @@ pub(super) struct WordMap {
     /// What it was built from: the editor's generation, the paragraphs'
     /// address, the Original view, and the marked text.
     pub key: Option<MapKey>,
+    /// The `WordEditor::structure_generation` and `text_seq` this map reflects,
+    /// so in-place typing only re-measures the touched paragraphs.
+    pub structure_generation: u64,
+    pub text_seq: u64,
     pub ids: Vec<String>,
     pub starts: Vec<usize>,
     pub lens: Vec<usize>,
@@ -29,8 +33,8 @@ pub(super) type MapKey = (u64, usize, bool, Option<(String, usize, usize, String
 impl WordMap {
     /// Lays out paragraphs given in order as (id, UTF-16 length of their
     /// display text).
-    pub fn build(key: MapKey, paragraphs: impl IntoIterator<Item = (String, usize)>) -> WordMap {
-        let mut map = WordMap { key: Some(key), ..WordMap::default() };
+    pub fn build(key: MapKey, structure_generation: u64, text_seq: u64, paragraphs: impl IntoIterator<Item = (String, usize)>) -> WordMap {
+        let mut map = WordMap { key: Some(key), structure_generation, text_seq, ..WordMap::default() };
         let mut start = 0;
         for (i, (id, len)) in paragraphs.into_iter().enumerate() {
             if i > 0 {
@@ -43,6 +47,32 @@ impl WordMap {
             start += len;
         }
         map
+    }
+
+    /// Incrementally update the UTF-16 lengths of touched paragraphs and shift
+    /// following paragraph starts without rebuilding `ids` or `index`.
+    pub fn update_lengths(&mut self, key: MapKey, text_seq: u64, updates: &[(usize, usize)]) -> bool {
+        let mut min_idx: Option<usize> = None;
+        for &(idx, new_len) in updates {
+            if idx >= self.lens.len() {
+                return false;
+            }
+            if self.lens[idx] != new_len {
+                self.lens[idx] = new_len;
+                min_idx = Some(min_idx.map_or(idx, |m| m.min(idx)));
+            }
+        }
+        if let Some(first) = min_idx {
+            let mut start = self.starts[first] + self.lens[first];
+            for i in (first + 1)..self.starts.len() {
+                start += 1;
+                self.starts[i] = start;
+                start += self.lens[i];
+            }
+        }
+        self.key = Some(key);
+        self.text_seq = text_seq;
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -88,14 +118,59 @@ mod imp {
     use markie_office::model::TextPosition;
 
     impl WordView {
+        fn display_utf16_len(&self, paragraph: &markie_office::model::Paragraph) -> usize {
+            let shown = self.editor.shown_text_str(paragraph);
+            match &self.composition {
+                Some(c) if c.paragraph_id == paragraph.id && c.end <= shown.len() => {
+                    text::utf16_len(&shown[..c.start]) + text::utf16_len(&c.text) + text::utf16_len(&shown[c.end..])
+                }
+                _ => text::utf16_len(shown),
+            }
+        }
+
         /// The joined text's map for the document as it is now.
         pub(in crate::view) fn ios_map(&self) -> std::cell::Ref<'_, WordMap> {
             let doc = self.editor.doc();
             let composition = self.composition.as_ref().map(|c| (c.paragraph_id.clone(), c.start, c.end, c.text.clone()));
             let key = (self.editor.generation(), doc.paragraphs.as_ptr() as usize, self.editor.original_view, composition);
-            if self.ios_doc.borrow().key.as_ref() != Some(&key) {
-                let paragraphs: Vec<_> = doc.paragraphs.iter().map(|p| (p.id.clone(), text::utf16_len(&self.display_text(p)))).collect();
-                *self.ios_doc.borrow_mut() = WordMap::build(key, paragraphs);
+            let structure_gen = self.editor.structure_generation();
+            let text_seq = self.editor.text_seq();
+            let needs_update = {
+                let map = self.ios_doc.borrow();
+                map.key.as_ref() != Some(&key) || map.structure_generation != structure_gen
+            };
+            if needs_update {
+                let mut map = self.ios_doc.borrow_mut();
+                let updated = if let Some(old_key) = map.key.clone()
+                    && old_key.2 == key.2
+                    && map.structure_generation == structure_gen
+                    && map.ids.len() == doc.paragraphs.len()
+                    && let Some(mut changed) = self.editor.paragraphs_changed_since(map.text_seq)
+                {
+                    if let Some((pid, ..)) = &old_key.3
+                        && let Some(&idx) = map.index.get(pid)
+                    {
+                        changed.push(idx);
+                    }
+                    if let Some((pid, ..)) = &key.3
+                        && let Some(&idx) = map.index.get(pid)
+                    {
+                        changed.push(idx);
+                    }
+                    changed.sort_unstable();
+                    changed.dedup();
+                    let updates: Vec<(usize, usize)> = changed
+                        .into_iter()
+                        .filter_map(|i| doc.paragraphs.get(i).map(|p| (i, self.display_utf16_len(p))))
+                        .collect();
+                    map.update_lengths(key.clone(), text_seq, &updates)
+                } else {
+                    false
+                };
+                if !updated {
+                    let paragraphs = doc.paragraphs.iter().map(|p| (p.id.clone(), self.display_utf16_len(p)));
+                    *map = WordMap::build(key, structure_gen, text_seq, paragraphs);
+                }
             }
             self.ios_doc.borrow()
         }
@@ -224,7 +299,7 @@ mod tests {
     use super::*;
 
     fn map() -> WordMap {
-        WordMap::build((0, 0, false, None), [("a".to_string(), 5), ("b".to_string(), 0), ("c".to_string(), 3)])
+        WordMap::build((0, 0, false, None), 1, 0, [("a".to_string(), 5), ("b".to_string(), 0), ("c".to_string(), 3)])
     }
 
     #[test]
@@ -244,5 +319,26 @@ mod tests {
         assert_eq!(m.pieces(3..8), vec![(0, 3..5, true), (1, 0..0, true), (2, 0..1, false)]);
         assert_eq!(m.pieces(0..5), vec![(0, 0..5, false)]);
         assert_eq!(m.pieces(10..10), vec![(2, 3..3, false)]);
+    }
+
+    #[test]
+    fn incremental_length_updates_match_full_rebuild() {
+        let mut m = map();
+        assert!(m.update_lengths((1, 0, false, None), 1, &[(0, 8)]));
+        assert_eq!(
+            m,
+            WordMap::build((1, 0, false, None), 1, 1, [("a".to_string(), 8), ("b".to_string(), 0), ("c".to_string(), 3)])
+        );
+        assert!(m.update_lengths((2, 0, false, None), 2, &[(2, 1), (1, 4)]));
+        assert_eq!(
+            m,
+            WordMap::build((2, 0, false, None), 1, 2, [("a".to_string(), 8), ("b".to_string(), 4), ("c".to_string(), 1)])
+        );
+        assert!(m.update_lengths((3, 0, false, None), 3, &[(0, 0), (1, 0), (2, 0)]));
+        assert_eq!(
+            m,
+            WordMap::build((3, 0, false, None), 1, 3, [("a".to_string(), 0), ("b".to_string(), 0), ("c".to_string(), 0)])
+        );
+        assert!(!m.update_lengths((4, 0, false, None), 4, &[(99, 1)]));
     }
 }

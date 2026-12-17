@@ -87,15 +87,20 @@ fn undo_back_to_the_start_saves_the_original_bytes_again() {
     let mut editor = WordEditor::new(open_rich_document(Format::Docx, &original).unwrap());
     caret(&mut editor, 0, 5);
     editor.replace_selection("!");
-    editor.replace_selection("?");
+    editor.replace_selection(" ");
+    editor.replace_selection("a");
     editor.undo();
+    assert_eq!(texts(editor.rich()), ["Hello! "]);
     editor.undo();
     assert!(!editor.is_dirty());
     assert_eq!(editor.export().unwrap(), original);
     editor.redo();
-    assert_eq!(texts(editor.rich()), ["Hello!"]);
+    assert_eq!(texts(editor.rich()), ["Hello! "]);
     assert!(editor.is_dirty());
-    assert_eq!(editor.focus.offset, 6);
+    assert_eq!(editor.focus.offset, 7);
+    editor.redo();
+    assert_eq!(texts(editor.rich()), ["Hello! a"]);
+    assert_eq!(editor.focus.offset, 8);
 }
 
 #[test]
@@ -534,24 +539,29 @@ fn incremental_typing_undo_redo_and_mixed_structural_history_round_trip() {
     assert!(editor.replace_selection(" edited"));
     assert_stats(&editor);
 
-    // Structural split (Enter) then more typing.
+    // Structural split (Enter) then more typing; Enter uses the incremental
+    // structural fast path without bumping `structure_generation`.
     caret(&mut editor, 0, 5);
+    let sg_before_split = editor.structure_generation();
     assert!(editor.split());
+    assert_eq!(editor.structure_generation(), sg_before_split);
     assert!(editor.replace_selection("inserted "));
+    assert_eq!(editor.structure_generation(), sg_before_split);
     assert_stats(&editor);
 
     let final_texts = texts(editor.rich());
     let final_saved = editor.export().unwrap();
     assert_eq!(texts(&open_rich_document(Format::Docx, &final_saved).unwrap()), final_texts);
 
-    // Undo every step back to the original document.
+    // Undo every step back to the original document:
+    // " ", "new 🚀" (word + trailing space/emoji), bold, " edited", Enter, "inserted " = 6 steps.
     let mut steps = 0;
     while editor.can_undo() {
         editor.undo();
         assert_stats(&editor);
         steps += 1;
     }
-    assert_eq!(steps, 7);
+    assert_eq!(steps, 6);
     assert!(!editor.is_dirty());
     assert_eq!(editor.export().unwrap(), original, "undoing mixed delta + snapshot history restores exact original bytes");
 
@@ -570,22 +580,27 @@ fn incremental_typing_undo_redo_and_mixed_structural_history_round_trip() {
 fn undo_limit_with_incremental_deltas_stays_consistent() {
     let mut editor = word("start ");
     caret(&mut editor, 0, 6);
-    for i in 0..110usize {
-        let ch = ((b'a' + (i % 26) as u8) as char).to_string();
-        assert!(editor.replace_selection(&ch));
+    for i in 0..550usize {
+        let word = format!("w{i} ");
+        for ch in word.chars() {
+            assert!(editor.replace_selection(&ch.to_string()));
+        }
     }
     let full = editor.rich().paragraphs[0].text.clone();
-    assert_eq!(full.len(), 6 + 110);
+    assert_eq!(editor.undo_len(), 500);
 
     let mut undone = 0;
     while editor.can_undo() {
         editor.undo();
         undone += 1;
     }
-    assert_eq!(undone, 100);
-    assert_eq!(editor.rich().paragraphs[0].text.len(), 6 + 10);
+    assert_eq!(undone, 500);
+    let expected_prefix: String = std::iter::once("start ".to_string())
+        .chain((0..50usize).map(|i| format!("w{i} ")))
+        .collect();
+    assert_eq!(editor.rich().paragraphs[0].text, expected_prefix);
 
-    for _ in 0..100 {
+    for _ in 0..500 {
         editor.redo();
     }
     assert_eq!(editor.rich().paragraphs[0].text, full);
@@ -693,4 +708,450 @@ fn docx_body(body: &str) -> Vec<u8> {
     let types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
     let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
     write_zip(&[ZipEntry::new("[Content_Types].xml", types), ZipEntry::new("_rels/.rels", rels), ZipEntry::new("word/document.xml", document)], Default::default()).unwrap()
+}
+
+fn type_chars(editor: &mut WordEditor, text: &str) {
+    let mut offset = 0;
+    while offset < text.len() {
+        let next = crate::text::next_boundary(text, offset);
+        assert!(editor.replace_selection(&text[offset..next]));
+        offset = next;
+    }
+}
+
+/// Rule 1: typing at the caret joins one step until a word ends; a new step
+/// starts when a letter or digit is typed right after a space or punctuation.
+#[test]
+fn undo_rule_1_word_boundary_typing() {
+    let mut editor = word("");
+    caret(&mut editor, 0, 0);
+    type_chars(&mut editor, "hello world, 42!  next");
+    assert_eq!(texts(editor.rich()), ["hello world, 42!  next"]);
+    assert_eq!(editor.undo_len(), 4);
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["hello world, 42!  "]);
+    assert_eq!(editor.focus.offset, "hello world, 42!  ".len());
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["hello world, "]);
+    assert_eq!(editor.focus.offset, "hello world, ".len());
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["hello "]);
+    assert_eq!(editor.focus.offset, "hello ".len());
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), [""]);
+    assert_eq!(editor.focus.offset, 0);
+    assert!(!editor.can_undo());
+
+    // Redo mirrors caret and text step by step.
+    for expected in ["hello ", "hello world, ", "hello world, 42!  ", "hello world, 42!  next"] {
+        editor.redo();
+        assert_eq!(texts(editor.rich()), [expected]);
+        assert_eq!(editor.focus.offset, expected.len());
+    }
+
+    // Combining accents stay part of a word; digits after punctuation start a new step.
+    let mut accented = word("");
+    caret(&mut accented, 0, 0);
+    type_chars(&mut accented, "cafe\u{301}.9");
+    assert_eq!(accented.undo_len(), 2);
+    accented.undo();
+    assert_eq!(texts(accented.rich()), ["cafe\u{301}."]);
+    accented.undo();
+    assert_eq!(texts(accented.rich()), [""]);
+}
+
+/// Rule 2: a run of Backspace or Delete is one step, split by words the same way.
+#[test]
+fn undo_rule_2_backspace_and_delete_word_runs() {
+    // Backspace across multiple words and punctuation.
+    let mut editor = word("alpha beta, gamma");
+    caret(&mut editor, 0, "alpha beta, gamma".len());
+    for _ in 0.."alpha beta, gamma".len() {
+        assert!(editor.backspace());
+    }
+    assert_eq!(texts(editor.rich()), [""]);
+    // Step 1: ", gamma" (gamma + space + comma), Step 2: " beta" (beta + space), Step 3: "alpha".
+    assert_eq!(editor.undo_len(), 3);
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["alpha"]);
+    assert_eq!(editor.focus.offset, "alpha".len());
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["alpha beta"]);
+    assert_eq!(editor.focus.offset, "alpha beta".len());
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["alpha beta, gamma"]);
+    assert_eq!(editor.focus.offset, "alpha beta, gamma".len());
+
+    // Forward Delete across multiple words and punctuation.
+    let mut fwd = word("alpha, beta gamma");
+    caret(&mut fwd, 0, 0);
+    for _ in 0.."alpha, beta gamma".len() {
+        assert!(fwd.delete_forward());
+    }
+    assert_eq!(texts(fwd.rich()), [""]);
+    // Step 1: "alpha, ", Step 2: "beta ", Step 3: "gamma".
+    assert_eq!(fwd.undo_len(), 3);
+
+    fwd.undo();
+    assert_eq!(texts(fwd.rich()), ["gamma"]);
+    assert_eq!(fwd.focus.offset, 0);
+
+    fwd.undo();
+    assert_eq!(texts(fwd.rich()), ["beta gamma"]);
+    assert_eq!(fwd.focus.offset, 0);
+
+    fwd.undo();
+    assert_eq!(texts(fwd.rich()), ["alpha, beta gamma"]);
+    assert_eq!(fwd.focus.offset, 0);
+
+    // Switching from Backspace to Forward Delete starts a new step.
+    let mut mixed_dir = word("abcd");
+    caret(&mut mixed_dir, 0, 2);
+    assert!(mixed_dir.backspace());
+    assert!(mixed_dir.delete_forward());
+    assert_eq!(texts(mixed_dir.rich()), ["ad"]);
+    assert_eq!(mixed_dir.undo_len(), 2);
+    mixed_dir.undo();
+    assert_eq!(texts(mixed_dir.rich()), ["acd"]);
+    mixed_dir.undo();
+    assert_eq!(texts(mixed_dir.rich()), ["abcd"]);
+}
+
+/// Rule 3: switching between typing and deleting starts a new step.
+#[test]
+fn undo_rule_3_switching_between_typing_and_deleting_starts_new_step() {
+    let mut editor = word("base");
+    caret(&mut editor, 0, 4);
+    type_chars(&mut editor, "xy");
+    assert!(editor.backspace());
+    type_chars(&mut editor, "z");
+    assert_eq!(texts(editor.rich()), ["basexz"]);
+    assert_eq!(editor.undo_len(), 3);
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["basex"]);
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["basexy"]);
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["base"]);
+}
+
+/// Rule 4: moving the caret or changing the selection closes the step.
+#[test]
+fn undo_rule_4_caret_or_selection_move_closes_step() {
+    let mut editor = word("start");
+    caret(&mut editor, 0, 5);
+    type_chars(&mut editor, "ab");
+    // Move left then right back to the exact same caret offset via arrow keys.
+    editor.move_horizontal(false, false);
+    editor.move_horizontal(true, false);
+    type_chars(&mut editor, "cd");
+    // Click (set_caret) at the exact same offset also closes the step.
+    caret(&mut editor, 0, 9);
+    type_chars(&mut editor, "ef");
+    assert_eq!(texts(editor.rich()), ["startabcdef"]);
+    assert_eq!(editor.undo_len(), 3);
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["startabcd"]);
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["startab"]);
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["start"]);
+}
+
+/// Rule 5: Enter, paste, cut, formatting, find and replace, tables, pictures
+/// and page setup are each a step of their own.
+#[test]
+fn undo_rule_5_structural_and_command_edits_are_standalone_steps() {
+    use markie_office::model::{PageLayoutChange, Paper};
+
+    let mut editor = word("alpha beta");
+    caret(&mut editor, 0, 5);
+    type_chars(&mut editor, "1");
+    // Enter is its own step (does not merge with typing before or after).
+    assert!(editor.split());
+    type_chars(&mut editor, "2");
+    assert_eq!(editor.undo_len(), 3);
+    // Paste is its own step, even for one word without spaces.
+    assert!(editor.paste("pasted"));
+    type_chars(&mut editor, "3");
+    assert_eq!(editor.undo_len(), 5);
+    // Cut is its own step.
+    select(&mut editor, (1, 0), (1, 1));
+    assert_eq!(editor.cut().as_deref(), Some("2"));
+    assert_eq!(editor.undo_len(), 6);
+    // Formatting (bold) is its own step.
+    select(&mut editor, (0, 0), (0, 5));
+    assert!(editor.toggle_bold());
+    assert_eq!(editor.undo_len(), 7);
+    // Find and replace is its own step.
+    assert_eq!(editor.replace_found_text("pasted", "found", None).unwrap(), 1);
+    assert_eq!(editor.undo_len(), 8);
+    // Table insert + delete are each a step of their own, restoring caret cleanly.
+    caret(&mut editor, 1, 0);
+    let before_table_caret = editor.focus.clone();
+    assert!(editor.insert_table(1, 2));
+    assert_eq!(editor.undo_len(), 9);
+    let table_caret = editor.focus.clone();
+    let table_id = editor.rich().tables[0].id.clone();
+    assert!(editor.delete_table(&table_id));
+    assert_eq!(editor.undo_len(), 10);
+    // Picture insert + delete are each a step of their own.
+    caret(&mut editor, 0, 0);
+    assert!(editor.insert_picture(png(32, 32), "dot.png"));
+    assert_eq!(editor.undo_len(), 11);
+    let image_id = editor.rich().images[0].id.clone();
+    assert!(editor.delete_picture(&image_id));
+    assert_eq!(editor.undo_len(), 12);
+    // Page setup is its own step.
+    assert!(editor.set_page_layout(PageLayoutChange { paper: Some(Paper::A4), ..Default::default() }));
+    assert_eq!(editor.undo_len(), 13);
+
+    // Undo back past delete_table and insert_table to verify table caret restoration.
+    for _ in 0..4 {
+        editor.undo();
+    }
+    assert_eq!(editor.rich().tables.len(), 1);
+    assert_eq!(editor.focus, table_caret);
+    editor.undo();
+    assert!(editor.rich().tables.is_empty());
+    assert_eq!(editor.focus, before_table_caret);
+    editor.redo();
+    assert_eq!(editor.rich().tables.len(), 1);
+    assert_eq!(editor.focus, table_caret);
+}
+
+/// Rule 6: an IME composition is committed as one standalone undo step.
+#[test]
+fn undo_rule_6_ime_composition_is_one_step() {
+    let mut editor = word("pre");
+    caret(&mut editor, 0, 3);
+    type_chars(&mut editor, "A");
+    let pos = editor.focus.clone();
+    assert!(editor.commit_composition(pos.clone(), pos, "日本語 テスト"));
+    type_chars(&mut editor, "B");
+    assert_eq!(texts(editor.rich()), ["preA日本語 テストB"]);
+    assert_eq!(editor.undo_len(), 3);
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["preA日本語 テスト"]);
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["preA"]);
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["pre"]);
+
+    editor.redo();
+    editor.redo();
+    assert_eq!(texts(editor.rich()), ["preA日本語 テスト"]);
+    assert_eq!(editor.focus.offset, "preA日本語 テスト".len());
+}
+
+/// Rule 7: undo puts the caret and selection back where the step began, and redo mirrors it.
+#[test]
+fn undo_rule_7_undo_and_redo_restore_caret_and_selection() {
+    // Typing a word over a forward selection restores that selection on undo.
+    let mut editor = word("hello world");
+    let sel_start = at(&editor, 0, 6);
+    let sel_end = at(&editor, 0, 11);
+    editor.select(sel_start.clone(), sel_end.clone());
+    type_chars(&mut editor, "there ");
+    assert_eq!(texts(editor.rich()), ["hello there "]);
+    let after_typing = at(&editor, 0, 12);
+    assert_eq!((editor.anchor.clone(), editor.focus.clone()), (after_typing.clone(), after_typing.clone()));
+    assert_eq!(editor.undo_len(), 1);
+
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["hello world"]);
+    assert_eq!((editor.anchor.clone(), editor.focus.clone()), (sel_start.clone(), sel_end.clone()));
+
+    editor.redo();
+    assert_eq!(texts(editor.rich()), ["hello there "]);
+    assert_eq!((editor.anchor.clone(), editor.focus.clone()), (after_typing.clone(), after_typing));
+
+    // Reversed selection deleted via Backspace preserves anchor/focus direction on undo.
+    let mut rev = word("hello world");
+    let rev_anchor = at(&rev, 0, 11);
+    let rev_focus = at(&rev, 0, 6);
+    rev.select(rev_anchor.clone(), rev_focus.clone());
+    assert!(rev.backspace());
+    let collapsed = at(&rev, 0, 6);
+    assert_eq!((rev.anchor.clone(), rev.focus.clone()), (collapsed.clone(), collapsed.clone()));
+    rev.undo();
+    assert_eq!(texts(rev.rich()), ["hello world"]);
+    assert_eq!((rev.anchor.clone(), rev.focus.clone()), (rev_anchor, rev_focus));
+    rev.redo();
+    assert_eq!(texts(rev.rich()), ["hello "]);
+    assert_eq!((rev.anchor.clone(), rev.focus.clone()), (collapsed.clone(), collapsed));
+
+    // Cross-paragraph selection delete restores the cross-paragraph selection on undo.
+    let mut cross = word("Alpha\nBeta\nGamma");
+    let c_anchor = at(&cross, 0, 2);
+    let c_focus = at(&cross, 2, 3);
+    cross.select(c_anchor.clone(), c_focus.clone());
+    assert!(cross.backspace());
+    let c_after = at(&cross, 0, 2);
+    assert_eq!(texts(cross.rich()), ["Alma"]);
+    cross.undo();
+    assert_eq!(texts(cross.rich()), ["Alpha", "Beta", "Gamma"]);
+    assert_eq!((cross.anchor.clone(), cross.focus.clone()), (c_anchor, c_focus));
+    cross.redo();
+    assert_eq!(texts(cross.rich()), ["Alma"]);
+    assert_eq!((cross.anchor.clone(), cross.focus.clone()), (c_after.clone(), c_after));
+}
+
+/// Rule 8: no time-based split (typing resumes the same word even after >500 ms).
+#[test]
+fn undo_rule_8_no_time_based_split() {
+    let mut editor = word("");
+    caret(&mut editor, 0, 0);
+    type_chars(&mut editor, "hel");
+    std::thread::sleep(std::time::Duration::from_millis(550));
+    type_chars(&mut editor, "lo ");
+    assert_eq!(texts(editor.rich()), ["hello "]);
+    assert_eq!(editor.undo_len(), 1);
+    editor.undo();
+    assert_eq!(texts(editor.rich()), [""]);
+}
+
+/// Rule 9: history holds at least 500 steps, memory stays bounded, and
+/// incremental typing/structural deltas do not copy the whole document.
+#[test]
+fn undo_rule_9_bounded_memory_and_no_whole_doc_copies() {
+    // 1. Compact deltas on a 120-paragraph document stay tiny compared to a full snapshot.
+    let body = (0..120).map(|i| format!("Paragraph {i}: The quick brown fox jumps over the lazy dog.")).collect::<Vec<_>>().join("\n");
+    let mut editor = word(&body);
+    let sg0 = editor.structure_generation();
+    caret(&mut editor, 60, 15);
+    for i in 0..10 {
+        type_chars(&mut editor, &format!("word{i} "));
+        assert!(editor.split());
+        assert!(editor.backspace());
+    }
+    assert_eq!(editor.structure_generation(), sg0, "typing, Enter, and Backspace-join all stay in place");
+    assert_eq!(editor.undo_len(), 30);
+    let delta_bytes = editor.history_bytes();
+
+    // 2. Heavy Snapshot edits evict oldest steps once `history_memory_limit` is exceeded,
+    // while always retaining at least the most recent step and staying consistent.
+    let mut bounded = word(&body);
+    select(&mut bounded, (0, 0), (0, 9));
+    assert!(bounded.toggle_bold());
+    let one_snapshot = bounded.history_bytes();
+    assert!(one_snapshot > 10_000, "sanity check: snapshot accounts for doc bytes ({one_snapshot})");
+    // 30 steps of typing + Enter + Backspace-join together hold less memory than ONE full-doc snapshot!
+    assert!(
+        delta_bytes < one_snapshot,
+        "expected 30 delta steps ({delta_bytes} bytes) < 1 full-doc snapshot ({one_snapshot} bytes)"
+    );
+    let limit = one_snapshot * 3 + one_snapshot / 2;
+    bounded.set_history_memory_limit(limit);
+    for _ in 0..12 {
+        assert!(bounded.toggle_bold());
+        assert!(bounded.history_bytes() <= limit, "history_bytes {} exceeded limit {limit}", bounded.history_bytes());
+    }
+    assert!(bounded.undo_len() >= 1 && bounded.undo_len() <= 3, "undo_len={}", bounded.undo_len());
+    let retained = bounded.undo_len();
+    for _ in 0..retained {
+        bounded.undo();
+    }
+    assert!(!bounded.can_undo());
+    for _ in 0..retained {
+        bounded.redo();
+    }
+    assert_eq!(bounded.redo_len(), 0);
+}
+
+/// Undo and redo across a single word-sized group that mixes in-place text
+/// deltas with a structural paragraph join (RangeDelta), on a Word-saved file
+/// with `w:proofErr` and `w:lastRenderedPageBreak` markers.
+#[test]
+fn undo_and_redo_mixed_in_place_deltas_and_structural_edits_in_one_group() {
+    let body = concat!(
+        r#"<w:p><w:proofErr w:type="spellStart"/><w:r><w:t>Al</w:t><w:lastRenderedPageBreak/><w:t>pha</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p>"#,
+        r#"<w:p><w:proofErr w:type="gramStart"/><w:r><w:t>Beta</w:t><w:lastRenderedPageBreak/></w:r><w:proofErr w:type="gramEnd"/></w:p>"#,
+        r#"<w:p><w:proofErr w:type="spellStart"/><w:r><w:t>Gamma</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p>"#,
+    );
+    let original = docx_body(body);
+    let mut editor = WordEditor::new(open_rich_document(Format::Docx, &original).unwrap());
+    let sg0 = editor.structure_generation();
+
+    // Start at end of "Beta" (paragraph 1, offset 4).
+    let start_pos = at(&editor, 1, 4);
+    editor.set_caret(start_pos.clone(), false);
+
+    // 4 Backspaces delete "Beta" via in-place TextDeltas (invalidating p1's markers).
+    // 5th Backspace at (p1, 0) deletes "\n" via in-place RangeDelta (joining p1 into p0).
+    // Because "\n" is a separator right after deleting the word "Beta", all 5 stay in ONE step.
+    for _ in 0..5 {
+        assert!(editor.backspace());
+    }
+    assert_eq!(editor.structure_generation(), sg0, "Word-saved text + structural join stayed on fast path");
+    assert_eq!(texts(editor.rich()), ["Alpha", "Gamma"]);
+    assert_eq!(editor.undo_len(), 1);
+    let after_step1 = at(&editor, 0, 5);
+    assert_eq!(editor.focus, after_step1);
+
+    // 6th Backspace deletes 'a' of "Alpha" -> starts step 2 (word char after separator "\n").
+    assert!(editor.backspace());
+    assert_eq!(texts(editor.rich()), ["Alph", "Gamma"]);
+    assert_eq!(editor.undo_len(), 2);
+    let after_step2 = at(&editor, 0, 4);
+    assert_eq!(editor.focus, after_step2);
+
+    // Undo step 2 -> restores 'a', caret at (p0, 5).
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["Alpha", "Gamma"]);
+    assert_eq!(editor.focus, after_step1);
+    assert_eq!(editor.structure_generation(), sg0);
+
+    // Undo step 1 -> replays RangeDelta + TextDelta in reverse, restoring "Beta",
+    // landing caret back at (p1, 4), and restoring exact original .docx bytes!
+    editor.undo();
+    assert_eq!(texts(editor.rich()), ["Alpha", "Beta", "Gamma"]);
+    assert_eq!(editor.focus, start_pos);
+    assert_eq!(editor.anchor, start_pos);
+    assert!(!editor.is_dirty());
+    assert_eq!(editor.structure_generation(), sg0);
+    assert_eq!(editor.export().unwrap(), original, "undoing mixed delta + structural group restores exact original Word-saved bytes");
+
+    // Redo step 1 -> re-applies TextDelta + RangeDelta in one step, caret at (p0, 5).
+    editor.redo();
+    assert_eq!(texts(editor.rich()), ["Alpha", "Gamma"]);
+    assert_eq!(editor.focus, after_step1);
+    assert_eq!(editor.anchor, after_step1);
+
+    // Redo step 2 -> deletes 'a', caret at (p0, 4), reopens cleanly.
+    editor.redo();
+    assert_eq!(texts(editor.rich()), ["Alph", "Gamma"]);
+    assert_eq!(editor.focus, after_step2);
+    assert_eq!(texts(&reopen(&editor)), ["Alph", "Gamma"]);
+
+    // Also verify Forward Delete mixing TextDelta + RangeDelta in one step!
+    let mut fwd = WordEditor::new(open_rich_document(Format::Docx, &original).unwrap());
+    let fwd_start = at(&fwd, 0, 0);
+    fwd.set_caret(fwd_start.clone(), false);
+    // 5 Forward Deletes remove "Alpha", 6th joins p1 into p0 (all 1 step), 7th deletes 'B' (step 2).
+    for _ in 0..7 {
+        assert!(fwd.delete_forward());
+    }
+    assert_eq!(texts(fwd.rich()), ["eta", "Gamma"]);
+    assert_eq!(fwd.undo_len(), 2);
+    fwd.undo();
+    assert_eq!(texts(fwd.rich()), ["Beta", "Gamma"]);
+    assert_eq!(fwd.focus, fwd_start);
+    fwd.undo();
+    assert_eq!(texts(fwd.rich()), ["Alpha", "Beta", "Gamma"]);
+    assert_eq!(fwd.focus, fwd_start);
+    assert_eq!(fwd.export().unwrap(), original);
+    fwd.redo();
+    assert_eq!(texts(fwd.rich()), ["Beta", "Gamma"]);
+    assert_eq!(fwd.focus, fwd_start);
 }

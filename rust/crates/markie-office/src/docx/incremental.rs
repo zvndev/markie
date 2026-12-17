@@ -12,7 +12,7 @@ use super::display;
 use super::edit::*;
 use super::parts::{RunFontRule, StyleResolver, read_docx_run_style};
 use super::structure::{normalize_docx_range, remove_attribute};
-use super::{DerivedInvalidation, DerivedPatch, DocxDocument, PendingRunEdit, State};
+use super::{DerivedInvalidation, DerivedPatch, DocxDocument, PendingRunEdit, State, holds_more_than_paragraphs};
 use crate::error::{OfficeError, Result};
 use crate::model::*;
 use crate::xml::{XMLNS_NAMESPACE, XmlElement, escape_xml_text, parse_xml, utf16_len};
@@ -252,6 +252,7 @@ pub(crate) fn collect_base_para_meta(
     fields: &FieldScan,
     derived_by_para: &HashMap<usize, Vec<DerivedPatch>>,
     para_starts: &[(usize, String)],
+    table_index: &HashMap<usize, usize>,
 ) -> (Vec<(String, String)>, Vec<BaseParaMeta>, isize, isize) {
     let source = state.source.as_str();
     let mut body_ns = xmlns_attrs(root);
@@ -270,7 +271,8 @@ pub(crate) fn collect_base_para_meta(
     }
 
     let check_structural = |p: &XmlElement| -> bool {
-        if fields.paragraphs.contains(&p.start) {
+        // A locked run can look like plain text, as hidden text does.
+        if fields.paragraphs.contains(&p.start) || state.locks.holds(p.start) || state.locks.any_in(p.start, p.end) {
             return false;
         }
         let raw_p = &source[p.start..p.end];
@@ -297,8 +299,6 @@ pub(crate) fn collect_base_para_meta(
 
     let mut by_start: HashMap<usize, RawMeta> = HashMap::with_capacity(para_starts.len());
     let mut next_parent_id: u32 = 1;
-    let mut table_idx = 0usize;
-
     for (child_index, child) in body.children.iter().enumerate() {
         if is_word(child, "p") {
             let gap_before = child_index > 0
@@ -318,6 +318,7 @@ pub(crate) fn collect_base_para_meta(
                 },
             );
         } else if is_word(child, "tbl") {
+            let Some(&table_idx) = table_index.get(&child.start) else { continue };
             let tbl_ns = xmlns_attrs(child);
             for (row_idx, row) in child.children.iter().filter(|n| is_word(n, "tr")).enumerate() {
                 let row_ns = xmlns_attrs(row);
@@ -334,6 +335,9 @@ pub(crate) fn collect_base_para_meta(
                         combined.extend(cell_ns);
                         Some(Arc::new(combined))
                     };
+                    // The fast path updates a cell's paragraphs, not the list of blocks one
+                    // with a nested table has.
+                    let plain = !holds_more_than_paragraphs(cell);
                     for (c_idx, p) in cell.children.iter().enumerate() {
                         if !is_word(p, "p") {
                             continue;
@@ -351,13 +355,12 @@ pub(crate) fn collect_base_para_meta(
                                 ancestor_ns: ancestor_ns.clone(),
                                 node_start: p.start,
                                 node_end: p.end,
-                                can_structural_edit: check_structural(p),
+                                can_structural_edit: plain && check_structural(p),
                             },
                         );
                     }
                 }
             }
-            table_idx += 1;
         }
     }
 
@@ -396,8 +399,8 @@ pub(crate) fn collect_base_para_meta(
                 layout_derived_len_delta,
             });
         } else {
-            // Fallback entry (only reachable if a paragraph wasn't directly under body/tc,
-            // which cannot happen in editable docs; mark non-structural-editable to stay safe).
+            // A paragraph that isn't directly in the body or one of its tables' cells: in a
+            // text box, a nested table or a content control. Those are locked.
             base_paras.push(BaseParaMeta {
                 start: *start,
                 end: *start,
@@ -755,16 +758,20 @@ fn recompute_local_neighbors(
     body_block_first: Option<usize>,
     table_cell_loc: Option<(usize, usize, usize, usize)>,
 ) -> (Option<(usize, NeighborFlags)>, Option<NeighborFlags>, Vec<usize>) {
-    let prev_idx = match (body_block_first, table_cell_loc) {
-        (Some(b0), _) if b0 > 0 && matches!(doc.blocks.get(b0 - 1), Some(Block::Paragraph(_))) => Some(first - 1),
-        (None, Some((_, _, _, cell_start))) if cell_start > 0 => Some(first - 1),
+    // A neighbor with a text box is followed by the box's paragraphs in
+    // `paragraphs`, so it is looked up by identity, nearest first.
+    let cell = table_cell_loc.map(|(t, r, c, start)| (&doc.tables[t].rows[r].cells[c].paragraph_ids, start));
+    let body_paragraph = |at: Option<usize>| match doc.blocks.get(at?) {
+        Some(Block::Paragraph(id)) => Some(id),
         _ => None,
     };
-    let next_idx = match (body_block_first, table_cell_loc) {
-        (Some(b0), _) if matches!(doc.blocks.get(b0 + count), Some(Block::Paragraph(_))) => Some(first + count),
-        (None, Some((t, r, c, cell_start))) if cell_start + count < doc.tables[t].rows[r].cells[c].paragraph_ids.len() => Some(first + count),
-        _ => None,
+    let (prev_id, next_id) = match (body_block_first, cell) {
+        (Some(b0), _) => (body_paragraph(b0.checked_sub(1)), body_paragraph(Some(b0 + count))),
+        (None, Some((ids, start))) => (start.checked_sub(1).and_then(|i| ids.get(i)), ids.get(start + count)),
+        _ => (None, None),
     };
+    let prev_idx = prev_id.and_then(|id| doc.paragraphs[..first].iter().rposition(|p| &p.id == id));
+    let next_idx = next_id.and_then(|id| doc.paragraphs[first + count..].iter().position(|p| &p.id == id)).map(|i| first + count + i);
     let old_prev = prev_idx.map(|i| (i, NeighborFlags::of(&doc.paragraphs[i])));
     let old_next = next_idx.map(|i| NeighborFlags::of(&doc.paragraphs[i]));
 
@@ -1176,10 +1183,10 @@ impl DocxDocument {
             }
         };
 
-        // Check `pPr` identity on single-line cross-paragraph join (`structure.rs` line 108).
+        // Joined text takes another paragraph's look, which the rebuild works out.
         let last_length = self.doc.paragraphs[last].text.len();
         if first != last && lines.len() == 1 && end.offset < last_length && ppr_slice(&first_pat) != ppr_slice(&last_pat) {
-            return Err(fail("Joining paragraphs with different paragraph properties would change suffix formatting."));
+            return Ok(InPlaceRangeOutcome::Fallback);
         }
 
         // Prototype run from `first` (`structure.rs` lines 138-147).
@@ -1415,6 +1422,7 @@ impl DocxDocument {
                 original_text,
                 original_runs,
                 revision_ids: Vec::new(),
+                locked: false,
                 display,
             });
             new_patched_paras.push(PatchedParagraph {

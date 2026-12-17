@@ -49,10 +49,13 @@ fn accepts_separator_only_note_parts_and_preserves_them() {
     assert_eq!(part(&output, "word/endnotes.xml").unwrap(), separator_endnotes());
 }
 #[test]
-fn keeps_real_footnote_content_read_only() {
+fn keeps_real_footnotes_while_the_body_changes() {
     let bytes = generated("<w:p><w:r><w:t>Hello</w:t></w:r></w:p>", false, Some("real"));
-    let d = open(&bytes);
-    assert!(!d.can_edit); assert_eq!(export(&d), bytes);
+    let d = open_with_lock(&bytes, "Hello");
+    let output = export(&replace(&d, &d.paragraphs[0].runs[0].id, "Edited"));
+    for name in ["word/footnotes.xml", "word/endnotes.xml"] {
+        assert_eq!(part(&output, name), part(&bytes, name));
+    }
 }
 #[test]
 fn preserves_a_vml_horizontal_rule_as_an_opaque_run() {
@@ -63,10 +66,10 @@ fn preserves_a_vml_horizontal_rule_as_an_opaque_run() {
     assert!(reopen(&edited).can_edit);
 }
 #[test]
-fn keeps_non_rule_vml_pictures_read_only() {
-    let bytes = generated(r#"<w:p><w:r><w:pict><v:rect style="width:100pt;height:50pt"/></w:pict></w:r></w:p>"#, false, None);
-    let d = open(&bytes);
-    assert!(!d.can_edit); assert!(d.diagnostics.iter().any(|x| x.code == "unsupported-markup")); assert_eq!(export(&d), bytes);
+fn locks_non_rule_vml_shapes() {
+    let bytes = generated(r#"<w:p><w:r><w:pict><v:rect style="width:100pt;height:50pt"/></w:pict></w:r><w:r><w:t>Beside</w:t></w:r></w:p>"#, false, None);
+    let d = open_with_lock(&bytes, "Beside");
+    assert_eq!(d.locked, [LockedContent::Shape]);
 }
 #[test]
 fn supports_multi_level_numbering_with_restarting_counters() {
@@ -78,10 +81,13 @@ fn supports_multi_level_numbering_with_restarting_counters() {
     assert!(r.can_edit); assert_eq!(r.text, "A\nA-one\nA2\nB\nB1");
 }
 #[test]
-fn fails_closed_for_a_missing_numbering_level() {
-    let bytes = generated(&[item(0, "A"), item(2, "Too deep")].concat(), true, None);
-    let d = open(&bytes);
-    assert!(!d.can_edit); assert!(d.diagnostics.iter().any(|x| x.code == "unsupported-numbering")); assert_eq!(export(&d), bytes);
+fn locks_a_paragraph_with_a_missing_numbering_level() {
+    let d = open_with_lock(&generated(&[item(0, "A"), item(2, "Too deep")].concat(), true, None), "A");
+    assert_eq!(d.paragraphs.iter().map(|p| p.locked).collect::<Vec<_>>(), [false, true]);
+    // Number 0 takes a paragraph out of its style's list, and is no such problem.
+    let off = r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr></w:pPr><w:r><w:t>Off</w:t></w:r></w:p>"#;
+    let d = open_with_lock(&generated(&[item(0, "A"), off.to_string()].concat(), true, None), "Off");
+    assert!(d.locked.is_empty() && d.paragraphs[1].list_kind.is_none());
 }
 #[test]
 fn opens_a_combined_generator_shaped_document_as_editable() {

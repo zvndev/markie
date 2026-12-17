@@ -149,13 +149,18 @@ fn rejects_invalid_formatting_and_structural_operations_atomically() {
     assert_eq!(export(&d), export(&create("Original")));
 }
 #[test]
-fn continues_to_reject_merged_tables_untouched() {
+fn locks_a_table_whose_cells_do_not_fit_its_grid() {
     let d = apply(&create("A"), &[Operation::InsertTable { after_paragraph_id: InsertAt::End, rows: 1, columns: 1, cells: None }]);
     let bytes = swap_main(&d, |x| x.replace("</w:tcPr>", r#"<w:gridSpan xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:val="2"/></w:tcPr>"#));
-    let readonly = open(&bytes);
-    assert!(!readonly.can_edit);
-    assert!(apply_err(&readonly, &[Operation::SetPageLayout { layout: PageLayoutChange { paper: Some(Paper::A4), ..Default::default() } }]).contains("safely"));
-    assert_eq!(export(&readonly), bytes);
+    let d = open(&bytes);
+    assert!(d.can_edit && d.tables[0].locked);
+    let cell = &d.tables[0].rows[0].cells[0].paragraph_ids[0];
+    assert!(apply_err(&d, &[Operation::InsertParagraph { after_paragraph_id: InsertAt::After(cell.clone()), text: "no".into() }]).contains("edit this part"));
+    assert!(apply_err(&d, &[Operation::DeleteTable { table_id: d.tables[0].id.clone() }]).contains("edit this part"));
+    let table = |x: &str| x[x.find("<w:tbl").unwrap()..x.find("</w:tbl>").unwrap()].to_string();
+    let resized = export(&apply(&d, &[Operation::SetPageLayout { layout: PageLayoutChange { paper: Some(Paper::A4), ..Default::default() } }]));
+    assert_eq!(table(&document_xml(&resized)), table(&document_xml(&bytes)));
+    assert_eq!(export(&d), bytes);
 }
 
 // ---- docx-numbering.test.ts ----

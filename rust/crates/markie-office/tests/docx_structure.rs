@@ -111,15 +111,13 @@ fn treats_unmatched_proofing_anchors_as_ignorable() {
     }
 }
 #[test]
-fn continues_protecting_malformed_or_unrelated_markup() {
+fn locks_malformed_proofing_marks_and_keeps_them() {
     for markup in ["<w:proofErr/>", r#"<w:proofErr w:type="other"/>"#, r#"<w:proofErr w:type="spellStart" w:unknown="1"/>"#,
         r#"<w:proofErr w:type="gramStart">hidden</w:proofErr>"#, r#"<w:proofErr w:type="gramStart"><w:r/></w:proofErr>"#,
         r#"<w:r><w:t>Hello</w:t><w:lastRenderedPageBreak w:type="page"/></w:r>"#, "<w:r><w:t>Hello</w:t><w:lastRenderedPageBreak>hidden</w:lastRenderedPageBreak></w:r>",
-        "<w:r><w:t>Hello</w:t><w:lastRenderedPageBreak><w:t>hidden</w:t></w:lastRenderedPageBreak></w:r>", r#"<w:bookmarkStart w:id="1" w:name="x"/><w:r><w:t>Hello</w:t></w:r>"#] {
-        let bytes = derived(markup); let d = open(&bytes);
-        assert!(!d.can_edit, "{markup}"); assert_eq!(export(&d), bytes);
-        let id = d.paragraphs[0].runs.first().map_or("missing".to_string(), |r| r.id.clone());
-        assert!(replace_docx_text(&d, &edit(&id, "Blocked")).unwrap_err().message.contains("safely"));
+        "<w:r><w:t>Hello</w:t><w:lastRenderedPageBreak><w:t>hidden</w:t></w:lastRenderedPageBreak></w:r>"] {
+        let d = open_with_lock(&derived(&format!("{markup}<w:r><w:t>Free</w:t></w:r>")), "Free");
+        assert!(d.paragraphs[0].runs.iter().all(|r| r.text == "Free" || !r.can_edit), "{markup}");
     }
 }
 
@@ -137,22 +135,34 @@ fn sfix(body_xml: &str) -> DocxDocument {
 const MIXED: &str = r#"<w:p xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" w14:paraId="12345678" w14:textId="22345678"><w:pPr><w:jc w:val="center"/></w:pPr><w:r w:rsidR="12345678"><w:rPr><w:b/><w:lang w:val="en-US"/></w:rPr><w:t>Bold</w:t></w:r><w:r><w:rPr><w:i/><w:color w:themeColor="accent1"/></w:rPr><w:t>Italic</w:t></w:r></w:p>"#;
 fn src(d: &DocxDocument) -> String { document_xml(&export(d)) }
 #[test]
-fn protects_paragraph_section_boundaries_from_cloning() {
-    let d = sfix(r#"<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>Section</w:t></w:r></w:p>"#);
+fn a_section_break_is_never_cloned_or_deleted() {
+    const SECTION: &str = r#"<w:sectPr><w:type w:val="nextPage"/></w:sectPr>"#;
+    let d = sfix(&format!("<w:p><w:pPr>{SECTION}</w:pPr><w:r><w:t>Section</w:t></w:r></w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>"));
     assert!(d.can_edit);
     let bytes = export(&d);
-    assert!(rr_err(&d, at(&d, 0, 3), "\n").contains("section boundaries"));
+    // Enter leaves it on the last of the paragraphs, which end the section.
+    for (offset, text, parts) in [(3, "\n", vec!["Sec", "tion"]), (7, "\nx\n", vec!["Section", "x", ""]), (0, "\n", vec!["", "Section"])] {
+        let split = rr(&d, at(&d, 0, offset), text);
+        let p = paragraphs_xml(&split.document);
+        assert_eq!(split.document.paragraphs[..parts.len()].iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), parts);
+        assert_eq!(p.iter().map(|p| p.contains(SECTION)).collect::<Vec<_>>(), (0..=parts.len()).map(|i| i + 1 == parts.len()).collect::<Vec<_>>(), "{p:?}");
+        assert_eq!(split.selection.focus.paragraph_id, split.document.paragraphs[parts.len() - 1].id);
+        assert!(reopen(&split.document).can_edit);
+    }
+    assert!(rr_err(&d, range(&d, 0, 7, 1, 0), "").contains("section"));
     assert!(apply_err(&d, &[Operation::DeleteParagraph { paragraph_id: d.paragraphs[0].id.clone() }]).contains("section"));
     assert!(src(&replace(&d, &d.paragraphs[0].runs[0].id, "Renamed")).contains(r#"<w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t xml:space="preserve">Renamed</w:t></w:r>"#));
     // The TypeScript also calls the internal source-range function directly; it is crate-private here.
     assert_eq!(export(&d), bytes);
 }
 #[test]
-fn rejects_multiple_text_nodes_and_coalesces_cache_split_runs() {
+fn splits_runs_of_several_text_nodes_and_coalesces_cache_split_ones() {
     let d = sfix("<w:p><w:r><w:t>First</w:t><w:t>Second</w:t></w:r></w:p>");
     assert!(d.can_edit); assert!(!d.paragraphs[0].runs[0].can_edit);
     let bytes = export(&d);
-    assert!(rr_err(&d, at(&d, 0, 2), "\n").contains("multiple text"));
+    let split = rr(&d, at(&d, 0, 2), "\n").document;
+    assert_eq!(split.text, "Fi\nrstSecond");
+    assert!(src(&split).contains(r#"<w:p><w:r><w:t xml:space="preserve">Fi</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">rst</w:t><w:t>Second</w:t></w:r></w:p>"#), "{}", src(&split));
     assert_eq!(export(&d), bytes);
     let cached = sfix("<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>First</w:t><w:lastRenderedPageBreak/><w:t>Second</w:t></w:r></w:p>");
     assert!(cached.can_edit);
@@ -292,22 +302,112 @@ fn protects_intermediate_owners_and_table_boundaries() {
     let mut d = create("Before\nMiddle\nAfter");
     d = apply(&d, &[Operation::AddComment { paragraph_id: d.paragraphs[1].id.clone(), text: "Keep".into(), author: "Tester".into() }]);
     let bytes = export(&d);
-    assert!(rr_err(&d, range(&d, 0, 1, 2, 1), "x").contains("comments"));
+    assert!(rr_err(&d, range(&d, 0, 1, 2, 1), "x").contains("comment"));
+    // Enter in the commented paragraph would split the comment; after it, the
+    // comment stays on its paragraph.
+    assert!(rr_err(&d, at(&d, 1, 3), "\n").contains("comment"));
+    let after = reopen(&rr(&d, at(&d, 1, 6), "\nNext").document);
+    assert!(after.can_edit);
+    assert_eq!((after.text.as_str(), after.comments[0].paragraph_id.as_str()), ("Before\nMiddle\nNext\nAfter", "p1"));
     assert_eq!(export(&d), bytes);
     let table = apply(&create("Before\nAfter"), &[Operation::InsertTable { after_paragraph_id: InsertAt::After("p0".into()), rows: 1, columns: 1, cells: None }]);
     assert!(rr_err(&table, range(&table, 0, 1, 2, 1), "x").contains("table"));
     assert!(rr_err(&table, range(&table, 0, 1, 1, 0), "x").contains("cell"));
 }
 #[test]
-fn guards_inherited_style_changes_hyperlinks_and_page_breaks() {
-    let mut d = create("One\nTwo");
-    d = apply(&d, &[Operation::FormatParagraph { paragraph_id: d.paragraphs[1].id.clone(), format: ParagraphFormat { alignment: Some(Some("right".into())), ..Default::default() } }]);
-    assert!(rr_err(&d, range(&d, 0, 3, 1, 0), "").contains("properties"));
-    let linked = apply(&d, &[Operation::SetHyperlink { paragraph_id: d.paragraphs[0].id.clone(), start: 0, end: 3, target: "https://example.com".into() }]);
-    assert!(rr_err(&linked, at(&linked, 0, 1), "\n").contains("hyperlinks"));
-    let page = apply(&d, &[Operation::InsertPageBreak { paragraph_id: d.paragraphs[0].id.clone(), offset: 1 }]);
-    assert!(rr_err(&page, at(&page, 0, 2), "\n").contains("authored breaks"));
+fn joined_text_takes_the_first_paragraphs_look_unless_nothing_of_it_is_left() {
+    let right = |d: &DocxDocument, p: usize| apply(d, &[Operation::FormatParagraph { paragraph_id: d.paragraphs[p].id.clone(), format: ParagraphFormat { alignment: Some(Some("right".into())), ..Default::default() } }]);
+    let d = right(&create("One\nTwo"), 1);
+    // Backspace at the start of "Two".
+    let joined = rr(&d, range(&d, 0, 3, 1, 0), "");
+    assert_eq!((joined.document.text.as_str(), joined.document.paragraphs[0].alignment.as_deref()), ("OneTwo", None));
+    assert_eq!((joined.selection.focus.paragraph_id.as_str(), joined.selection.focus.offset), ("p0", 3));
+    // All of "One" deleted with the break: "Two" keeps its own look.
+    let left = rr(&d, range(&d, 0, 0, 1, 1), "").document;
+    assert_eq!((left.text.as_str(), left.paragraphs.len(), left.paragraphs[0].alignment.as_deref()), ("wo", 1, Some("right")));
+    // Backspace into an empty paragraph removes it.
+    let empty = right(&create("\nTwo"), 1);
+    let up = rr(&empty, range(&empty, 0, 0, 1, 0), "").document;
+    assert_eq!((up.text.as_str(), up.paragraphs[0].alignment.as_deref()), ("Two", Some("right")));
+    assert!(reopen(&up).can_edit);
 }
+
+/// The paragraphs of the body, each as its XML.
+fn paragraphs_xml(d: &DocxDocument) -> Vec<String> {
+    let xml = src(d);
+    let body = &xml[xml.find("<w:body>").unwrap() + 8..];
+    body.split_inclusive("</w:p>").filter(|p| p.ends_with("</w:p>")).map(str::to_string).collect()
+}
+
+#[test]
+fn enter_backspace_and_typing_work_around_links_breaks_tabs_and_bookmarks() {
+    const MARK: &str = r#"<w:bookmarkStart w:id="1" w:name="_Toc1"/>"#;
+    const END: &str = r#"<w:bookmarkEnd w:id="1"/>"#;
+    const STYLE: &str = r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#;
+    let d = sfix(&format!(r#"<w:p>{STYLE}{MARK}<w:r><w:rPr><w:b/></w:rPr><w:t>Name</w:t><w:tab/><w:t>John</w:t></w:r>{END}</w:p><w:p><w:r><w:t>Next</w:t></w:r></w:p>"#));
+    assert!(d.can_edit, "{:?}", d.diagnostics);
+    assert_eq!(d.paragraphs[0].text, "Name\tJohn");
+    // At the end: the bookmark stays with its text, and the new line has a run in its look.
+    let end = rr(&d, at(&d, 0, 9), "\n");
+    let p = paragraphs_xml(&end.document);
+    assert_eq!(p[0], format!(r#"<w:p>{STYLE}{MARK}<w:r><w:rPr><w:b/></w:rPr><w:t>Name</w:t><w:tab/><w:t>John</w:t></w:r>{END}</w:p>"#));
+    assert_eq!(p[1], format!(r#"<w:p>{STYLE}<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve"></w:t></w:r></w:p>"#));
+    assert_eq!(end.selection.focus.paragraph_id, end.document.paragraphs[1].id);
+    // Through the run, either side of its tab.
+    for (offset, left, right) in [(2, "Na", "me\tJohn"), (4, "Name", "\tJohn"), (5, "Name\t", "John"), (7, "Name\tJo", "hn")] {
+        let split = rr(&d, at(&d, 0, offset), "\n").document;
+        assert_eq!((split.paragraphs[0].text.as_str(), split.paragraphs[1].text.as_str()), (left, right));
+        assert!(split.paragraphs[..2].iter().all(|p| p.runs.iter().all(|r| r.style.bold == Some(true)) && p.alignment.as_deref() == Some("center")));
+        assert!(reopen(&split).can_edit);
+        // Backspace puts it back together.
+        let back = rr(&split, range(&split, 0, left.len(), 1, 0), "").document;
+        assert_eq!(back.text, d.text);
+        assert!(src(&back).contains(MARK) && src(&back).contains(END));
+    }
+    // A selection over the tab, and one over the end of the paragraph, which keeps the bookmark's end.
+    assert_eq!(rr(&d, range(&d, 0, 2, 0, 7), "\n").document.text, "Na\nhn\nNext\nWorld".replace("\nWorld", ""));
+    let over = rr(&d, range(&d, 0, 4, 1, 2), "").document;
+    assert_eq!(over.text, "Namext");
+    assert_eq!(paragraphs_xml(&over)[0].matches(END).count(), 1);
+    assert!(reopen(&over).can_edit);
+
+    let linked = apply(&create("See here now\nNext"), &[Operation::SetHyperlink { paragraph_id: "p0".into(), start: 4, end: 8, target: "https://example.com".into() }]);
+    assert!(rr_err(&linked, at(&linked, 0, 6), "\n").contains("split"));
+    let after = rr(&linked, at(&linked, 0, 8), "\n").document;
+    assert_eq!(after.text, "See here\n now\nNext");
+    assert_eq!(reopen(&after).hyperlinks.len(), 1);
+    // A whole link goes with the text around it; its relationship is left unused.
+    let gone = rr(&linked, range(&linked, 0, 2, 1, 2), "").document;
+    assert_eq!(gone.text, "Sext");
+    assert!(reopen(&gone).can_edit && reopen(&gone).hyperlinks.is_empty());
+
+    let page = apply(&create("One\nTwo"), &[Operation::InsertPageBreak { paragraph_id: "p0".into(), offset: 1 }]);
+    let split = rr(&page, at(&page, 0, 2), "\n").document;
+    assert_eq!(split.text, "On\ne\nTwo");
+    assert_eq!(reopen(&split).page_breaks.len(), 1);
+    assert!(rr_err(&page, range(&page, 0, 0, 0, 2), "\n").contains("break"));
+}
+
+#[test]
+fn a_field_is_never_cut_but_the_text_beside_it_is() {
+    const FIELD: &str = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF x </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Table 1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    let d = sfix(&format!(r#"<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r>{FIELD}<w:r><w:t xml:space="preserve"> for more</w:t></w:r></w:p>"#));
+    assert!(d.can_edit, "{:?}", d.diagnostics);
+    assert_eq!(d.paragraphs[0].text, "See Table 1 for more");
+    // Which half the field goes to: at its own start, the one after the caret.
+    for (offset, half) in [(2, 1), (4, 1), (11, 0), (15, 0), (20, 0)] {
+        let split = rr(&d, at(&d, 0, offset), "\n").document;
+        assert_eq!(split.text.replacen('\n', "", 1), d.text, "{offset}");
+        let p = paragraphs_xml(&split);
+        assert_eq!(p.iter().position(|p| p.contains(FIELD)), Some(half), "{offset}: {p:?}");
+        assert!(reopen(&split).can_edit);
+    }
+    for offset in [5, 8, 10] {
+        assert!(rr_err(&d, at(&d, 0, offset), "\n").contains("split"), "{offset}");
+    }
+    assert!(rr_err(&d, range(&d, 0, 2, 0, 13), "\n").contains("field"));
+}
+
 #[test]
 fn preserves_unrelated_parts_and_local_text_node_namespaces() {
     let d = sfix(r#"<w:p><w:r><x:t xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main">Namespaced</x:t></w:r></w:p>"#);

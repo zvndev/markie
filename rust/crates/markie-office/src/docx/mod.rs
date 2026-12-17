@@ -665,7 +665,12 @@ fn unsupported_markup(root: &XmlElement, safe: &[usize]) -> Option<String> {
             // Rows must cover the declared grid; an empty tblGrid means every row covers the same span.
             let declared = word_child(Some(node), "tblGrid").map_or(0, |g| g.children.iter().filter(|n| is_word(n, "gridCol")).count() as u64);
             let columns = if declared > 0 { declared } else { rows.first().and_then(|r| table_span(r)).unwrap_or(0) };
-            if columns == 0 || columns > 63 || rows.is_empty() || rows.len() > 1000 || rows.len() as u64 * columns > 20000 || names.first() != Some(&"tblPr") || names.get(1) != Some(&"tblGrid") || rows.iter().any(|r| table_span(r) != Some(columns)) {
+            // The format requires w:tblPr then w:tblGrid, and Word always writes both, but other
+            // tools leave either out. Each may appear once, in that order, before the rows; a
+            // missing grid is worked out from the cells (display::table_layout).
+            let once_at = |name: &str, at: usize| names.iter().filter(|n| **n == name).count() <= 1 && names.iter().position(|n| *n == name).is_none_or(|i| i == at);
+            let heads_ok = once_at("tblPr", 0) && once_at("tblGrid", usize::from(names.first() == Some(&"tblPr")));
+            if columns == 0 || columns > 63 || rows.is_empty() || rows.len() > 1000 || rows.len() as u64 * columns > 20000 || !heads_ok || rows.iter().any(|r| table_span(r) != Some(columns)) {
                 return Some(node.name.clone());
             }
         }

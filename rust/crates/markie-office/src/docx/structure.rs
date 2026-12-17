@@ -220,7 +220,7 @@ pub(crate) fn replace_docx_source_range(state: &State, start: &TextPosition, end
 }
 
 /// `\s+name\s*=\s*(["'])...\1` removed from an opening tag.
-fn remove_attribute(opening: &str, name: &str) -> String {
+pub(crate) fn remove_attribute(opening: &str, name: &str) -> String {
     let mut from = 0;
     while let Some(rel) = opening[from..].find(name) {
         let at = from + rel;

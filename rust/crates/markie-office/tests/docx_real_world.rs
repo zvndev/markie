@@ -189,6 +189,45 @@ fn opens_word_and_google_table_shapes_editable_and_verbatim() {
     assert_eq!(document_xml(&output), document_xml(&bytes).replace("<w:t>Two</w:t>", r#"<w:t xml:space="preserve">Deux</w:t>"#));
 }
 #[test]
+fn opens_tables_without_a_grid_editable_and_works_out_their_columns() {
+    let cell = |text: &str, props: &str| format!(r#"<w:tc><w:tcPr>{props}</w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"#);
+    let w = |twips: u32| format!(r#"<w:tcW w:w="{twips}" w:type="dxa"/>"#);
+    // No w:tblGrid: the columns come from the cells' own widths, a merged cell's width shared among its columns.
+    let no_grid = format!(r#"<w:tbl><w:tblPr><w:tblW w:w="6000" w:type="dxa"/></w:tblPr><w:tr>{}{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>"#,
+        cell("One", &w(1000)), cell("Two", &w(2000)), cell("Three", &w(3000)), cell("Wide", &format!(r#"{}<w:gridSpan w:val="2"/>"#, w(3000))), cell("Four", &w(3000)));
+    // Neither w:tblPr nor w:tblGrid, and no widths: the columns split a page's text width.
+    let bare = format!("<w:tbl><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>", cell("A", ""), cell("B", ""), cell("C", ""), cell("D", ""));
+    // Unsized columns share what the table's width leaves; pct widths are shares of it.
+    let mixed = format!(r#"<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tr>{}{}{}</w:tr></w:tbl>"#,
+        cell("Half", r#"<w:tcW w:w="2500" w:type="pct"/>"#), cell("Auto", r#"<w:tcW w:w="0" w:type="auto"/>"#), cell("Other", ""));
+    // A row that starts late takes its w:wBefore width for the skipped column.
+    let late = format!(r#"<w:tbl><w:tblPr/><w:tr>{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val="1"/><w:wBefore w:w="1500" w:type="dxa"/></w:trPr>{}</w:tr></w:tbl>"#,
+        cell("Left", ""), cell("Right", &w(4500)), cell("Late", &w(4500)));
+    let bytes = plain(&format!("{no_grid}{bare}{mixed}{late}<w:p/>"));
+    let d = open(&bytes);
+    assert!(d.can_edit, "{:?}", d.diagnostics);
+    let grids: Vec<&[f64]> = d.tables.iter().map(|t| t.display.grid_points.as_slice()).collect();
+    assert_eq!(grids, [&[50.0, 100.0, 150.0][..], &[234.0, 234.0], &[200.0, 100.0, 100.0], &[75.0, 225.0]]);
+    // An edit changes only its own text: Markie adds no grid to a table that had none.
+    let output = export(&replace(&d, &run_of(&d, "Two").id, "Deux"));
+    assert_eq!(document_xml(&output), document_xml(&bytes).replace("<w:t>Two</w:t>", r#"<w:t xml:space="preserve">Deux</w:t>"#));
+    assert_eq!(reopen(&replace(&d, &run_of(&d, "D").id, "Dee")).tables[1].rows[1].cells.len(), 2);
+}
+#[test]
+fn keeps_tables_with_misplaced_or_doubled_heads_or_ragged_rows_read_only() {
+    let cell = "<w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>";
+    for markup in [
+        format!("<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tblPr/><w:tr>{cell}</w:tr></w:tbl><w:p/>"),
+        format!("<w:tbl><w:tblPr/><w:tblPr/><w:tr>{cell}</w:tr></w:tbl><w:p/>"),
+        format!("<w:tbl><w:tblGrid/><w:tblGrid/><w:tr>{cell}</w:tr></w:tbl><w:p/>"),
+        format!("<w:tbl><w:tr>{cell}</w:tr><w:tblPr/></w:tbl><w:p/>"),
+        format!("<w:tbl><w:tr>{cell}{cell}</w:tr><w:tr>{cell}</w:tr></w:tbl><w:p/>"),
+    ] {
+        let bytes = plain(&markup); let d = open(&bytes);
+        assert!(!d.can_edit, "{markup}"); assert_eq!(export(&d), bytes);
+    }
+}
+#[test]
 fn still_keeps_unsupported_shapes_read_only_and_byte_identical() {
     for markup in [
         r#"<w:p><w:pPr><w:jc w:val="center"/><w:pPrChange w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,

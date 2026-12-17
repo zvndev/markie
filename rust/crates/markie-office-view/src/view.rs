@@ -410,6 +410,8 @@ pub struct WordView {
     pub(crate) inputs: Inputs,
     pub(crate) find_index: usize,
     pub(crate) find_receipt: Option<String>,
+    /// The person has read what stays as it is in this file.
+    locked_note_closed: bool,
     _find_subscriptions: [Subscription; 2],
     /// The toolbar's font-size field (Electron's `<input type=number>`).
     size_field: Entity<InputState>,
@@ -660,6 +662,7 @@ impl WordView {
             inputs,
             find_index: 0,
             find_receipt: None,
+            locked_note_closed: false,
             _find_subscriptions: [find, replace],
             size_field,
             _size_sub: size_sub,
@@ -935,7 +938,7 @@ impl WordView {
     fn beyond_line(&self, target: &TextPosition, down: bool) -> bool {
         let focus = &self.editor.focus;
         let (Some(at), Some(from)) = (self.editor.paragraph_index(&target.paragraph_id), self.editor.paragraph_index(&focus.paragraph_id)) else { return false };
-        if self.in_footnote(&target.paragraph_id) != self.in_footnote(&focus.paragraph_id) {
+        if !self.editor.story(&target.paragraph_id).flows_into(self.editor.story(&focus.paragraph_id)) {
             return false;
         }
         let (target_order, focus_order) = ((at, target.offset), (from, focus.offset));
@@ -966,13 +969,9 @@ impl WordView {
                 return Some(TextPosition { paragraph_id: focus.paragraph_id.clone(), offset });
             }
         }
-        let index = self.editor.paragraph_index(&focus.paragraph_id)?;
-        let paragraphs = &self.editor.doc().paragraphs;
         // The next or previous paragraph in the caret's story: the body and
-        // its endnotes, or the footnotes.
-        let footnote = self.in_footnote(&focus.paragraph_id);
-        let same = |p: &&Paragraph| self.in_footnote(&p.id) == footnote;
-        let other = if down { paragraphs[index + 1..].iter().find(same) } else { paragraphs[..index].iter().rev().find(same) }?;
+        // its endnotes, the footnotes, or a text box.
+        let other = self.editor.neighbor(&focus.paragraph_id, down)?;
         let end = self.editor.shown_text_str(other).len();
         let offset = match painted.get(&other.id).and_then(|p| p.line_of(0).map(|(_, lines)| (p, lines))) {
             Some((p, lines)) => p.index_on_line(if down { 0 } else { lines.saturating_sub(1) }, x, None).unwrap_or(if down { 0 } else { end }),
@@ -980,11 +979,6 @@ impl WordView {
             None => end,
         };
         Some(TextPosition { paragraph_id: other.id.clone(), offset })
-    }
-
-    /// Whether a paragraph is a footnote's, drawn at its page's foot.
-    fn in_footnote(&self, id: &str) -> bool {
-        self.editor.rich().notes.iter().any(|n| n.kind == NoteKind::Footnote && n.paragraph_ids.iter().any(|p| p == id))
     }
 
     fn move_line_edge(&mut self, end: bool, extend: bool) {
@@ -2764,6 +2758,24 @@ impl WordView {
             // Electron offers Export here; Markie RS has no export yet, and
             // Save never writes a read-only document.
             out.push(strip(theme.warning).child(format!("Read-only to protect unsupported {name} features. Saving keeps the unchanged original.")).into_any_element());
+        }
+        if doc.can_edit
+            && !editor.host_read_only
+            && !self.locked_note_closed
+            && let Some(text) = crate::editor::locked_note(doc)
+        {
+            out.push(
+                strip(theme.muted_foreground)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_1().child(text))
+                    .child(Button::new("close-locked-note").xsmall().ghost().label("Dismiss").on_click(cx.listener(|this, _, window, cx| {
+                        this.locked_note_closed = true;
+                        this.changed(window, cx);
+                    })))
+                    .into_any_element(),
+            );
         }
         if let Some(error) = &editor.error {
             out.push(

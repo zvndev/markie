@@ -2,13 +2,17 @@
 //! W3C XML and PKWARE APPNOTE. Ported from `src/lib/office/docx.ts`.
 //!
 //! This is NOT a Word-compatible layout or review engine. It safely edits a
-//! deliberately narrow subset; other documents open read-only. An untouched
-//! document exports its original bytes; edits rewrite only the parts they own.
+//! deliberately narrow subset. Content outside it (a text box, a footnote, a
+//! nested table) is locked: shown, saved as it arrived and not edited, while
+//! the rest of the file is (locks.rs). A file whose problem is not one such
+//! part opens read-only. An untouched document exports its original bytes;
+//! edits rewrite only the parts they own.
 
 mod edit;
 pub mod fonts;
 mod incremental;
 mod links;
+mod locks;
 mod media;
 mod parts;
 mod review;
@@ -25,6 +29,7 @@ use crate::zip::{DEFAULT_ZIP_LIMITS, ZipEntry, ZipLimits, read_zip, resolve_zip_
 use edit::*;
 use incremental::{BaseParaMeta, LiveOrigin, PatchedParagraph, StructuralPatch, collect_base_para_meta};
 use links::*;
+use locks::{Locks, editable_root, find_locks, no_list};
 use media::*;
 use parts::*;
 use review::*;
@@ -131,6 +136,7 @@ pub(crate) struct EditIndex {
     pub(crate) total_layout_derived_len_delta: isize,
     pub(crate) inline_images_by_para: HashMap<String, Vec<(usize, usize)>>,
     pub(crate) page_breaks_by_para: HashMap<String, Vec<usize>>,
+    pub(crate) notes_by_para: HashMap<String, Vec<usize>>,
     pub(crate) hyperlinks_by_para: HashMap<String, Vec<usize>>,
     pub(crate) base_paras: Vec<BaseParaMeta>,
     pub(crate) body_ns: Vec<(String, String)>,
@@ -172,6 +178,9 @@ pub struct DocxTextPatch {
 pub(crate) struct State {
     pub source: Arc<String>,
     pub identities: Arc<BTreeMap<usize, String>>,
+    /// The parts of `source` that are shown but never changed.
+    pub(crate) locks: Arc<Locks>,
+    pub(crate) locked_content: Arc<Vec<LockedContent>>,
     pub next_id: u64,
     pub entries: Arc<Vec<ZipEntry>>,
     pub main_part: String,
@@ -211,11 +220,12 @@ impl State {
             Arc::make_mut(&mut self.identities).insert(offset, id);
         }
     }
-    pub(crate) fn replace_source(&mut self, source: String, identities: BTreeMap<usize, String>) {
+    pub(crate) fn replace_source(&mut self, source: String, identities: BTreeMap<usize, String>, locks: Locks) {
         self.base_matches_original = source.len() == self.original_source.len() && source == *self.original_source;
         self.materialized_len = source.len();
         self.source = Arc::new(source);
         self.identities = Arc::new(identities);
+        self.locks = Arc::new(locks);
         self.pending_edits.clear();
         self.pending_invalidated.clear();
         self.structural_patches.clear();
@@ -335,7 +345,11 @@ impl State {
             if p.end < p.start || p.end > self.source.len() || (i > 0 && p.start < patches[i - 1].end) {
                 return Err(invalid("invalid-edit", "Overlapping source edits."));
             }
+            if self.locks.touched_by(p.start, p.end) {
+                return Err(locked_content());
+            }
         }
+        let locks = self.locks.shifted(patches.iter().map(|p| (p.start, p.end, p.text.len())));
         let mut identities = BTreeMap::new();
         for (offset, id) in self.identities.iter() {
             let mut displacement: isize = 0;
@@ -383,7 +397,7 @@ impl State {
         source.push_str(&self.source[cursor..]);
         debug_assert_eq!(source.len(), self.materialized_len);
         let mut next = self.clone();
-        next.replace_source(source, identities);
+        next.replace_source(source, identities, locks);
         index_docx_identities(&mut next)?;
         Ok(next)
     }
@@ -442,6 +456,15 @@ impl State {
 pub struct DocxDocument {
     pub doc: RichDocument,
     state: State,
+}
+
+impl DocxDocument {
+    /// The XML of each part that stays as it is, in document order. No edit
+    /// changes any of it, which is what the random-edit tests check.
+    pub fn locked_source(&self) -> Result<Vec<String>> {
+        let state = self.state.materialize()?;
+        Ok(state.locks.ranges().map(|(start, end)| state.source[start..end].to_string()).collect())
+    }
 }
 
 impl std::ops::Deref for DocxDocument {
@@ -604,8 +627,8 @@ fn content_types(root: &XmlElement, names: &[String]) -> Result<Vec<(String, Str
 /// A paragraph's runs in document order, read once. Word writes a text box
 /// or shape twice, in `mc:Choice` for itself and in `mc:Fallback` for older
 /// readers, so the fallback copy is skipped. A text box's own paragraphs are
-/// not the paragraph's runs: they are drawn in the box (drawing.rs). Files
-/// with either are read-only.
+/// not the paragraph's runs: they are drawn in the box (drawing.rs). Both
+/// are locked (locks.rs).
 fn runs_once(paragraph: &XmlElement) -> Vec<&XmlElement> {
     let mut result = Vec::new();
     let mut stack = vec![paragraph];
@@ -658,6 +681,8 @@ const EDITED_PROPERTY_CONTAINERS: &[&str] = &["pPr", "rPr", "sectPr"];
 const SAFE_OFFICE_DEPENDENCIES: &[&str] = &[
     "officeDocument", "styles", "theme", "fontTable", "settings", "webSettings", "extended-properties", "custom-properties", "comments",
     "numbering", "image", "header", "footer", "font", "customXml", "customXmlProps",
+    // Shown by locked content, or not at all, and never rewritten.
+    "footnotes", "endnotes", "chart", "chartUserShapes", "diagramData", "diagramLayout", "diagramQuickStyle", "diagramColors", "glossaryDocument",
 ];
 const SAFE_EXTENSION_DEPENDENCIES: &[&str] = &[
     "http://schemas.microsoft.com/office/2007/relationships/stylesWithEffects",
@@ -667,6 +692,10 @@ const SAFE_EXTENSION_DEPENDENCIES: &[&str] = &[
     "http://schemas.microsoft.com/office/2011/relationships/commentsExtended",
     "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds",
     "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible",
+    "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing",
+    "http://schemas.microsoft.com/office/2011/relationships/chartStyle",
+    "http://schemas.microsoft.com/office/2011/relationships/chartColorStyle",
+    "http://schemas.microsoft.com/office/2014/relationships/chartEx",
 ];
 const BINARY_DEPENDENCIES: &[&str] = &["image", "thumbnail", "font"];
 
@@ -703,15 +732,6 @@ fn is_horizontal_rule_pict(node: &XmlElement) -> bool {
 }
 fn safe_horizontal_rules(root: &XmlElement) -> Vec<usize> {
     xml_descendants(root).into_iter().filter(|n| is_word(n, "pict") && is_horizontal_rule_pict(n)).map(|n| n.start).collect()
-}
-
-/// Generator templates ship separator-only footnote/endnote parts.
-fn is_separator_only_notes(root: &XmlElement, kind: &str) -> bool {
-    let note = if kind == "footnotes" { "footnote" } else { "endnote" };
-    if !is_word(root, kind) || root.children.len() > 8 {
-        return false;
-    }
-    root.children.iter().all(|n| is_word(n, note) && ["separator", "continuationSeparator", "continuationNotice"].contains(&own(Some(n), "type").unwrap_or("")))
 }
 
 fn has_story_review_state(root: &XmlElement) -> bool {
@@ -760,9 +780,24 @@ fn ignorable_list(value: &str) -> bool {
         && parts.iter().filter(|p| !p.is_empty()).all(|p| crate::xml::valid_name(p) && !p.contains(':'))
 }
 
-fn unsupported_markup(root: &XmlElement, safe: &[usize]) -> Option<String> {
-    let mut bookmark_starts: HashMap<String, (usize, String)> = HashMap::new();
-    let mut bookmark_ends: HashMap<String, (usize, String)> = HashMap::new();
+/// The first unsupported markup outside the locked parts, by element name.
+fn unsupported_markup(state: &State) -> Result<Option<String>> {
+    let shown = editable_root(state)?;
+    let safe = safe_drawings(state, &shown)?;
+    if let Some((_, name)) = markup_problems(&shown, &safe).into_iter().next() {
+        return Ok(Some(name));
+    }
+    // Fields pair up across the whole body, in and out of the locked parts.
+    let fields = if state.locks.is_empty() { scan_docx_fields(&shown) } else { scan_docx_fields(&parse_xml(&state.source)?) };
+    Ok(fields.problem.map(|_| "w:fldChar".into()))
+}
+
+/// Everything outside the text-editing subset: where it starts, and the
+/// element that has it (a child that may not be there is named by its parent).
+fn markup_problems(root: &XmlElement, safe: &[usize]) -> Vec<(usize, String)> {
+    let mut problems: Vec<(usize, String)> = Vec::new();
+    let mut bookmark_starts: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut bookmark_ends: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let skipped: HashSet<usize> = safe.iter().copied().collect();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -771,14 +806,12 @@ fn unsupported_markup(root: &XmlElement, safe: &[usize]) -> Option<String> {
         }
         if any_word(node) && PROPERTY_CONTAINERS.contains(&node.local_name.as_str()) && node.start != root.start {
             if let Some(p) = unsupported_properties(node) {
-                return Some(p);
+                problems.push((node.start, p));
             }
             continue;
         }
-        for child in node.children.iter().rev() {
-            stack.push(child);
-        }
         let local = node.local_name.as_str();
+        let mut bad = |at: usize| problems.push((at, node.name.clone()));
         if is_word(node, "bookmarkStart") || is_word(node, "bookmarkEnd") {
             let id = own(Some(node), "id");
             let id_ok = id.is_some_and(|i| {
@@ -786,32 +819,33 @@ fn unsupported_markup(root: &XmlElement, safe: &[usize]) -> Option<String> {
                 digits(d) && d.len() <= 10
             });
             let seen = if local == "bookmarkStart" { &mut bookmark_starts } else { &mut bookmark_ends };
-            if !id_ok || seen.contains_key(id.unwrap()) {
-                return Some(node.name.clone());
-            }
-            if local == "bookmarkStart" && own(Some(node), "name").is_none() {
-                return Some(node.name.clone());
+            if !id_ok || seen.contains_key(id.unwrap()) || (local == "bookmarkStart" && own(Some(node), "name").is_none()) {
+                bad(node.start);
+                continue;
             }
             seen.insert(id.unwrap().to_string(), (node.start, node.name.clone()));
         }
-        let Some(allowed_attrs) = allowed_attributes(local).filter(|_| any_word(node)) else { return Some(node.name.clone()) };
-        if (local == "proofErr" || local == "lastRenderedPageBreak") && !valid_derived_marker(node) {
-            return Some(node.name.clone());
-        }
-        if local == "br" && (!matches!(own(Some(node), "type"), None | Some("page" | "textWrapping" | "column")) || !matches!(own(Some(node), "clear"), None | Some("none" | "left" | "right" | "all"))) {
-            return Some(node.name.clone());
-        }
-        if local == "fldChar" && !["begin", "separate", "end"].contains(&own(Some(node), "fldCharType").unwrap_or("")) {
-            return Some(node.name.clone());
+        let Some(allowed_attrs) = allowed_attributes(local).filter(|_| any_word(node)) else {
+            bad(node.start);
+            continue;
+        };
+        if (local == "proofErr" || local == "lastRenderedPageBreak") && !valid_derived_marker(node)
+            || local == "br" && (!matches!(own(Some(node), "type"), None | Some("page" | "textWrapping" | "column")) || !matches!(own(Some(node), "clear"), None | Some("none" | "left" | "right" | "all")))
+            || local == "fldChar" && !["begin", "separate", "end"].contains(&own(Some(node), "fldCharType").unwrap_or(""))
+        {
+            bad(node.start);
+            continue;
         }
         let allowed = allowed_children(local).unwrap_or(&[]);
-        if node.children.iter().any(|c| !any_word(c) || c.namespace != node.namespace || !allowed.contains(&c.local_name.as_str())) {
-            return Some(node.name.clone());
+        let fits = |c: &XmlElement| any_word(c) && c.namespace == node.namespace && allowed.contains(&c.local_name.as_str());
+        for child in node.children.iter().filter(|c| !fits(c)) {
+            bad(child.start);
+        }
+        for child in node.children.iter().rev().filter(|c| fits(c)) {
+            stack.push(child);
         }
         let text_node = ["t", "delText", "instrText"].contains(&local);
-        if !text_node && !ws_only(&node.text) {
-            return Some(node.name.clone());
-        }
+        let stray_text = !text_node && !ws_only(&node.text);
         let bad_attr = node.attributes.iter().any(|a| {
             a.namespace != XMLNS_NAMESPACE
                 && !(text_node && a.namespace == XML_NAMESPACE && a.local_name == "space" && (a.value == "default" || a.value == "preserve"))
@@ -821,20 +855,14 @@ fn unsupported_markup(root: &XmlElement, safe: &[usize]) -> Option<String> {
                 && !(local == "document" && a.namespace == MC && a.local_name == "Ignorable" && ignorable_list(&a.value))
                 && !(["p", "tr"].contains(&local) && a.namespace == W14 && (a.local_name == "paraId" || a.local_name == "textId") && a.value.len() == 8 && a.value.bytes().all(|b| b.is_ascii_hexdigit()))
         });
-        if bad_attr {
-            return Some(node.name.clone());
-        }
-        let names: Vec<&str> = node.children.iter().map(|c| c.local_name.as_str()).collect();
+        // The order of what may be here, whatever else is.
+        let names: Vec<&str> = node.children.iter().filter(|c| fits(c)).map(|c| c.local_name.as_str()).collect();
         let props = format!("{local}Pr");
         let structure_bad = (local == "document" && names != ["body"])
             || (local == "body" && (names.iter().filter(|n| **n == "sectPr").count() > 1 || (names.contains(&"sectPr") && names.last() != Some(&"sectPr"))))
             || ((local == "p" || local == "r") && (names.iter().filter(|n| **n == props).count() > 1 || (names.contains(&props.as_str()) && names[0] != props)));
-        if structure_bad {
-            return Some(node.name.clone());
-        }
-        if local == "r" && names.contains(&"commentReference") && (names.contains(&"t") || names.iter().filter(|n| **n == "commentReference").count() != 1) {
-            return Some(node.name.clone());
-        }
+        let comment_bad = local == "r" && names.contains(&"commentReference") && (names.contains(&"t") || names.iter().filter(|n| **n == "commentReference").count() != 1);
+        let mut table_bad = false;
         if local == "tbl" {
             let rows: Vec<&XmlElement> = node.children.iter().filter(|n| is_word(n, "tr")).collect();
             // Rows must cover the declared grid; an empty tblGrid means every row covers the same span.
@@ -845,32 +873,40 @@ fn unsupported_markup(root: &XmlElement, safe: &[usize]) -> Option<String> {
             // missing grid is worked out from the cells (display::table_layout).
             let once_at = |name: &str, at: usize| names.iter().filter(|n| **n == name).count() <= 1 && names.iter().position(|n| *n == name).is_none_or(|i| i == at);
             let heads_ok = once_at("tblPr", 0) && once_at("tblGrid", usize::from(names.first() == Some(&"tblPr")));
-            if columns == 0 || columns > 63 || rows.is_empty() || rows.len() > 1000 || rows.len() as u64 * columns > 20000 || !heads_ok || rows.iter().any(|r| table_span(r) != Some(columns)) {
-                return Some(node.name.clone());
-            }
+            table_bad = columns == 0 || columns > 63 || rows.is_empty() || rows.len() > 1000 || rows.len() as u64 * columns > 20000 || !heads_ok || rows.iter().any(|r| table_span(r) != Some(columns));
         }
-        if local == "tr" && (!names.contains(&"tc") || names[names.iter().position(|n| *n == "tc").unwrap()..].iter().any(|n| *n != "tc")) {
-            return Some(node.name.clone());
-        }
-        if local == "tc" && (!names.contains(&"p") || names.last() != Some(&"p") || names.iter().filter(|n| **n == "tcPr").count() > 1 || (names.contains(&"tcPr") && names[0] != "tcPr")) {
-            return Some(node.name.clone());
+        let row_bad = local == "tr" && (!names.contains(&"tc") || names[names.iter().position(|n| *n == "tc").unwrap()..].iter().any(|n| *n != "tc"));
+        let cell_bad = local == "tc" && (!names.contains(&"p") || names.last() != Some(&"p") || names.iter().filter(|n| **n == "tcPr").count() > 1 || (names.contains(&"tcPr") && names[0] != "tcPr"));
+        if stray_text || bad_attr || structure_bad || comment_bad || table_bad || row_bad || cell_bad {
+            bad(node.start);
         }
     }
     for (id, (start, name)) in &bookmark_starts {
-        match bookmark_ends.get(id) {
-            Some((end, _)) if *end > *start => {}
-            _ => return Some(name.clone()),
+        if bookmark_ends.get(id).is_none_or(|(end, _)| end <= start) {
+            problems.push((*start, name.clone()));
         }
     }
-    for (id, (_, name)) in &bookmark_ends {
-        if !bookmark_starts.contains_key(id) {
-            return Some(name.clone());
+    for (id, (start, name)) in &bookmark_ends {
+        if bookmark_starts.get(id).is_none_or(|(s, _)| start <= s) {
+            problems.push((*start, name.clone()));
         }
     }
-    if scan_docx_fields(root).problem.is_some() {
-        return Some("w:fldChar".into());
+    problems
+}
+
+/// Numbered paragraphs whose list this reader cannot count. One that turns
+/// its style's numbering off is in no list.
+fn unresolved_numbering(state: &State, root: &XmlElement) -> Result<Vec<usize>> {
+    let numbering = inspect_docx_numbering(state)?;
+    if numbering.problem.is_some() {
+        return Ok(Vec::new());
     }
-    None
+    let unresolved = |n: &XmlElement| {
+        let definition = numbering.definitions.iter().find(|(id, _)| Some(id.as_str()) == val(word_child(Some(n), "numId")));
+        let ilvl = val(word_child(Some(n), "ilvl")).unwrap_or("0");
+        definition.is_none() || !(ilvl.len() == 1 && digits(ilvl)) || !definition.unwrap().1.contains_key(&ilvl.parse::<u32>().unwrap_or(99))
+    };
+    Ok(xml_descendants(root).into_iter().filter(|n| is_word(n, "numPr") && !no_list(n) && unresolved(n)).map(|n| n.start).collect())
 }
 
 fn safe_drawings(state: &State, root: &XmlElement) -> Result<Vec<usize>> {
@@ -913,8 +949,8 @@ fn join_neighbors(paragraphs: &mut [Paragraph], blocks: &[Block], tables: &[Tabl
     }
 }
 
-/// The page breaks of a read-only file, in the paragraphs the snapshot
-/// shows and over the runs it reads (`runs_once`), with offsets in their
+/// The page breaks of a file that is read-only or has locked parts, in the
+/// paragraphs the snapshot shows and over the runs it reads (`runs_once`), with offsets in their
 /// text. A break in a text box's paragraph is left out, as Word ignores it.
 fn shown_page_breaks(state: &mut State, root: &XmlElement, drawings: Option<&drawing::Drawings>) -> Vec<PageBreakInfo> {
     let all = xml_descendants(root);
@@ -959,7 +995,7 @@ fn shown_page_breaks(state: &mut State, root: &XmlElement, drawings: Option<&dra
 }
 
 /// Body blocks in order, with content controls and custom XML unwrapped.
-/// Files that have them open read-only, so these blocks are only shown.
+/// The blocks in those are locked: only shown.
 fn display_blocks(container: &XmlElement) -> Vec<&XmlElement> {
     let mut out = Vec::new();
     for n in &container.children {
@@ -977,8 +1013,8 @@ fn display_blocks(container: &XmlElement) -> Vec<&XmlElement> {
 }
 
 /// A table and, after it, the tables in its cells, depth first. A cell that
-/// holds a table lists its blocks in order; its `paragraph_ids` stay its own
-/// paragraphs, as the editing paths read them.
+/// holds more than paragraphs lists its blocks in order; its `paragraph_ids`
+/// stay its own paragraphs, as the editing paths read them.
 fn read_table(table: &XmlElement, state: &State, layouts: &HashMap<usize, display::TableLayout>, paragraph_ids: &HashMap<usize, String>, out: &mut Vec<Table>) {
     let layout = layouts.get(&table.start);
     let id = |n: &XmlElement| state.identities.get(&n.start).cloned().unwrap_or_default();
@@ -996,7 +1032,7 @@ fn read_table(table: &XmlElement, state: &State, layouts: &HashMap<usize, displa
                 .enumerate()
                 .map(|(c, cell)| {
                     let inner = display_blocks(cell);
-                    let blocks = if inner.iter().any(|n| is_word(n, "tbl")) {
+                    let blocks = if holds_more_than_paragraphs(cell) {
                         nested.extend(inner.iter().copied().filter(|n| is_word(n, "tbl")));
                         inner.iter().map(|n| if is_word(n, "tbl") { Block::Table(id(n)) } else { Block::Paragraph(paragraph_ids.get(&n.start).cloned().unwrap_or_default()) }).collect()
                     } else {
@@ -1011,31 +1047,36 @@ fn read_table(table: &XmlElement, state: &State, layouts: &HashMap<usize, displa
                 .collect(),
         })
         .collect();
-    out.push(Table { id: id(table), rows, display: layout.map(|l| l.table.clone()).unwrap_or_default() });
+    out.push(Table { id: id(table), rows, locked: state.locks.holds(table.start), display: layout.map(|l| l.table.clone()).unwrap_or_default() });
     for inner in nested {
         read_table(inner, state, layouts, paragraph_ids, out);
     }
+}
+
+/// Whether a cell shows a nested table, or paragraphs in a content control.
+pub(crate) fn holds_more_than_paragraphs(cell: &XmlElement) -> bool {
+    display_blocks(cell).len() != cell.children.iter().filter(|n| is_word(n, "p")).count()
 }
 
 fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<String, String>, revision: u64) -> Result<DocxDocument> {
     let root = parse_xml(&state.source)?;
     index_docx_identities(&mut state)?;
     let editable = !diagnostics.iter().any(|d| d.severity == Severity::Warning);
+    let locks = Arc::clone(&state.locks);
     let revisions = inspect_docx_revisions(&state)?;
-    let hyperlinks = inspect_docx_hyperlinks(&mut state)?;
+    let hyperlinks = if locks.is_empty() { inspect_docx_hyperlinks(&mut state)? } else { shown_docx_hyperlinks(&mut state, &root)? };
     let mut page_breaks = inspect_docx_page_breaks(&mut state)?;
     let fields = scan_docx_fields(&root);
     let numbering = inspect_docx_numbering(&state)?.definitions;
     let resolver = StyleResolver::new(&state)?;
-    // Pictures, and the floating objects of a file outside the editable
-    // picture subset (drawing.rs). Display only: such files are read-only.
+    // Pictures, and the floating objects and pictures outside the editable
+    // subset (drawing.rs). Those are display only.
     let inspected = inspect_docx_images(&state)?;
-    let drawings = if shows_drawings(&root, &inspected) { Some(drawing::read_drawings(&state, &root, resolver.theme())?) } else { None };
-    // A break outside the editable subset (a line break in a text box, a
-    // page break in a hyperlink) leaves the file read-only and the strict
-    // reader with no breaks. Its page breaks are still shown, as the
+    let drawings = if shows_drawings(&state, &root, &inspected) { Some(drawing::read_drawings(&state, &root, resolver.theme(), &inspected.images)?) } else { None };
+    // The strict reader leaves out the breaks in locked parts, and reads none
+    // when it finds one it cannot edit. They are still shown, as the
     // paragraphs below read their runs. Display only.
-    if page_breaks.problem.is_some() {
+    if page_breaks.problem.is_some() || !locks.is_empty() {
         page_breaks.breaks = shown_page_breaks(&mut state, &root, drawings.as_ref());
     }
     let revision_for_run = |r: &XmlElement| revisions.ranges.iter().find(|range| r.start > range.node.start && r.end < range.node.end);
@@ -1093,7 +1134,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             let mut display = display::run_display(&resolver, table_run, style_id.as_deref(), val(word_child(props, "rStyle")), props);
             display.note_mark = note_marks.mark_in(r);
             let run_breaks: Vec<&PageBreakInfo> = page_breaks.breaks.iter().filter(|b| b.run_start == r.start).collect();
-            if !original && text_editable && !tracked && !pending_paragraph {
+            let typeable = text_editable && !tracked && !original && !pending_paragraph && !locks.holds(r.start);
+            if typeable {
                 let t = text_node.unwrap();
                 let break_after_text = run_breaks.iter().map(|b| b.node_start > t.start).collect();
                 edit_index.run_nodes.insert(
@@ -1115,7 +1157,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             }
             Run {
                 display,
-                can_edit: editable && text_editable && !tracked && !original && !pending_paragraph,
+                can_edit: editable && typeable,
                 hyperlink_id: hyperlink.map(|h| h.id.clone()),
                 target: hyperlink.map(|h| h.target.clone()),
                 page_breaks: run_breaks.into_iter().map(|b| RunPageBreak { id: b.id.clone(), offset: b.local_offset }).collect(),
@@ -1196,6 +1238,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
             revision_ids: revisions.ranges.iter().filter(|r| r.paragraph_start == p.start).map(|r| r.revision.id.clone()).collect(),
             runs,
             id,
+            locked: locks.holds(p.start),
             display: paragraph_display,
         });
     }
@@ -1206,7 +1249,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let floats = drawings.as_ref().map_or(vec![], |d| d.floats.clone());
     let box_tables: HashSet<&str> = floats.iter().flat_map(|f| &f.shapes).flat_map(|s| s.text.iter().flat_map(|t| &t.blocks)).filter_map(|b| if let Block::Table(id) = b { Some(id.as_str()) } else { None }).collect();
     // Body tables and text boxes' tables, each followed by the tables nested
-    // in its cells (display only: a file with a nested table opens read-only).
+    // in its cells.
     let mut tables: Vec<Table> = Vec::new();
     for table in body_blocks
         .iter()
@@ -1215,9 +1258,13 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     {
         read_table(table, &state, &table_layouts, &paragraph_ids, &mut tables);
     }
+    // Where each of the body's own tables is in `tables`, for the edit index.
+    let mut table_index: HashMap<usize, usize> = HashMap::new();
     if editable {
-        for (t_idx, table) in body.children.iter().filter(|n| is_word(n, "tbl")).enumerate() {
-            if let Some(layout) = table_layouts.get(&table.start) {
+        let places: HashMap<&str, usize> = tables.iter().enumerate().map(|(i, t)| (t.id.as_str(), i)).collect();
+        table_index = body.children.iter().filter(|n| is_word(n, "tbl")).filter_map(|t| Some((t.start, *places.get(state.identities.get(&t.start)?.as_str())?))).collect();
+        for table in body.children.iter().filter(|n| is_word(n, "tbl")) {
+            if let (Some(layout), Some(&t_idx)) = (table_layouts.get(&table.start), table_index.get(&table.start)) {
                 for (r_idx, cells) in layout.cells.iter().enumerate() {
                     for (c_idx, (_, paragraph_layers, run_layers)) in cells.iter().enumerate() {
                         if !paragraph_layers.is_empty() || !run_layers.is_empty() {
@@ -1255,9 +1302,12 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     }
     let reference = |at: usize| {
         let span = spans.get(spans.partition_point(|s| s.0 < at).checked_sub(1)?)?;
-        (at < span.1).then(|| NoteReference { paragraph_id: span.2.to_string(), offset: span.3 })
+        (at < span.1).then(|| NoteReference { paragraph_id: span.2.to_string(), run_id: state.identities.get(&span.0).cloned().unwrap_or_default(), offset: span.3 })
     };
     let (notes, note_paragraphs) = notes::read_notes(&state, &resolver, &note_marks, &reference);
+    for (index, mark) in notes.iter().enumerate().filter_map(|(i, n)| Some((i, n.reference.as_ref()?))) {
+        edit_index.notes_by_para.entry(mark.paragraph_id.clone()).or_default().push(index);
+    }
     paragraphs.extend(note_paragraphs);
     // Where Word draws each inline picture: at its run, on the text's baseline.
     let inline_drawings: HashSet<usize> = xml_descendants(&root).into_iter().filter(|n| is_word(n, "drawing") && n.children.iter().any(|c| c.local_name == "inline")).map(|n| n.start).collect();
@@ -1296,7 +1346,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     }
     if editable {
         let (body_ns, base_paras, total_derived_len_delta, total_layout_derived_len_delta) =
-            collect_base_para_meta(&state, &root, &fields, &edit_index.derived_by_para, &para_starts);
+            collect_base_para_meta(&state, &root, &fields, &edit_index.derived_by_para, &para_starts, &table_index);
         edit_index.body_ns = body_ns;
         edit_index.base_paras = base_paras;
         edit_index.total_derived_len_delta = total_derived_len_delta;
@@ -1334,6 +1384,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         notes,
         metadata,
         diagnostics,
+        locked: state.locked_content.to_vec(),
         can_edit: editable,
         revision,
         modified: state.modified(),
@@ -1430,6 +1481,8 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
     let mut state = State {
         source: Arc::clone(&source_arc),
         identities: Arc::new(BTreeMap::new()),
+        locks: Arc::default(),
+        locked_content: Arc::default(),
         next_id: 0,
         entries,
         main_part: main_part.clone(),
@@ -1453,13 +1506,16 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
         encodings: Arc::new(HashMap::new()),
     };
     index_docx_identities(&mut state)?;
+    find_locks(&mut state)?;
     let hyperlinks = inspect_docx_hyperlinks(&mut state)?;
     let page_breaks = inspect_docx_page_breaks(&mut state)?;
     let media = inspect_docx_images(&state)?;
-    let safe = safe_drawings(&state, root)?;
     let main = |d: Diagnostic| d.with_part(main_part.clone());
-    if let Some(unsupported) = unsupported_markup(root, &safe) {
+    if let Some(unsupported) = unsupported_markup(&state)? {
         diagnostics.push(main(Diagnostic::warning("unsupported-markup", format!("Read-only: {unsupported} contains markup outside the safe text-editing subset."))));
+    }
+    if !state.locks.is_empty() && !xml_descendants(root).iter().any(|n| is_word(n, "p") && !state.locks.holds(n.start)) {
+        diagnostics.push(main(Diagnostic::warning("unsupported-markup", "Read-only: nothing in this file is outside the parts this editor can only show.")));
     }
     if let Some(p) = media.problem {
         diagnostics.push(main(Diagnostic::warning("unsupported-image", format!("Read-only: {p}"))));
@@ -1497,7 +1553,13 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
             if rel.external && [R, R_STRICT].iter().any(|ns| rel.kind == format!("{ns}/hyperlink")) && preservable_docx_hyperlink_target(Some(&rel.target)) {
                 continue;
             }
-            if (kind == "footnotes" || kind == "endnotes") && !rel.external && root_of(&rel.target).is_some_and(|r| is_separator_only_notes(r, kind)) {
+            // A linked picture is kept as a link, never fetched or shown.
+            if rel.external && [R, R_STRICT].iter().any(|ns| rel.kind == format!("{ns}/image")) {
+                continue;
+            }
+            // A chart keeps its numbers in a workbook of its own.
+            let of_chart = || type_of(part).is_some_and(|t| t.contains("chart"));
+            if !rel.external && kind == "package" && of_chart() {
                 continue;
             }
             let part_name = if part.is_empty() { "_rels/.rels".to_string() } else { part.clone() };
@@ -1547,12 +1609,7 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
         diagnostics.push(Diagnostic::warning("unsupported-comments", if p.starts_with("Read-only:") { p.to_string() } else { format!("Read-only: {p}") }));
     }
     let numbering = inspect_docx_numbering(&state)?;
-    let unresolved = xml_descendants(root).iter().filter(|n| is_word(n, "numPr")).any(|n| {
-        let definition = numbering.definitions.iter().find(|(id, _)| Some(id.as_str()) == val(word_child(Some(n), "numId")));
-        let ilvl = val(word_child(Some(n), "ilvl")).unwrap_or("0");
-        definition.is_none() || !(ilvl.len() == 1 && digits(ilvl)) || !definition.unwrap().1.contains_key(&ilvl.parse::<u32>().unwrap_or(99))
-    });
-    if numbering.problem.is_some() || unresolved {
+    if numbering.problem.is_some() || !unresolved_numbering(&state, &editable_root(&state)?)?.is_empty() {
         diagnostics.push(Diagnostic::warning("unsupported-numbering", format!("Read-only: {}", numbering.problem.unwrap_or("Paragraph numbering is unresolved or outside the supported levels."))));
     }
     let document = snapshot(state, diagnostics, metadata, 0)?;
@@ -1568,7 +1625,7 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
 }
 
 fn collect_paragraph_derived(state: &State, paragraph: &XmlElement, run_nodes: &mut HashMap<String, TextNode>) -> Result<Vec<DerivedPatch>> {
-    let nodes = xml_descendants(paragraph);
+    let nodes: Vec<&XmlElement> = xml_descendants(paragraph).into_iter().filter(|n| !state.locks.holds(n.start)).collect();
     if !nodes.iter().any(|n| is_word(n, "proofErr") || is_word(n, "lastRenderedPageBreak")) {
         return Ok(Vec::new());
     }
@@ -2068,6 +2125,13 @@ impl DocxDocument {
                     }
                 }
             }
+            if let Some(marks) = edit_index.notes_by_para.get(&p_id) {
+                for &note_idx in marks {
+                    if let Some(mark) = &mut self.doc.notes[note_idx].reference {
+                        mark.offset = p.runs.iter().take_while(|r| r.id != mark.run_id).map(|r| r.text.len()).sum();
+                    }
+                }
+            }
             if let Some(pb_indices) = edit_index.page_breaks_by_para.get(&p_id) {
                 let mut run_offset = 0usize;
                 for run in &p.runs {
@@ -2257,9 +2321,7 @@ pub fn replace_docx_range(document: &DocxDocument, range: &TextRange, text: &str
         return Err(err("edit-limit", "Range edit exceeds the document-part size limit."));
     }
     let candidate = result.state;
-    let root = parse_xml(&candidate.source)?;
-    let safe = safe_drawings(&candidate, &root)?;
-    if let Some(u) = unsupported_markup(&root, &safe) {
+    if let Some(u) = unsupported_markup(&candidate)? {
         return Err(err("unsupported-edit", &format!("Range edit produced unsupported markup: {u}.")));
     }
     let next = snapshot(candidate, document.diagnostics.clone(), document.metadata.clone(), document.revision + 1)?;
@@ -2366,8 +2428,7 @@ pub fn apply_docx_operations(document: &DocxDocument, operations: &[Operation]) 
         if next.part_overrides.iter().any(|(_, d)| d.len() > limits.max_entry_bytes) {
             return Err(err("edit-limit", "Document part edits exceed the size limit."));
         }
-        let media = inspect_docx_images(&next)?;
-        if let Some(p) = media.problem {
+        if let Some(p) = inspect_docx_images(&next)?.problem {
             return Err(err("unsupported-image", p));
         }
         if let Some(p) = inspect_docx_hyperlinks(&mut next)?.problem {
@@ -2376,10 +2437,7 @@ pub fn apply_docx_operations(document: &DocxDocument, operations: &[Operation]) 
         if let Some(p) = inspect_docx_page_breaks(&mut next)?.problem {
             return Err(err("unsupported-page-break", p));
         }
-        let root = parse_xml(&next.source)?;
-        let mut safe: Vec<usize> = media.images.iter().map(|i| i.drawing_start).collect();
-        safe.extend(safe_horizontal_rules(&root));
-        if let Some(u) = unsupported_markup(&root, &safe) {
+        if let Some(u) = unsupported_markup(&next)? {
             return Err(err("unsupported-edit", &format!("Operation produced unsupported markup: {u}.")));
         }
         if let Some(p) = inspect_docx_revisions(&next)?.problem {
@@ -2400,6 +2458,9 @@ pub fn export_docx(document: &DocxDocument) -> Result<Vec<u8>> {
     }
     if !document.can_edit {
         return Err(err("read-only", "Cannot export edits to an unsupported package."));
+    }
+    if state.pending_patches().iter().any(|p| state.locks.touched_by(p.start, p.end)) {
+        return Err(locked_content());
     }
     let source = state.materialize_source();
     // Rewritten XML parts keep the byte encoding (and BOM) they arrived with.
@@ -2424,27 +2485,27 @@ pub fn export_docx(document: &DocxDocument) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// An owned copy of a picture's bytes for the host to decode; never a remote URL.
-/// The editable pictures, or, when the file is outside the editable
-/// picture subset, every picture Word would show (read-only).
+/// The editable pictures and, when the file shows any other (a floating
+/// one, a chart's), every picture Word would show.
 fn shown_docx_images(state: &State) -> Result<Vec<InternalImage>> {
     let inspected = inspect_docx_images(state)?;
-    if !shows_drawings(&parse_xml(&state.source)?, &inspected) {
+    let root = parse_xml(&state.source)?;
+    if !shows_drawings(state, &root, &inspected) {
         return Ok(inspected.images);
     }
-    drawing::display_pictures(state)
+    drawing::display_pictures(state, &root, &inspected.images)
 }
 
 /// Whether a file's drawings are read for display (drawing.rs): when it
 /// holds a picture outside the editable subset, or VML other than a plain
-/// horizontal rule (a Word 2007 text box, picture or object). Either leaves
-/// the file read-only, so an editable file keeps its picture identities.
-/// `snapshot` and `shown_docx_images` follow this one rule, so the pictures'
-/// identities match.
-fn shows_drawings(root: &XmlElement, inspected: &ImageInspection) -> bool {
-    inspected.problem.is_some() || xml_descendants(root).iter().any(|n| (is_word(n, "pict") && !is_horizontal_rule_pict(n)) || is_word(n, "object"))
+/// horizontal rule (a Word 2007 text box, picture or object). `snapshot` and
+/// `shown_docx_images` follow this one rule, so the pictures' identities match.
+fn shows_drawings(state: &State, root: &XmlElement, inspected: &ImageInspection) -> bool {
+    inspected.problem.is_some()
+        || xml_descendants(root).iter().any(|n| (is_word(n, "pict") && !is_horizontal_rule_pict(n)) || is_word(n, "object") || (is_word(n, "drawing") && state.locks.holds(n.start)))
 }
 
+/// An owned copy of a picture's bytes for the host to decode; never a remote URL.
 pub fn get_docx_image_bytes(document: &DocxDocument, image_id: &str) -> Result<Vec<u8>> {
     let images = shown_docx_images(&document.state)?;
     let image = images.iter().find(|i| i.id == image_id).ok_or_else(|| err("invalid-image", "Unknown image identity."))?;
@@ -2480,6 +2541,8 @@ impl State {
         State {
             source: Arc::new(String::new()),
             identities: Arc::new(BTreeMap::new()),
+            locks: Arc::default(),
+            locked_content: Arc::default(),
             next_id: 0,
             entries: Arc::new(entries),
             main_part: main_part.into(),

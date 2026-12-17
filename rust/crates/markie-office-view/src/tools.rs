@@ -164,10 +164,11 @@ impl WordView {
                 let replacement = this.inputs.replace.read(cx).value().to_string();
                 let index = (!all && count != 0).then(|| this.find_index % count);
                 match this.editor.replace_found_text(&query, &replacement, index) {
-                    Ok(count) => {
+                    Ok((count, left)) => {
                         this.find_index = 0;
-                        let noun = if count == 1 { "match" } else { "matches" };
-                        this.find_receipt = Some(format!("Replaced {count} {noun}."));
+                        let noun = |n: usize| if n == 1 { "match" } else { "matches" };
+                        let kept = if left == 0 { String::new() } else { format!(" {left} {} in parts Markie can\u{2019}t edit yet stayed.", noun(left)) };
+                        this.find_receipt = Some(format!("Replaced {count} {}.{kept}", noun(count)));
                     }
                     Err(reason) => this.editor.error = Some(reason),
                 }

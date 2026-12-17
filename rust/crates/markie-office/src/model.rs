@@ -332,8 +332,31 @@ pub struct Paragraph {
     pub original_text: Option<String>,
     pub original_runs: Option<Vec<Run>>,
     pub revision_ids: Vec<String>,
+    /// Shown and kept, but not edited (DOCX): see `LockedContent`. A run in an
+    /// editable paragraph can be locked on its own, with `Run::can_edit`.
+    pub locked: bool,
     /// Display-only looks (DOCX).
     pub display: ParagraphDisplay,
+}
+
+/// A kind of content Markie shows and saves unchanged, but does not edit, in
+/// a Word file whose other content it does (DOCX).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockedContent {
+    CoverPage,
+    TableOfContents,
+    TextBox,
+    Shape,
+    Picture,
+    Chart,
+    Diagram,
+    EmbeddedObject,
+    Note,
+    Table,
+    Equation,
+    HiddenText,
+    TrackedChange,
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -517,6 +540,8 @@ pub struct TableRow {
 pub struct Table {
     pub id: String,
     pub rows: Vec<TableRow>,
+    /// Shown and kept, but not edited (DOCX): see `LockedContent`.
+    pub locked: bool,
     /// Display-only looks (DOCX).
     pub display: TableDisplay,
 }
@@ -584,8 +609,8 @@ pub enum NoteKind {
 }
 
 /// A footnote or endnote (DOCX). Display only: its paragraphs are in
-/// `RichDocument::paragraphs` but in no list of body blocks, and the file
-/// opens read-only.
+/// `RichDocument::paragraphs` but in no list of body blocks, and its mark in
+/// the text is locked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub kind: NoteKind,
@@ -603,6 +628,8 @@ pub struct Note {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteReference {
     pub paragraph_id: String,
+    /// The run that holds the mark.
+    pub run_id: String,
     pub offset: usize,
 }
 
@@ -712,7 +739,7 @@ pub enum FloatTop {
 /// A drawing Word places at a position of its own rather than in a line of
 /// text: a text box, a shape, a group of them, a floating picture, or a
 /// chart's fallback picture (DOCX only). Display only: nothing here is ever
-/// written back, and a file that has one opens read-only.
+/// written back, and its anchor in the text is locked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FloatingObject {
     pub id: String,
@@ -796,6 +823,9 @@ pub struct RichDocument {
     pub notes: Vec<Note>,
     pub metadata: BTreeMap<String, String>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The kinds of content in the file that stay as they are while the rest
+    /// is edited, each once (DOCX).
+    pub locked: Vec<LockedContent>,
     pub can_edit: bool,
     pub revision: u64,
     pub modified: bool,

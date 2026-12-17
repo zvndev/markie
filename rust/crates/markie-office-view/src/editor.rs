@@ -378,6 +378,91 @@ pub struct WordEditor {
 struct ParagraphIndex {
     key: Option<(u64, u64)>,
     map: HashMap<String, usize>,
+    /// Paragraphs outside the body, and the `structure_generation` they were
+    /// read for. An in-place edit changes none of them.
+    asides: HashMap<String, Story>,
+    asides_key: Option<u64>,
+}
+
+/// The run of text a paragraph belongs to. A text box's paragraphs sit among
+/// the body's in `RichDocument::paragraphs`, and the notes' after them, but
+/// the caret, a selection and Backspace stay in one story, as in Word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Story {
+    Body,
+    Footnotes,
+    /// Set after the body's last line, where the caret walks on into them.
+    Endnotes,
+    /// The nth drawn shape with text.
+    TextBox(usize),
+}
+
+impl Story {
+    /// Whether the caret goes from one to the other by itself.
+    pub fn flows_into(self, other: Story) -> bool {
+        let place = |s: Story| if s == Story::Endnotes { Story::Body } else { s };
+        place(self) == place(other)
+    }
+}
+
+/// What the person is told when a change would touch a part Markie only shows.
+const LOCKED: &str = "Markie can\u{2019}t edit this part of the file yet. It stays as it is.";
+
+/// The one quiet line that tells the person what stays as it is, or `None`
+/// when all of the file can be edited.
+pub fn locked_note(doc: &RichDocument) -> Option<String> {
+    let notes = |kind| doc.notes.iter().any(|n| n.kind == kind);
+    let name = |kind: &LockedContent| match kind {
+        LockedContent::CoverPage => "the cover page",
+        LockedContent::TableOfContents => "the table of contents",
+        LockedContent::TextBox => "text boxes",
+        LockedContent::Shape => "shapes",
+        LockedContent::Picture => "some pictures",
+        LockedContent::Chart => "charts",
+        LockedContent::Diagram => "diagrams",
+        LockedContent::EmbeddedObject => "embedded objects",
+        LockedContent::Note if !notes(NoteKind::Endnote) => "footnotes",
+        LockedContent::Note if !notes(NoteKind::Footnote) => "endnotes",
+        LockedContent::Note => "footnotes and endnotes",
+        LockedContent::Table => "some tables",
+        LockedContent::Equation => "equations",
+        LockedContent::HiddenText => "hidden text",
+        LockedContent::TrackedChange => "some tracked changes",
+        LockedContent::Other => "some other parts",
+    };
+    let names: Vec<&str> = doc.locked.iter().map(name).collect();
+    let (last, rest) = names.split_last()?;
+    let list = if rest.is_empty() { last.to_string() } else { format!("{}{} {last}", rest.join(", "), if rest.len() > 1 || rest[0].contains(" and ") { ", and" } else { " and" }) };
+    let mut letters = list.chars();
+    let list: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
+    Some(format!("{list} can\u{2019}t be edited in Markie yet and will be saved unchanged. You can edit everything else."))
+}
+
+/// Each paragraph outside the body, with its story.
+fn read_asides(doc: &RichDocument) -> HashMap<String, Story> {
+    let mut asides = HashMap::new();
+    for note in &doc.notes {
+        let story = if note.kind == NoteKind::Footnote { Story::Footnotes } else { Story::Endnotes };
+        asides.extend(note.paragraph_ids.iter().map(|id| (id.clone(), story)));
+    }
+    let boxes = doc.floats.iter().flat_map(|f| &f.shapes).filter_map(|s| s.text.as_ref());
+    for (n, text) in boxes.enumerate() {
+        let mut blocks: Vec<&Block> = text.blocks.iter().collect();
+        while let Some(block) = blocks.pop() {
+            match block {
+                Block::Paragraph(id) => {
+                    asides.insert(id.clone(), Story::TextBox(n));
+                }
+                Block::Table(id) => {
+                    for cell in doc.tables.iter().filter(|t| &t.id == id).flat_map(|t| &t.rows).flat_map(|r| &r.cells) {
+                        asides.extend(cell.paragraph_ids.iter().map(|id| (id.clone(), Story::TextBox(n))));
+                        blocks.extend(&cell.blocks);
+                    }
+                }
+            }
+        }
+    }
+    asides
 }
 
 fn message(error: markie_office::OfficeError) -> String {
@@ -388,10 +473,37 @@ fn splice(text: &str, start: usize, end: usize, insert: &str) -> String {
     format!("{}{}{}", &text[..start], insert, &text[end..])
 }
 
+fn takes_typing(run: &Run) -> bool {
+    run.can_edit && run.hyperlink_id.is_none() && run.page_breaks.is_empty()
+}
+
+/// The run that takes text typed at a caret, and where its own text starts:
+/// the one after the caret, else the one right before it.
+fn caret_input_run(runs: &[Run], caret: usize) -> Option<(usize, usize)> {
+    let mut at = 0;
+    let mut before = None;
+    for (index, run) in runs.iter().enumerate() {
+        let end = at + run.text.len();
+        if at <= caret && caret < end {
+            return if takes_typing(run) { Some((index, at)) } else { before };
+        }
+        // A run before a note mark or a picture at the caret is not next to it.
+        if !takes_typing(run) {
+            before = None;
+        } else if end == caret && before.is_none() {
+            before = Some((index, at));
+        }
+        at = end;
+    }
+    before.filter(|_| at == caret)
+}
+
 /// Private input adapter, ported from `word-input.ts`: the run text edits that
 /// replace `start..end` of a paragraph with `text`, and the caret after.
 /// Source-owned runs stay authoritative; a run that is protected, linked or
-/// holds a page break is refused rather than rewritten.
+/// holds a page break is refused rather than rewritten. At a caret beside such
+/// a run the text goes in the run on its other side, and with none there, as
+/// after a closing note mark, it is refused too and left to the engine.
 pub fn paragraph_input(paragraph: &Paragraph, start: usize, end: usize, text: &str) -> Result<(Vec<TextEdit>, usize), String> {
     let refuse = || Err("This input cannot safely edit the selected text. Select editable text within one paragraph.".to_string());
     let value = &paragraph.text;
@@ -404,6 +516,11 @@ pub fn paragraph_input(paragraph: &Paragraph, start: usize, end: usize, text: &s
     if &value[start..end] == text {
         return Ok((Vec::new(), start + text.len()));
     }
+    if start == end {
+        let Some((index, at)) = caret_input_run(&paragraph.runs, start) else { return refuse() };
+        let run = &paragraph.runs[index];
+        return Ok((vec![TextEdit { run_id: run.id.clone(), text: splice(&run.text, start - at, start - at, text) }], start + text.len()));
+    }
     let mut edits = Vec::new();
     let mut offset = 0;
     let mut inserted = false;
@@ -411,12 +528,10 @@ pub fn paragraph_input(paragraph: &Paragraph, start: usize, end: usize, text: &s
         let from = offset;
         let to = offset + run.text.len();
         offset = to;
-        let overlap = from < end && to > start;
-        let insertion = !inserted && ((start >= from && start < to) || (start == value.len() && to == start));
-        if !overlap && !insertion {
+        if from >= end || to <= start {
             continue;
         }
-        if !run.can_edit || run.hyperlink_id.is_some() || !run.page_breaks.is_empty() {
+        if !takes_typing(run) {
             return refuse();
         }
         let head_end = start.saturating_sub(from).min(run.text.len());
@@ -431,23 +546,6 @@ pub fn paragraph_input(paragraph: &Paragraph, start: usize, end: usize, text: &s
         return refuse();
     }
     Ok((edits, start + text.len()))
-}
-
-/// The selected text, paragraphs joined with newlines (`wordRangeText`).
-pub fn range_text(doc: &RichDocument, start: &TextPosition, end: &TextPosition) -> String {
-    let index = |id: &str| doc.paragraphs.iter().position(|p| p.id == id);
-    let (Some(first), Some(last)) = (index(&start.paragraph_id), index(&end.paragraph_id)) else { return String::new() };
-    let count = last + 1 - first;
-    doc.paragraphs[first..=last]
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let a = if i == 0 { start.offset.min(p.text.len()) } else { 0 };
-            let b = if i == count - 1 { end.offset.min(p.text.len()) } else { p.text.len() };
-            &p.text[a..b.max(a)]
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 impl WordEditor {
@@ -640,6 +738,34 @@ impl WordEditor {
         self.paragraph_index(id).map(|i| &self.doc.paragraphs[i])
     }
 
+    /// The story a paragraph belongs to.
+    pub fn story(&self, id: &str) -> Story {
+        let mut index = self.index.borrow_mut();
+        if index.asides_key != Some(self.structure_generation) {
+            index.asides = read_asides(&self.doc);
+            index.asides_key = Some(self.structure_generation);
+        }
+        index.asides.get(id).copied().unwrap_or(Story::Body)
+    }
+
+    /// The paragraph after this one, or before it, in the same story.
+    pub fn neighbor(&self, id: &str, forward: bool) -> Option<&Paragraph> {
+        let (index, story) = (self.paragraph_index(id)?, self.story(id));
+        let same = |p: &&Paragraph| self.story(&p.id).flows_into(story);
+        if forward { self.doc.paragraphs[index + 1..].iter().find(same) } else { self.doc.paragraphs[..index].iter().rev().find(same) }
+    }
+
+    /// The selected paragraphs, in order and in the selection's own story,
+    /// with the index of the first and last of them.
+    fn selected_paragraphs(&self) -> Vec<(usize, &Paragraph)> {
+        let (start, end) = self.ordered();
+        let first = self.paragraph_index(&start.paragraph_id).unwrap_or(0);
+        let last = self.paragraph_index(&end.paragraph_id).unwrap_or(first);
+        let story = self.story(&start.paragraph_id);
+        let paragraphs = self.doc.paragraphs.iter().enumerate().take(last + 1).skip(first);
+        paragraphs.filter(|(i, p)| *i == first || *i == last || self.story(&p.id).flows_into(story)).collect()
+    }
+
     /// The text as shown without cloning runs.
     pub fn shown_text_str<'a>(&self, paragraph: &'a Paragraph) -> &'a str {
         if self.original_view && paragraph.original_runs.is_some() {
@@ -703,6 +829,9 @@ impl WordEditor {
         if index < first || index > last {
             return None;
         }
+        if index != first && index != last && !self.story(paragraph_id).flows_into(self.story(&start.paragraph_id)) {
+            return None;
+        }
         let len = self.shown_text(paragraph_id).len();
         let a = if index == first { start.offset.min(len) } else { 0 };
         let b = if index == last { end.offset.min(len) } else { len };
@@ -759,10 +888,17 @@ impl WordEditor {
 
     pub fn select_all(&mut self) {
         self.close_undo_group();
-        let (Some(first), Some(last)) = (self.doc.paragraphs.first(), self.doc.paragraphs.last()) else { return };
-        let end = self.shown_text_str(last).len();
-        self.anchor = TextPosition { paragraph_id: first.id.clone(), offset: 0 };
-        self.focus = TextPosition { paragraph_id: last.id.clone(), offset: end };
+        let story = self.story(&self.focus.paragraph_id);
+        let (Some(first), Some(last)) = (self.edge_of(story, false), self.edge_of(story, true)) else { return };
+        let anchor = TextPosition { paragraph_id: first.id.clone(), offset: 0 };
+        let focus = TextPosition { paragraph_id: last.id.clone(), offset: self.shown_text_str(last).len() };
+        (self.anchor, self.focus) = (anchor, focus);
+    }
+
+    /// The first or last paragraph of a story.
+    fn edge_of(&self, story: Story, last: bool) -> Option<&Paragraph> {
+        let within = |p: &&Paragraph| self.story(&p.id) == story;
+        if last { self.doc.paragraphs.iter().rev().find(within) } else { self.doc.paragraphs.iter().find(within) }
     }
 
     /// Left or Right by one grapheme, crossing paragraph ends. Without Shift a
@@ -780,20 +916,18 @@ impl WordEditor {
 
     fn step(&self, from: &TextPosition, forward: bool) -> TextPosition {
         let text = self.shown_text(&from.paragraph_id);
-        let index = self.paragraph_index(&from.paragraph_id).unwrap_or(0);
         if forward {
             if from.offset < text.len() {
                 return TextPosition { paragraph_id: from.paragraph_id.clone(), offset: next_boundary(&text, from.offset) };
             }
-            if let Some(next) = self.doc.paragraphs.get(index + 1) {
+            if let Some(next) = self.neighbor(&from.paragraph_id, true) {
                 return TextPosition { paragraph_id: next.id.clone(), offset: 0 };
             }
         } else {
             if from.offset > 0 {
                 return TextPosition { paragraph_id: from.paragraph_id.clone(), offset: prev_boundary(&text, from.offset) };
             }
-            if index > 0 {
-                let prev = &self.doc.paragraphs[index - 1];
+            if let Some(prev) = self.neighbor(&from.paragraph_id, false) {
                 return TextPosition { paragraph_id: prev.id.clone(), offset: self.shown_text_str(prev).len() };
             }
         }
@@ -816,8 +950,7 @@ impl WordEditor {
 
     /// Cmd-Up and Cmd-Down.
     pub fn move_to_document_edge(&mut self, end: bool, extend: bool) {
-        let paragraph = if end { self.doc.paragraphs.last() } else { self.doc.paragraphs.first() };
-        let Some(paragraph) = paragraph else { return };
+        let Some(paragraph) = self.edge_of(self.story(&self.focus.paragraph_id), end) else { return };
         let offset = if end { self.shown_text_str(paragraph).len() } else { 0 };
         let target = TextPosition { paragraph_id: paragraph.id.clone(), offset };
         self.set_caret(target, extend);
@@ -1395,8 +1528,10 @@ impl WordEditor {
         self.can_mutate() && !self.tracking && self.doc.revisions.is_empty()
     }
 
-    /// Replace found text in one undo step without flattening unrelated runs.
-    pub fn replace_found_text(&mut self, query: &str, replacement: &str, index: Option<usize>) -> Result<usize, String> {
+    /// Replace found text in one undo step without flattening unrelated runs:
+    /// the match at `index`, or every one. Returns how many were replaced and
+    /// how many were left because they touch a part that cannot be edited.
+    pub fn replace_found_text(&mut self, query: &str, replacement: &str, index: Option<usize>) -> Result<(usize, usize), String> {
         if !self.can_replace_found_text() {
             return Err("This document is read-only.".into());
         }
@@ -1405,20 +1540,30 @@ impl WordEditor {
         }
         let mut edits = Vec::new();
         let mut ordinal = 0;
-        let mut count = 0;
+        let (mut count, mut left) = (0, 0);
         for paragraph in &self.doc.paragraphs {
             if query.is_empty() {
                 break;
             }
-            let ranges: Vec<_> = paragraph.text.match_indices(query).filter_map(|(start, _)| {
+            let mut ranges: Vec<_> = paragraph.text.match_indices(query).filter_map(|(start, _)| {
                 let replace = index.is_none_or(|i| i == ordinal);
                 ordinal += 1;
                 replace.then_some(start..start + query.len())
             }).collect();
-            count += ranges.len();
             if ranges.is_empty() {
                 continue;
             }
+            let found = ranges.len();
+            let mut start = 0;
+            for run in &paragraph.runs {
+                let end = start + run.text.len();
+                if !run.can_edit {
+                    ranges.retain(|range| end <= range.start || start >= range.end);
+                }
+                start = end;
+            }
+            count += ranges.len();
+            left += found - ranges.len();
             let mut start = 0;
             for run in &paragraph.runs {
                 let end = start + run.text.len();
@@ -1426,9 +1571,6 @@ impl WordEditor {
                 for range in ranges.iter().rev() {
                     if end <= range.start || start >= range.end {
                         continue;
-                    }
-                    if !run.can_edit {
-                        return Err("A matching range includes unsupported text and was not changed.".into());
                     }
                     let insert = if range.start >= start { replacement } else { "" };
                     text.replace_range(range.start.saturating_sub(start)..(range.end - start).min(run.text.len()), insert);
@@ -1439,10 +1581,13 @@ impl WordEditor {
                 start = end;
             }
         }
+        if count == 0 && left > 0 {
+            return Err(LOCKED.into());
+        }
         if !edits.is_empty() {
             self.apply_text_edits(&edits, None, EditIntent::Standalone)?;
         }
-        Ok(count)
+        Ok((count, left))
     }
 
     /// Replace the selection with `text` (typing).
@@ -1472,6 +1617,10 @@ impl WordEditor {
 
     fn replace_range_with_intent(&mut self, start: TextPosition, end: TextPosition, text: &str, intent: EditIntent) -> bool {
         if !self.can_mutate() {
+            return false;
+        }
+        if [&start, &end].iter().any(|p| self.paragraph(&p.paragraph_id).is_some_and(|p| p.locked)) {
+            self.reject(LOCKED);
             return false;
         }
         if start.paragraph_id == end.paragraph_id && !text.contains('\n') {
@@ -1697,11 +1846,10 @@ impl WordEditor {
         }
         let focus = self.focus.clone();
         if focus.offset == 0 {
-            let index = self.paragraph_index(&focus.paragraph_id).unwrap_or(0);
-            if !self.is_docx() || index == 0 || self.tracking {
+            if !self.is_docx() || self.tracking {
                 return false;
             }
-            let prev = &self.doc.paragraphs[index - 1];
+            let Some(prev) = self.neighbor(&focus.paragraph_id, false) else { return false };
             let start = TextPosition { paragraph_id: prev.id.clone(), offset: prev.text.len() };
             return self.replace_range_with_intent(
                 start,
@@ -1730,11 +1878,12 @@ impl WordEditor {
         let focus = self.focus.clone();
         let text = self.shown_text(&focus.paragraph_id);
         if focus.offset >= text.len() {
-            let index = self.paragraph_index(&focus.paragraph_id).unwrap_or(0);
-            let Some(next) = self.doc.paragraphs.get(index + 1) else { return false };
             if !self.is_docx() || self.tracking {
                 return false;
             }
+            // The endnotes after the body's last line are not its next paragraph.
+            let story = self.story(&focus.paragraph_id);
+            let Some(next) = self.neighbor(&focus.paragraph_id, true).filter(|p| self.story(&p.id) == story) else { return false };
             let end = TextPosition { paragraph_id: next.id.clone(), offset: 0 };
             return self.replace_range_with_intent(
                 focus,
@@ -1771,7 +1920,14 @@ impl WordEditor {
             let text = self.shown_text(&start.paragraph_id);
             return Some(text[start.offset.min(text.len())..end.offset.min(text.len())].to_string());
         }
-        Some(range_text(&self.doc, &start, &end))
+        // Paragraphs joined with newlines (`wordRangeText`), without a text
+        // box's that sit between them.
+        let lines = self.selected_paragraphs().into_iter().map(|(_, p)| {
+            let a = if p.id == start.paragraph_id { start.offset.min(p.text.len()) } else { 0 };
+            let b = if p.id == end.paragraph_id { end.offset.min(p.text.len()) } else { p.text.len() };
+            &p.text[a..b.max(a)]
+        });
+        Some(lines.collect::<Vec<_>>().join("\n"))
     }
 
     pub fn cut(&mut self) -> Option<String> {
@@ -1790,7 +1946,7 @@ impl WordEditor {
     // ----- formatting -----------------------------------------------------
 
     /// The run the caret is in (`syncSelection`): the first run whose end is
-    /// past the caret, else the last run.
+    /// past the caret, else the last run that takes typing.
     pub fn caret_run(&self) -> Option<&Run> {
         let paragraph = self.paragraph(&self.focus.paragraph_id)?;
         let mut offset = 0;
@@ -1801,6 +1957,7 @@ impl WordEditor {
                 offset += run.text.len();
                 offset > self.focus.offset
             })
+            .or_else(|| paragraph.runs.iter().rev().find(|run| run.can_edit))
             .or(paragraph.runs.last())
     }
 
@@ -1810,12 +1967,10 @@ impl WordEditor {
             return self.caret_run().into_iter().collect();
         }
         let (start, end) = self.ordered();
-        let first = self.paragraph_index(&start.paragraph_id).unwrap_or(0);
-        let last = self.paragraph_index(&end.paragraph_id).unwrap_or(first);
         let mut out = Vec::new();
-        for (index, paragraph) in self.doc.paragraphs.iter().enumerate().take(last + 1).skip(first) {
-            let a = if index == first { start.offset } else { 0 };
-            let b = if index == last { end.offset } else { paragraph.text.len() };
+        for (_, paragraph) in self.selected_paragraphs() {
+            let a = if paragraph.id == start.paragraph_id { start.offset } else { 0 };
+            let b = if paragraph.id == end.paragraph_id { end.offset } else { paragraph.text.len() };
             let mut offset = 0;
             for run in &paragraph.runs {
                 let from = offset;
@@ -1854,7 +2009,9 @@ impl WordEditor {
     /// Whether the selection can take run formatting (`editableSelection`).
     pub fn can_format_runs(&self) -> bool {
         let runs = self.selected_runs();
-        self.can_mutate() && self.capabilities().run_formatting && !runs.is_empty() && runs.iter().all(|r| r.can_edit)
+        // Word's engine formats the text around a note mark or a picture.
+        let takes = if self.is_docx() { runs.iter().any(|r| r.can_edit) } else { !runs.is_empty() && runs.iter().all(|r| r.can_edit) };
+        self.can_mutate() && self.capabilities().run_formatting && takes
     }
 
     /// Format the selected text, or the caret's run (`formatRun`).
@@ -1865,20 +2022,24 @@ impl WordEditor {
         let range = TextRange { anchor: self.anchor.clone(), focus: self.focus.clone() };
         if self.is_cross() {
             let (start, end) = self.ordered();
-            let first = self.paragraph_index(&start.paragraph_id).unwrap_or(0);
-            let last = self.paragraph_index(&end.paragraph_id).unwrap_or(first);
             let body = self.body_paragraph_ids();
-            if self.doc.paragraphs[first..=last].iter().any(|p| !body.contains(p.id.as_str())) {
+            let selected = self.selected_paragraphs();
+            if selected.iter().any(|(_, p)| !body.contains(p.id.as_str())) {
                 self.reject("Cross-table formatting is not supported.");
                 return false;
             }
-            let operations = self.doc.paragraphs[first..=last]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    let a = if i == 0 { start.offset } else { 0 };
-                    let b = if first + i == last { end.offset } else { p.text.len() };
-                    (a != b).then(|| Operation::FormatRange { paragraph_id: p.id.clone(), start: a, end: b, style: style.clone() })
+            let operations = selected
+                .into_iter()
+                .filter_map(|(_, p)| {
+                    let a = if p.id == start.paragraph_id { start.offset } else { 0 };
+                    let b = if p.id == end.paragraph_id { end.offset } else { p.text.len() };
+                    let mut offset = 0;
+                    let takes = p.runs.iter().any(|run| {
+                        let from = offset;
+                        offset += run.text.len();
+                        run.can_edit && from < b && offset > a
+                    });
+                    takes.then(|| Operation::FormatRange { paragraph_id: p.id.clone(), start: a, end: b, style: style.clone() })
                 })
                 .collect();
             return self.apply_then(operations, Some(range));
@@ -1917,12 +2078,10 @@ impl WordEditor {
         })
     }
 
-    /// The paragraphs a paragraph command changes: every selected paragraph.
+    /// The paragraphs a paragraph command changes: every selected paragraph
+    /// that is not locked.
     pub fn selected_paragraph_ids(&self) -> Vec<String> {
-        let (start, end) = self.ordered();
-        let first = self.paragraph_index(&start.paragraph_id).unwrap_or(0);
-        let last = self.paragraph_index(&end.paragraph_id).unwrap_or(first);
-        self.doc.paragraphs.iter().take(last + 1).skip(first).map(|p| p.id.clone()).collect()
+        self.selected_paragraphs().into_iter().filter(|(_, p)| !p.locked).map(|(_, p)| p.id.clone()).collect()
     }
 
     fn focus_paragraph(&self) -> Option<&Paragraph> {
@@ -1931,7 +2090,7 @@ impl WordEditor {
 
     /// Paragraph commands need a paragraph without pending revisions.
     pub fn can_format_paragraph(&self) -> bool {
-        self.can_mutate() && self.focus_paragraph().is_some_and(|p| p.revision_ids.is_empty())
+        self.can_mutate() && self.focus_paragraph().is_some_and(|p| p.revision_ids.is_empty() && !p.locked)
     }
 
     fn paragraph_operations(&mut self, make: impl Fn(&str) -> Operation) -> bool {

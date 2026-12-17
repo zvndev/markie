@@ -183,7 +183,7 @@ fn read_story(state: &State, part: &str, resolver: &StyleResolver) -> Option<Sto
                 })
                 .collect();
             story.blocks.push(Block::Table(id.clone()));
-            story.tables.push(Table { id, rows, display: layout.table.clone() });
+            story.tables.push(Table { id, rows, locked: true, display: layout.table.clone() });
         }
     }
     Some(story)
@@ -292,6 +292,7 @@ fn story_paragraph(resolver: &StyleResolver, p: &XmlElement, id: String, table_p
         line_spacing_multiple: if rule.is_none_or(|r| r == "auto") { number("line", 240.0).or(inherited.line_spacing_multiple.flatten()) } else { None },
         style_id,
         runs,
+        locked: true,
         display: paragraph_display(&layers, resolver.theme()),
         ..Default::default()
     }

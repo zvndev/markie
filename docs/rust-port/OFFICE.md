@@ -114,6 +114,7 @@ Editing:
 Saving:
 
 - Cmd-S writes the engine's export with an atomic write. An untouched or reverted document writes its original bytes, and a clean document is not written at all.
+- A Word file with a part the engine cannot edit, such as a text box or a footnote, is saved with that part byte for byte ([Locked parts](WORD-FIDELITY.md#locked-parts)).
 - Documents the engine opens read-only (unsupported RTF, ODT or DOCX features, pending deletions in a redline) show the engine's reason and are never written.
 - DOC opens as extracted text, off the UI thread, with Electron's warnings. "Save a TXT copy" writes `name (converted).txt` next to the original, never over another file, and opens it.
 

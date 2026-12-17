@@ -69,7 +69,7 @@ fn fails_closed_for_unsupported_markup_while_preserving_original_bytes() {
     for markup in [r#"<w:p><w:r><w:t>A</w:t><w:drawing/></w:r></w:p>"#, r#"<w:p><w:r><w:t>A</w:t><w:unknown/></w:r></w:p>"#,
         r#"<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>A</w:t></w:r></w:p>"#, r#"<w:p><w:ins w:id="1"><w:r><w:t>A</w:t></w:r></w:ins></w:p>"#,
         r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:t>A</w:t></w:r></w:p>"#, r#"<w:p><w:bookmarkStart w:id="1" w:name="x"/><w:r><w:t>A</w:t></w:r></w:p>"#,
-        r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#, r#"<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:tbl><w:tblGrid/><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#, r#"<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>A</w:t></w:r></w:p>"#,
         r#"<w:p w:unknown="true"><w:r><w:t>A</w:t></w:r></w:p>"#] {
         let bytes = fixture(|e| body(e, markup));
         let d = open(&bytes);

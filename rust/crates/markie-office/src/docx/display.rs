@@ -714,6 +714,94 @@ fn margins(into: &mut [f64; 4], node: Option<&XmlElement>) {
     }
 }
 
+/// The text width of a US Letter page with 1 inch margins, Word's default.
+/// Sizes a table that gives no widths at all; the view still fits it to the page.
+const DEFAULT_TEXT_WIDTH_POINTS: f64 = 468.0;
+/// The most grid columns Word allows in a table.
+const MAX_GRID_COLUMNS: usize = 63;
+
+/// A `w:tblW`, `w:tcW`, `w:wBefore` or `w:wAfter` width in points. `pct` is a
+/// share of `whole`, in fiftieths of a percent or as `50%`; `auto` and `nil`
+/// give no width.
+fn measure_points(node: Option<&XmlElement>, whole: Option<f64>) -> Option<f64> {
+    let raw = own(node, "w")?.trim();
+    let points = match own(node, "type").unwrap_or("dxa") {
+        "dxa" => twips_points(raw),
+        "pct" => {
+            let share = match raw.strip_suffix('%') {
+                Some(percent) => percent.trim().parse::<f64>().ok().map(|v| v / 100.0),
+                None => raw.parse::<f64>().ok().map(|v| v / 5000.0),
+            };
+            share.zip(whole).map(|(share, whole)| share * whole)
+        }
+        _ => None,
+    };
+    points.filter(|p| p.is_finite() && *p > 0.0)
+}
+
+/// Column widths for a table whose `w:tblGrid` is missing or gives no widths,
+/// rebuilt the way Word rebuilds a grid: each column takes the width of a cell
+/// that sits in it alone, a merged cell shares what is left of its width among
+/// its other columns, and any column still without a width shares the rest of the
+/// table's width. Empty when the rows place no columns or more than Word allows.
+fn derived_grid(table: &XmlElement, tbl_pr: Option<&XmlElement>) -> Vec<f64> {
+    let table_width = measure_points(word_child(tbl_pr, "tblW"), Some(DEFAULT_TEXT_WIDTH_POINTS));
+    let count = |node: Option<&XmlElement>| val(node).and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n <= MAX_GRID_COLUMNS);
+    // Every placed stretch of columns: (first column, columns spanned, width).
+    let mut placed: Vec<(usize, usize, Option<f64>)> = Vec::new();
+    let mut columns = 0;
+    for row in table.children.iter().filter(|n| is_word(n, "tr")) {
+        let tr_pr = word_child(Some(row), "trPr");
+        let mut at = 0;
+        let mut place = |span: usize, width: Option<&XmlElement>| {
+            if span > 0 {
+                placed.push((at, span, measure_points(width, table_width)));
+                at += span;
+            }
+        };
+        place(count(word_child(tr_pr, "gridBefore")).unwrap_or(0), word_child(tr_pr, "wBefore"));
+        for cell in row.children.iter().filter(|c| is_word(c, "tc")) {
+            let tc_pr = word_child(Some(cell), "tcPr");
+            place(count(word_child(tc_pr, "gridSpan")).unwrap_or(1).max(1), word_child(tc_pr, "tcW"));
+        }
+        place(count(word_child(tr_pr, "gridAfter")).unwrap_or(0), word_child(tr_pr, "wAfter"));
+        columns = columns.max(at);
+    }
+    if columns == 0 || columns > MAX_GRID_COLUMNS {
+        return Vec::new();
+    }
+    let mut widths: Vec<Option<f64>> = vec![None; columns];
+    for &(start, _, width) in placed.iter().filter(|p| p.1 == 1) {
+        if widths[start].is_none() {
+            widths[start] = width;
+        }
+    }
+    for &(start, span, width) in placed.iter().filter(|p| p.1 > 1) {
+        let Some(width) = width else { continue };
+        let span = start..(start + span).min(columns);
+        let open: Vec<usize> = span.clone().filter(|c| widths[*c].is_none()).collect();
+        let left = width - span.filter_map(|c| widths[c]).sum::<f64>();
+        if !open.is_empty() && left > 0.0 {
+            for c in &open {
+                widths[*c] = Some(left / open.len() as f64);
+            }
+        }
+    }
+    let open = widths.iter().filter(|w| w.is_none()).count();
+    if open > 0 {
+        let sized: f64 = widths.iter().flatten().sum();
+        let share = match table_width {
+            Some(total) if total > sized => (total - sized) / open as f64,
+            _ if open < columns => sized / (columns - open) as f64,
+            _ => DEFAULT_TEXT_WIDTH_POINTS / columns as f64,
+        };
+        for width in widths.iter_mut().filter(|w| w.is_none()) {
+            *width = Some(share);
+        }
+    }
+    widths.into_iter().map(|w| w.unwrap_or(0.0)).collect()
+}
+
 pub(crate) fn table_layout<'a>(resolver: &'a StyleResolver, table: &'a XmlElement) -> TableLayout<'a> {
     let theme = resolver.theme();
     let tbl_pr = word_child(Some(table), "tblPr");
@@ -723,6 +811,9 @@ pub(crate) fn table_layout<'a>(resolver: &'a StyleResolver, table: &'a XmlElemen
     display.grid_points = word_child(Some(table), "tblGrid")
         .map(|g| g.children.iter().filter(|c| is_word(c, "gridCol")).map(|c| own(Some(c), "w").and_then(twips_points).unwrap_or(0.0).max(0.0)).collect())
         .unwrap_or_default();
+    if display.grid_points.iter().sum::<f64>() <= 0.0 {
+        display.grid_points = derived_grid(table, tbl_pr);
+    }
     let mut table_borders = Borders::default();
     let mut table_shading: Option<String> = None;
     let mut band_rows = 1;

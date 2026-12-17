@@ -20,8 +20,9 @@
 #   sign      the "Developer ID Application" certificate in the login Keychain
 #   notarize  APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
 #             (or MARKIE_NOTARY_PROFILE, a `notarytool store-credentials` name)
-#   build     MARKIE_GOOGLE_DESKTOP_CLIENT_ID (and _SECRET, if the client has
-#             one) to include Google Docs import; without them it is hidden
+#   build     MARKIE_GOOGLE_DESKTOP_CLIENT_ID and MARKIE_GOOGLE_DESKTOP_CLIENT_SECRET.
+#             Without them the app hides Google Docs, so only a dry run may
+#             leave them out: 0.10.3-super-nightly.1 was published without them
 #
 # --dry-run builds for real, prints the sign and notarize commands instead of
 # running them, and checks everything that needs no credential. Its output
@@ -73,6 +74,9 @@ build() {
   # A published nightly names one exact commit. A dry run may build a dirty tree.
   if (( ! DRY_RUN )) && [[ -n "$(git status --porcelain --untracked-files=all)" ]]; then
     die "the working tree has uncommitted changes; a nightly is built from one exact commit"
+  fi
+  if (( ! DRY_RUN )) && [[ -z "${MARKIE_GOOGLE_DESKTOP_CLIENT_ID:-}" || -z "${MARKIE_GOOGLE_DESKTOP_CLIENT_SECRET:-}" ]]; then
+    die "set MARKIE_GOOGLE_DESKTOP_CLIENT_ID and MARKIE_GOOGLE_DESKTOP_CLIENT_SECRET, or this nightly ships without Google Docs (docs/rust-port/NIGHTLY.md, \"Release\")"
   fi
   if [[ -e "$OUT" ]] && [[ -n "$(ls -A "$OUT")" ]]; then
     (( DRY_RUN )) || die "$OUT is not empty; a version is built once (choose the next N)"

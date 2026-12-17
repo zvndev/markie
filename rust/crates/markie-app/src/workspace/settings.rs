@@ -17,6 +17,11 @@ use crate::themes;
 const EARLY_ACCESS_LABEL: &str = "Get new versions early";
 const EARLY_ACCESS_DETAIL: &str = "New versions reach you first, and everyone else a few days later. Turning this off moves you back to the current stable build.";
 
+/// The nightly has one feed, ahead of early access, so it says so instead of
+/// showing a switch it has no use for.
+const NIGHTLY_UPDATES_LABEL: &str = "You\u{2019}re on the nightly";
+const NIGHTLY_UPDATES_DETAIL: &str = "It gets new versions before early access does, so there is nothing to turn on here.";
+
 /// The Mac app (the `nightly` or `public` feature) is named Markie, so
 /// "Markie RS" there would name an app the person does not have. The control
 /// is still not built.
@@ -208,6 +213,8 @@ impl Workspace {
         // (updates.rs); the nightly has one feed and the dev build none.
         let updates = if markie_core::paths::PUBLIC {
             self.early_access_setting(t, cx).child(running)
+        } else if markie_core::paths::NIGHTLY {
+            nightly_updates(t).child(running)
         } else {
             setting_block("Updates", EARLY_ACCESS_LABEL, EARLY_ACCESS_DETAIL, false, t).child(running)
         };
@@ -497,6 +504,17 @@ impl Workspace {
 /// the description wraps inside the panel and the checkbox stays on it.
 fn setting_text(t: &Tokens) -> Div {
     div().flex_1().min_w_0().text_size(px(12.)).text_color(t.muted)
+}
+
+/// What the nightly shows under Updates: words, with no checkbox or tag.
+fn nightly_updates(t: &Tokens) -> Div {
+    div().mb(px(20.)).child(section_label("Updates", t).mb(px(8.))).child(
+        div().flex().py(px(4.)).child(
+            setting_text(t).child(NIGHTLY_UPDATES_LABEL).child(
+                div().mt(px(2.)).text_size(px(11.)).line_height(px(18.)).text_color(t.muted_soft()).child(NIGHTLY_UPDATES_DETAIL),
+            ),
+        ),
+    )
 }
 
 /// A labelled checkbox row in Advanced (`label.flex.items-start`), greyed

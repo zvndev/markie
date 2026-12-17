@@ -7,6 +7,7 @@
 
 mod edit;
 pub mod fonts;
+mod incremental;
 mod links;
 mod media;
 mod parts;
@@ -22,6 +23,7 @@ use crate::model::*;
 use crate::xml::{XMLNS_NAMESPACE, XML_NAMESPACE, XmlElement, escape_xml_text, parse_xml, utf16_len, xml_attribute, xml_descendants};
 use crate::zip::{DEFAULT_ZIP_LIMITS, ZipEntry, ZipLimits, read_zip, resolve_zip_limits, write_zip};
 use edit::*;
+use incremental::{BaseParaMeta, LiveOrigin, PatchedParagraph, StructuralPatch, collect_base_para_meta};
 use links::*;
 use media::*;
 use parts::*;
@@ -30,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use edit::{XmlEncoding, decode_docx_xml, encode_docx_xml};
+pub use incremental::{DocxRangeDelta, DocxRangePatch, InPlaceRangeOutcome};
 pub use links::safe_docx_hyperlink_target;
 pub use media::{Bitmap, inspect_docx_bitmap};
 pub use structure::grapheme_boundary;
@@ -89,7 +92,8 @@ pub(crate) struct TextNode {
     end: usize,
     name: String,
     text: String,
-    paragraph_index: usize,
+    base_para_idx: usize,
+    paragraph_id: String,
     run_index: usize,
     cache_split: Option<CacheSplitRun>,
     font_rule: Option<RunFontRule>,
@@ -98,27 +102,49 @@ pub(crate) struct TextNode {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DerivedPatch {
-    start: usize,
-    end: usize,
-    replacement: String,
-    cache_split_run_id: Option<String>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) replacement: String,
+    pub(crate) cache_split_run_id: Option<String>,
+    pub(crate) is_proof_err: bool,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DerivedInvalidation {
+    #[default]
+    None,
+    /// Strip `w:lastRenderedPageBreak` and merge cache-split runs across untouched
+    /// base paragraphs (matching `invalidate_docx_derived(state, false, None)`).
+    LayoutOnly,
+    /// Strip both `w:lastRenderedPageBreak` and `w:proofErr` across untouched base
+    /// paragraphs (matching `invalidate_docx_derived(state, true, None)`).
+    All,
+}
+
+pub(crate) type CellStyleLayers = (Vec<XmlElement>, Vec<XmlElement>);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EditIndex {
-    run_nodes: HashMap<String, TextNode>,
-    derived_by_para: HashMap<usize, Vec<DerivedPatch>>,
-    inline_images_by_para: HashMap<usize, Vec<(usize, usize)>>,
-    page_breaks_by_para: HashMap<usize, Vec<usize>>,
-    hyperlinks_by_para: HashMap<usize, Vec<usize>>,
+    pub(crate) run_nodes: HashMap<String, TextNode>,
+    pub(crate) derived_by_para: HashMap<usize, Vec<DerivedPatch>>,
+    pub(crate) total_derived_len_delta: isize,
+    pub(crate) total_layout_derived_len_delta: isize,
+    pub(crate) inline_images_by_para: HashMap<String, Vec<(usize, usize)>>,
+    pub(crate) page_breaks_by_para: HashMap<String, Vec<usize>>,
+    pub(crate) hyperlinks_by_para: HashMap<String, Vec<usize>>,
+    pub(crate) base_paras: Vec<BaseParaMeta>,
+    pub(crate) body_ns: Vec<(String, String)>,
+    pub(crate) style_resolver: Option<Arc<StyleResolver>>,
+    pub(crate) list_display: Option<Arc<display::ListDisplay>>,
+    pub(crate) cell_style_layers: HashMap<(usize, usize, usize), CellStyleLayers>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingRunEdit {
-    text: String,
-    xml: String,
-    start: usize,
-    end: usize,
+    pub(crate) text: String,
+    pub(crate) xml: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 /// Summary of an in-place run text edit on a `DocxDocument`, for compact undo
@@ -127,6 +153,9 @@ pub(crate) struct PendingRunEdit {
 pub struct DocxTextPatch {
     /// Run edits that restore the prior text of every changed run.
     pub inverse: Vec<TextEdit>,
+    /// Base paragraph indices whose proofing/pagination caches (`w:proofErr`,
+    /// `w:lastRenderedPageBreak`) were newly invalidated by this edit.
+    pub newly_invalidated: Vec<usize>,
     /// The document's `revision` before this edit.
     pub previous_revision: u64,
     /// Sorted, deduplicated indices into `RichDocument::paragraphs` of touched paragraphs.
@@ -152,13 +181,17 @@ pub(crate) struct State {
     pub next_revision_id: Option<u64>,
     original: Arc<Vec<u8>>,
     original_source: Arc<String>,
-    edit_index: Arc<EditIndex>,
+    pub(crate) edit_index: Arc<EditIndex>,
     original_run_nodes: Arc<HashMap<String, (String, String)>>,
-    pending_edits: BTreeMap<String, PendingRunEdit>,
-    pending_invalidated: BTreeSet<usize>,
+    pub(crate) pending_edits: BTreeMap<String, PendingRunEdit>,
+    pub(crate) pending_invalidated: BTreeSet<usize>,
+    pub(crate) structural_patches: BTreeMap<usize, StructuralPatch>,
+    pub(crate) live_origins: Vec<LiveOrigin>,
+    pub(crate) patched_run_locs: HashMap<String, (usize, usize, usize)>,
+    pub(crate) all_derived_invalidated: DerivedInvalidation,
     base_matches_original: bool,
-    materialized_len: usize,
-    limits: ZipLimits,
+    pub(crate) materialized_len: usize,
+    pub(crate) limits: ZipLimits,
     encodings: Arc<HashMap<String, XmlEncoding>>,
 }
 
@@ -185,6 +218,10 @@ impl State {
         self.identities = Arc::new(identities);
         self.pending_edits.clear();
         self.pending_invalidated.clear();
+        self.structural_patches.clear();
+        self.live_origins.clear();
+        self.patched_run_locs.clear();
+        self.all_derived_invalidated = DerivedInvalidation::None;
     }
     /// Entries (minus deletions) then new overrides, as `docxEntries` lists them.
     pub(crate) fn all_part_names(&self) -> Vec<String> {
@@ -202,13 +239,62 @@ impl State {
             ZipEntry { name, data }
         }).collect()
     }
+    fn has_deferred_changes(&self) -> bool {
+        !self.pending_edits.is_empty()
+            || !self.pending_invalidated.is_empty()
+            || !self.structural_patches.is_empty()
+            || self.all_derived_invalidated != DerivedInvalidation::None
+    }
     fn pending_patches(&self) -> Vec<Patch> {
-        let mut patches = Vec::with_capacity(self.pending_edits.len() + self.pending_invalidated.len() * 2);
-        for &p_idx in &self.pending_invalidated {
-            if let Some(derived) = self.edit_index.derived_by_para.get(&p_idx) {
-                for dp in derived {
-                    if dp.cache_split_run_id.is_none() {
-                        patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+        let derived_count = if self.all_derived_invalidated != DerivedInvalidation::None {
+            self.edit_index.derived_by_para.len() * 2
+        } else {
+            self.pending_invalidated.len() * 2
+        };
+        let mut patches = Vec::with_capacity(self.pending_edits.len() + self.structural_patches.len() + derived_count);
+        for sp in self.structural_patches.values() {
+            let mut joined = String::with_capacity(sp.xml_len);
+            for p in &sp.paragraphs {
+                joined.push_str(&p.xml);
+            }
+            patches.push(Patch::new(sp.base_start, sp.base_end, joined));
+        }
+        match self.all_derived_invalidated {
+            DerivedInvalidation::All => {
+                for (&base_idx, derived) in &self.edit_index.derived_by_para {
+                    if self.is_base_para_patched(base_idx) {
+                        continue;
+                    }
+                    for dp in derived {
+                        if !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id)) {
+                            patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+                        }
+                    }
+                }
+            }
+            DerivedInvalidation::LayoutOnly => {
+                for (&base_idx, derived) in &self.edit_index.derived_by_para {
+                    if self.is_base_para_patched(base_idx) {
+                        continue;
+                    }
+                    let include_proof = self.pending_invalidated.contains(&base_idx);
+                    for dp in derived {
+                        if (include_proof || !dp.is_proof_err)
+                            && !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id))
+                        {
+                            patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+                        }
+                    }
+                }
+            }
+            DerivedInvalidation::None => {
+                for &base_idx in &self.pending_invalidated {
+                    if let Some(derived) = self.edit_index.derived_by_para.get(&base_idx) {
+                        for dp in derived {
+                            if !dp.cache_split_run_id.as_ref().is_some_and(|id| self.pending_edits.contains_key(id)) {
+                                patches.push(Patch::new(dp.start, dp.end, dp.replacement.clone()));
+                            }
+                        }
                     }
                 }
             }
@@ -218,9 +304,9 @@ impl State {
         }
         patches
     }
-    /// Apply deferred text edits and derived-marker removals into a serialized XML string.
+    /// Apply deferred text edits, structural patches and derived-marker removals into a serialized XML string.
     fn materialize_source(&self) -> String {
-        if self.pending_edits.is_empty() && self.pending_invalidated.is_empty() {
+        if !self.has_deferred_changes() {
             return (*self.source).clone();
         }
         let mut patches = self.pending_patches();
@@ -236,28 +322,117 @@ impl State {
         debug_assert_eq!(out.len(), self.materialized_len);
         out
     }
-    /// Materialize deferred text edits into `source` and `identities` for structural operations.
+    /// Materialize deferred text edits and structural patches into `source` and
+    /// `identities` for full-rebuild operations, preserving every live paragraph
+    /// and run identity across `structural_patches`.
     fn materialize(&self) -> Result<State> {
-        if self.pending_edits.is_empty() && self.pending_invalidated.is_empty() {
+        if !self.has_deferred_changes() {
             return Ok(self.clone());
         }
-        let patches = self.pending_patches();
-        patch_docx_source(self, patches)
+        let mut patches = self.pending_patches();
+        patches.sort_by_key(|p| p.start);
+        for (i, p) in patches.iter().enumerate() {
+            if p.end < p.start || p.end > self.source.len() || (i > 0 && p.start < patches[i - 1].end) {
+                return Err(invalid("invalid-edit", "Overlapping source edits."));
+            }
+        }
+        let mut identities = BTreeMap::new();
+        for (offset, id) in self.identities.iter() {
+            let mut displacement: isize = 0;
+            let mut deleted = false;
+            for patch in &patches {
+                if *offset >= patch.end {
+                    displacement += patch.text.len() as isize - (patch.end - patch.start) as isize;
+                } else if *offset >= patch.start {
+                    if !(*offset == patch.start && patch.preserve_identity) {
+                        deleted = true;
+                    }
+                    break;
+                }
+            }
+            if !deleted {
+                identities.insert((*offset as isize + displacement) as usize, id.clone());
+            }
+        }
+        // Re-insert exact live paragraph and run identities for every structural patch.
+        for sp in self.structural_patches.values() {
+            let mut displacement: isize = 0;
+            for patch in &patches {
+                if sp.base_start >= patch.end {
+                    displacement += patch.text.len() as isize - (patch.end - patch.start) as isize;
+                } else {
+                    break;
+                }
+            }
+            let mut para_offset = (sp.base_start as isize + displacement) as usize;
+            for para in &sp.paragraphs {
+                identities.insert(para_offset, para.id.clone());
+                for run in &para.runs {
+                    identities.insert(para_offset + run.start, run.id.clone());
+                }
+                para_offset += para.xml.len();
+            }
+        }
+        let mut source = String::with_capacity(self.materialized_len);
+        let mut cursor = 0;
+        for patch in &patches {
+            source.push_str(&self.source[cursor..patch.start]);
+            source.push_str(&patch.text);
+            cursor = patch.end;
+        }
+        source.push_str(&self.source[cursor..]);
+        debug_assert_eq!(source.len(), self.materialized_len);
+        let mut next = self.clone();
+        next.replace_source(source, identities);
+        index_docx_identities(&mut next)?;
+        Ok(next)
     }
-    fn modified(&self) -> bool {
+    /// Compare the materialized XML against `original_source` without allocating
+    /// a full copy of `word/document.xml`.
+    fn materialized_eq_original(&self) -> bool {
+        if self.materialized_len != self.original_source.len() {
+            return false;
+        }
+        if !self.has_deferred_changes() {
+            return self.base_matches_original || *self.source == *self.original_source;
+        }
+        let mut patches = self.pending_patches();
+        patches.sort_by_key(|p| p.start);
+        let orig = self.original_source.as_bytes();
+        let src = self.source.as_bytes();
+        let mut src_pos = 0usize;
+        let mut orig_pos = 0usize;
+        for p in &patches {
+            let gap = p.start - src_pos;
+            if gap > 0 {
+                if !(self.base_matches_original && orig_pos == src_pos)
+                    && src[src_pos..p.start] != orig[orig_pos..orig_pos + gap]
+                {
+                    return false;
+                }
+                orig_pos += gap;
+            }
+            let pb = p.text.as_bytes();
+            if pb != &orig[orig_pos..orig_pos + pb.len()] {
+                return false;
+            }
+            orig_pos += pb.len();
+            src_pos = p.end;
+        }
+        let tail = src.len() - src_pos;
+        if tail > 0 && !(self.base_matches_original && orig_pos == src_pos) {
+            return src[src_pos..] == orig[orig_pos..];
+        }
+        true
+    }
+    pub(crate) fn modified(&self) -> bool {
         if !self.part_overrides.is_empty() || !self.deleted_parts.is_empty() {
             return true;
         }
-        if self.base_matches_original {
-            return !self.pending_edits.is_empty() || !self.pending_invalidated.is_empty();
+        if self.base_matches_original && !self.has_deferred_changes() {
+            return false;
         }
-        if self.materialized_len != self.original_source.len() {
-            return true;
-        }
-        if self.pending_edits.is_empty() && self.pending_invalidated.is_empty() {
-            return *self.source != *self.original_source;
-        }
-        self.materialize_source() != *self.original_source
+        !self.materialized_eq_original()
     }
 }
 
@@ -866,8 +1041,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     let revision_for_run = |r: &XmlElement| revisions.ranges.iter().find(|range| r.start > range.node.start && r.end < range.node.end);
     let mut list_counts: HashMap<String, BTreeMap<u32, u32>> = HashMap::new();
     let mut paragraphs: Vec<Paragraph> = Vec::new();
+    let mut para_starts: Vec<(usize, String)> = Vec::new();
     let mut paragraph_ids: HashMap<usize, String> = HashMap::new();
-    let mut para_idx_by_id: HashMap<String, usize> = HashMap::new();
     let mut edit_index = EditIndex::default();
     // Display-only looks (display.rs): never written back.
     let lists = display::ListDisplay::read(&state, &resolver);
@@ -892,6 +1067,7 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     // The copy of a text box Word wrote for other readers is not shown.
     for p in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p") && !drawings.as_ref().is_some_and(|d| d.skips(n.start))) {
         let paragraph_index = paragraphs.len();
+        let paragraph_id_own = state.identities.get(&p.start).cloned().unwrap_or_default();
         let ppr = word_child(Some(p), "pPr");
         let style_id = val(word_child(ppr, "pStyle")).map(str::to_string);
         let in_cell = cell_layers.get(&p.start);
@@ -927,8 +1103,9 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
                         start_tag_end: t.start_tag_end,
                         end: t.end,
                         name: t.name.clone(),
-                        text: t.text.clone(),
-                        paragraph_index,
+                        text: text.clone(),
+                        base_para_idx: paragraph_index,
+                        paragraph_id: paragraph_id_own.clone(),
                         run_index,
                         cache_split: None,
                         font_rule,
@@ -994,9 +1171,9 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         paragraph_display.marker = list.and_then(|(num, level)| list_counter.next(&lists, &num, level, word_child(ppr, "rPr")));
         let spacing_number = |name: &str, divisor: f64| own(spacing, name).filter(|t| digits(t)).and_then(|t| t.parse::<f64>().ok()).map(|v| v / divisor);
         let rule = own(spacing, "lineRule");
-        let id = state.identities.get(&p.start).cloned().unwrap_or_default();
+        let id = paragraph_id_own;
         paragraph_ids.insert(p.start, id.clone());
-        para_idx_by_id.insert(id.clone(), paragraph_index);
+        para_starts.push((p.start, id.clone()));
         let mut offset = 0;
         let spans = shown_runs.iter().zip(&runs).map(|(node, run)| {
             let span = (node.start, node.end, offset);
@@ -1038,6 +1215,25 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     {
         read_table(table, &state, &table_layouts, &paragraph_ids, &mut tables);
     }
+    if editable {
+        for (t_idx, table) in body.children.iter().filter(|n| is_word(n, "tbl")).enumerate() {
+            if let Some(layout) = table_layouts.get(&table.start) {
+                for (r_idx, cells) in layout.cells.iter().enumerate() {
+                    for (c_idx, (_, paragraph_layers, run_layers)) in cells.iter().enumerate() {
+                        if !paragraph_layers.is_empty() || !run_layers.is_empty() {
+                            edit_index.cell_style_layers.insert(
+                                (t_idx, r_idx, c_idx),
+                                (
+                                    paragraph_layers.iter().map(|n| (*n).clone()).collect(),
+                                    run_layers.iter().map(|n| (*n).clone()).collect(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let blocks: Vec<Block> = body_blocks
         .iter()
         .filter_map(|n| {
@@ -1048,6 +1244,8 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
     join_neighbors(&mut paragraphs, &blocks, &tables);
     // Sections, headers and footers, for Page view (pages.rs): display only.
     let pages = pages::read_page_setup(&state, &root, &body_blocks, &resolver);
+    drop(cell_layers);
+    drop(table_layouts);
     // Notes sit after the body's paragraphs, in no block: the view draws them at the end.
     // Each shown run's span in the part, in order, to find the paragraph a note's mark is in.
     let mut spans: Vec<(usize, usize, &str, usize)> = Vec::new();
@@ -1084,25 +1282,37 @@ fn snapshot(mut state: State, diagnostics: Vec<Diagnostic>, metadata: BTreeMap<S
         .enumerate()
         .map(|(img_idx, i)| {
             let loc = inline_location(i);
-            if let (Some((r_idx, _)), Some(&p_idx)) = (loc, para_idx_by_id.get(&i.paragraph_id)) {
-                edit_index.inline_images_by_para.entry(p_idx).or_default().push((img_idx, r_idx));
+            if let Some((r_idx, _)) = loc {
+                edit_index.inline_images_by_para.entry(i.paragraph_id.clone()).or_default().push((img_idx, r_idx));
             }
             Picture { id: i.id.clone(), paragraph_id: i.paragraph_id.clone(), width_points: i.width_points, height_points: i.height_points, alt_text: i.alt_text.clone(), content_type: i.content_type, inline_offset: loc.map(|(_, offset)| offset) }
         })
         .collect();
     for (link_idx, link) in hyperlinks.links.iter().enumerate() {
-        if let Some(&p_idx) = para_idx_by_id.get(&link.paragraph_id) {
-            edit_index.hyperlinks_by_para.entry(p_idx).or_default().push(link_idx);
-        }
+        edit_index.hyperlinks_by_para.entry(link.paragraph_id.clone()).or_default().push(link_idx);
     }
     for (pb_idx, pb) in page_breaks.breaks.iter().enumerate() {
-        if let Some(&p_idx) = para_idx_by_id.get(&pb.paragraph_id) {
-            edit_index.page_breaks_by_para.entry(p_idx).or_default().push(pb_idx);
-        }
+        edit_index.page_breaks_by_para.entry(pb.paragraph_id.clone()).or_default().push(pb_idx);
+    }
+    if editable {
+        let (body_ns, base_paras, total_derived_len_delta, total_layout_derived_len_delta) =
+            collect_base_para_meta(&state, &root, &fields, &edit_index.derived_by_para, &para_starts);
+        edit_index.body_ns = body_ns;
+        edit_index.base_paras = base_paras;
+        edit_index.total_derived_len_delta = total_derived_len_delta;
+        edit_index.total_layout_derived_len_delta = total_layout_derived_len_delta;
+        edit_index.style_resolver = Some(Arc::new(resolver));
+        edit_index.list_display = Some(Arc::new(lists));
+        state.live_origins = (0..paragraphs.len()).map(LiveOrigin::Base).collect();
+    } else {
+        state.live_origins.clear();
     }
     state.edit_index = Arc::new(edit_index);
     state.pending_edits.clear();
     state.pending_invalidated.clear();
+    state.structural_patches.clear();
+    state.patched_run_locs.clear();
+    state.all_derived_invalidated = DerivedInvalidation::None;
     state.base_matches_original = state.source.len() == state.original_source.len() && *state.source == *state.original_source;
     state.materialized_len = state.source.len();
     let doc = RichDocument {
@@ -1233,6 +1443,10 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
         original_run_nodes: Arc::new(HashMap::new()),
         pending_edits: BTreeMap::new(),
         pending_invalidated: BTreeSet::new(),
+        structural_patches: BTreeMap::new(),
+        live_origins: Vec::new(),
+        patched_run_locs: HashMap::new(),
+        all_derived_invalidated: DerivedInvalidation::None,
         base_matches_original: true,
         materialized_len: source_len,
         limits,
@@ -1344,7 +1558,9 @@ pub fn open_docx(input: &[u8], limits: ZipLimits) -> Result<DocxDocument> {
     let document = snapshot(state, diagnostics, metadata, 0)?;
     let mut originals = HashMap::new();
     for (id, node) in &document.state.edit_index.run_nodes {
-        originals.insert(id.clone(), (node.text.clone(), document.state.source[node.start..node.end].to_string()));
+        if node.cache_split.is_none() {
+            originals.insert(id.clone(), (node.text.clone(), document.state.source[node.start..node.end].to_string()));
+        }
     }
     let mut document = document;
     document.state.original_run_nodes = Arc::new(originals);
@@ -1403,11 +1619,23 @@ fn collect_paragraph_derived(state: &State, paragraph: &XmlElement, run_nodes: &
                 first_open_preserved: spaced,
             });
         }
-        patches.push(DerivedPatch { start: run.start_tag_end, end: run.end_tag_start, replacement: contents, cache_split_run_id });
+        patches.push(DerivedPatch {
+            start: run.start_tag_end,
+            end: run.end_tag_start,
+            replacement: contents,
+            cache_split_run_id,
+            is_proof_err: false,
+        });
     }
     for node in &nodes {
         if (is_word(node, "lastRenderedPageBreak") || is_word(node, "proofErr")) && !merged_children.contains(&node.start) {
-            patches.push(DerivedPatch { start: node.start, end: node.end, replacement: String::new(), cache_split_run_id: None });
+            patches.push(DerivedPatch {
+                start: node.start,
+                end: node.end,
+                replacement: String::new(),
+                cache_split_run_id: None,
+                is_proof_err: is_word(node, "proofErr"),
+            });
         }
     }
     Ok(patches)
@@ -1420,21 +1648,45 @@ fn require_editable(document: &DocxDocument) -> Result<()> {
     Ok(())
 }
 
+struct PatchedRunUpdate {
+    patch_key: usize,
+    slot: usize,
+    run_idx: usize,
+    new_t_xml: String,
+    new_t_open_len: usize,
+}
+
 struct PreparedTextEdits {
     newly_invalidated: BTreeSet<usize>,
+    uninvalidate: BTreeSet<usize>,
     pending_updates: BTreeMap<String, Option<PendingRunEdit>>,
+    patched_updates: Vec<PatchedRunUpdate>,
     next_materialized_len: usize,
-    edits: Vec<TextEdit>,
+    /// `(live_p_idx, run_idx, run_id, new_text, is_patched)`
+    resolved: Vec<(usize, usize, String, String, bool)>,
 }
 
 impl DocxDocument {
+    fn live_para_index(&self, paragraph_id: &str, hint: Option<usize>) -> Option<usize> {
+        if let Some(h) = hint
+            && self.doc.paragraphs.get(h).is_some_and(|p| p.id == paragraph_id)
+        {
+            return Some(h);
+        }
+        self.doc.paragraphs.iter().position(|p| p.id == paragraph_id)
+    }
+
     /// Whether applying `edits` would newly strip paragraph proofing or
     /// pagination caches (`w:proofErr`, `w:lastRenderedPageBreak`).
     pub fn edits_invalidate_derived(&self, edits: &[TextEdit]) -> bool {
+        if self.state.all_derived_invalidated == DerivedInvalidation::All {
+            return false;
+        }
         edits.iter().any(|e| {
             self.state.edit_index.run_nodes.get(&e.run_id).is_some_and(|node| {
-                self.state.edit_index.derived_by_para.contains_key(&node.paragraph_index)
-                    && !self.state.pending_invalidated.contains(&node.paragraph_index)
+                !self.state.is_base_para_patched(node.base_para_idx)
+                    && self.state.edit_index.derived_by_para.contains_key(&node.base_para_idx)
+                    && !self.state.pending_invalidated.contains(&node.base_para_idx)
             })
         })
     }
@@ -1445,111 +1697,252 @@ impl DocxDocument {
     /// editor takes the snapshot path for it instead.
     pub fn edits_touch_literal_breaks(&self, edits: &[TextEdit]) -> bool {
         edits.iter().any(|e| {
+            if let Some(&(patch_key, slot, run_idx)) = self.state.patched_run_locs.get(&e.run_id)
+                && let Some(pat_para) = self.state.structural_patches.get(&patch_key).and_then(|sp| sp.paragraphs.get(slot))
+                && let Some(p_idx) = self.live_para_index(&pat_para.id, None)
+            {
+                return self.doc.paragraphs[p_idx].runs.get(run_idx).is_some_and(|run| run.text.contains(['\t', '\n']));
+            }
             self.state.edit_index.run_nodes.get(&e.run_id).is_some_and(|node| {
-                self.doc
-                    .paragraphs
-                    .get(node.paragraph_index)
-                    .and_then(|p| p.runs.get(node.run_index))
-                    .is_some_and(|run| run.text.contains(['\t', '\n']))
+                !self.state.is_base_para_patched(node.base_para_idx)
+                    && self
+                        .live_para_index(&node.paragraph_id, Some(node.base_para_idx))
+                        .and_then(|p_idx| self.doc.paragraphs.get(p_idx))
+                        .and_then(|p| p.runs.get(node.run_index))
+                        .is_some_and(|run| run.text.contains(['\t', '\n']))
             })
         })
     }
 
-    fn prepare_text_edits(&self, edits: &[TextEdit]) -> Result<Option<PreparedTextEdits>> {
+    fn prepare_text_edits(&self, edits: &[TextEdit], uninvalidate: &[usize]) -> Result<Option<PreparedTextEdits>> {
         require_editable(self)?;
         let run_nodes = &self.state.edit_index.run_nodes;
-        if edits.len() > 1 {
-            let mut ids: HashSet<&str> = HashSet::with_capacity(edits.len());
-            for e in edits {
-                if !ids.insert(e.run_id.as_str()) || !run_nodes.contains_key(&e.run_id) {
+        let para_map: Option<HashMap<&str, usize>> = if edits.len() > 1 {
+            Some(self.doc.paragraphs.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect())
+        } else {
+            None
+        };
+        let lookup_para = |id: &str, hint: Option<usize>| -> Option<usize> {
+            match &para_map {
+                Some(map) => map.get(id).copied(),
+                None => self.live_para_index(id, hint),
+            }
+        };
+
+        // Validate run IDs (no duplicates, all live) and resolve live locations.
+        let mut seen: Option<HashSet<&str>> = (edits.len() > 1).then(|| HashSet::with_capacity(edits.len()));
+        enum Target<'a> {
+            Base { live_p_idx: usize, node: &'a TextNode },
+            Patched { live_p_idx: usize, patch_key: usize, slot: usize, run_idx: usize },
+        }
+        let mut targets: Vec<(Target<'_>, &TextEdit)> = Vec::with_capacity(edits.len());
+        for e in edits {
+            if let Some(ids) = &mut seen
+                && !ids.insert(e.run_id.as_str())
+            {
+                return Err(err("invalid-edit", "Unknown or duplicate run ID."));
+            }
+            if let Some(&(patch_key, slot, run_idx)) = self.state.patched_run_locs.get(&e.run_id) {
+                let pat_para = &self.state.structural_patches[&patch_key].paragraphs[slot];
+                if pat_para.runs[run_idx].t_range.is_none() {
                     return Err(err("invalid-edit", "Unknown or duplicate run ID."));
                 }
+                let Some(live_p_idx) = lookup_para(&pat_para.id, None) else {
+                    return Err(err("invalid-edit", "Unknown or duplicate run ID."));
+                };
+                targets.push((Target::Patched { live_p_idx, patch_key, slot, run_idx }, e));
+            } else if let Some(node) = run_nodes.get(&e.run_id)
+                && !self.state.is_base_para_patched(node.base_para_idx)
+            {
+                let Some(live_p_idx) = lookup_para(&node.paragraph_id, Some(node.base_para_idx)) else {
+                    return Err(err("invalid-edit", "Unknown or duplicate run ID."));
+                };
+                targets.push((Target::Base { live_p_idx, node }, e));
+            } else {
+                return Err(err("invalid-edit", "Unknown or duplicate run ID."));
             }
-        } else if let Some(e) = edits.first()
-            && !run_nodes.contains_key(&e.run_id)
-        {
-            return Err(err("invalid-edit", "Unknown or duplicate run ID."));
         }
-        let all_same = edits.iter().all(|e| {
-            let node = &run_nodes[&e.run_id];
-            self.doc.paragraphs[node.paragraph_index].runs[node.run_index].text == e.text
+
+        let all_same = targets.iter().all(|(target, e)| {
+            let (p_idx, r_idx) = match target {
+                Target::Base { live_p_idx, node } => (*live_p_idx, node.run_index),
+                Target::Patched { live_p_idx, run_idx, .. } => (*live_p_idx, *run_idx),
+            };
+            self.doc.paragraphs[p_idx].runs[r_idx].text == e.text
         });
-        if all_same {
+        if all_same && uninvalidate.is_empty() {
             return Ok(None);
         }
+
         let mut next_len = self.state.materialized_len as isize;
         let mut newly_invalidated: BTreeSet<usize> = BTreeSet::new();
+        let uninvalidate_candidates: BTreeSet<usize> = if self.state.all_derived_invalidated == DerivedInvalidation::All {
+            BTreeSet::new()
+        } else {
+            uninvalidate
+                .iter()
+                .copied()
+                .filter(|b| self.state.pending_invalidated.contains(b) && !self.state.is_base_para_patched(*b))
+                .collect()
+        };
         let mut pending_updates: BTreeMap<String, Option<PendingRunEdit>> = BTreeMap::new();
-        for edit in edits {
-            let node = &run_nodes[&edit.run_id];
-            let p_idx = node.paragraph_index;
-            if self.state.edit_index.derived_by_para.contains_key(&p_idx)
-                && !self.state.pending_invalidated.contains(&p_idx)
-                && newly_invalidated.insert(p_idx)
-            {
-                for dp in &self.state.edit_index.derived_by_para[&p_idx] {
-                    next_len += dp.replacement.len() as isize - (dp.end - dp.start) as isize;
-                    if let Some(cs_run_id) = &dp.cache_split_run_id {
-                        let cs_node = &run_nodes[cs_run_id];
-                        let cs_text = self.doc.paragraphs[cs_node.paragraph_index].runs[cs_node.run_index].text.clone();
-                        pending_updates.insert(
-                            cs_run_id.clone(),
-                            Some(PendingRunEdit { text: cs_text, xml: dp.replacement.clone(), start: dp.start, end: dp.end }),
-                        );
-                    }
+        let mut patched_updates: Vec<PatchedRunUpdate> = Vec::new();
+        let mut resolved: Vec<(usize, usize, String, String, bool)> = Vec::with_capacity(edits.len());
+
+        // Pass 1: newly invalidate derived caches on untouched base paragraphs.
+        if self.state.all_derived_invalidated != DerivedInvalidation::All {
+            for (target, _) in &targets {
+                let Target::Base { node, .. } = target else { continue };
+                let b = node.base_para_idx;
+                if !uninvalidate_candidates.contains(&b)
+                    && self.state.edit_index.derived_by_para.contains_key(&b)
+                    && !self.state.pending_invalidated.contains(&b)
+                    && newly_invalidated.insert(b)
+                {
+                    let m = &self.state.edit_index.base_paras[b];
+                    let prev_d = if self.state.all_derived_invalidated == DerivedInvalidation::LayoutOnly {
+                        m.layout_derived_len_delta
+                    } else {
+                        0
+                    };
+                    next_len += m.derived_len_delta - prev_d;
                 }
             }
         }
-        for edit in edits {
-            let node = &run_nodes[&edit.run_id];
+
+        // Pass 2: validate replacement text and compute exact XML updates + byte-length deltas.
+        for (target, edit) in &targets {
             if edit.text.contains(['\t', '\n']) {
                 return Err(err("unsupported-edit", "Run replacement cannot insert tabs or paragraph breaks."));
             }
             let escaped = escape_xml_text(&edit.text)?;
-            let (start, end, full_xml) = if let Some(cs) = &node.cache_split {
-                let t_xml = match self.state.original_run_nodes.get(&edit.run_id) {
-                    Some((orig_text, orig_xml)) if orig_text == &edit.text => orig_xml.clone(),
-                    _ => format!("{}{}</{}>", cs.first_open_preserved, escaped, node.name),
-                };
-                (cs.run_start_tag_end, cs.run_end_tag_start, format!("{}{t_xml}{}", cs.prefix, cs.suffix))
-            } else {
-                let t_xml = match self.state.original_run_nodes.get(&edit.run_id) {
-                    Some((orig_text, orig_xml)) if orig_text == &edit.text => orig_xml.clone(),
-                    _ => format!("{}{}</{}>", preserve_space(&self.state.source[node.start..node.start_tag_end]), escaped, node.name),
-                };
-                (node.start, node.end, t_xml)
-            };
-            let prev_len = if let Some(slot) = pending_updates.get(&edit.run_id) {
-                slot.as_ref().map_or(end - start, |p| p.xml.len())
-            } else if let Some(existing) = self.state.pending_edits.get(&edit.run_id) {
-                existing.xml.len()
-            } else {
-                end - start
-            };
-            next_len += full_xml.len() as isize - prev_len as isize;
-            // Back to the text the stored XML already holds (an undo after a
-            // structural edit gave the run new XML): keep those bytes, so the
-            // run is not rewritten with a new `xml:space` or tag form.
-            if node.cache_split.is_none() && (full_xml == &self.state.source[start..end] || edit.text == node.text) {
-                pending_updates.insert(edit.run_id.clone(), None);
-            } else {
-                pending_updates.insert(edit.run_id.clone(), Some(PendingRunEdit { text: edit.text.clone(), xml: full_xml, start, end }));
+            match target {
+                Target::Base { live_p_idx, node } => {
+                    let b = node.base_para_idx;
+                    let (start, end, full_xml) = if let Some(cs) = &node.cache_split {
+                        let t_xml = format!("{}{}</{}>", cs.first_open_preserved, escaped, node.name);
+                        (cs.run_start_tag_end, cs.run_end_tag_start, format!("{}{t_xml}{}", cs.prefix, cs.suffix))
+                    } else {
+                        let t_xml = match self.state.original_run_nodes.get(&edit.run_id) {
+                            Some((orig_text, orig_xml)) if orig_text == &edit.text => orig_xml.clone(),
+                            _ => format!("{}{}</{}>", preserve_space(&self.state.source[node.start..node.start_tag_end]), escaped, node.name),
+                        };
+                        (node.start, node.end, t_xml)
+                    };
+                    let cache_dp_len = if node.cache_split.is_some() {
+                        self.state
+                            .edit_index
+                            .derived_by_para
+                            .get(&b)
+                            .and_then(|dps| dps.iter().find(|dp| dp.cache_split_run_id.as_deref() == Some(edit.run_id.as_str())))
+                            .map(|dp| dp.replacement.len())
+                    } else {
+                        None
+                    };
+                    let derived_active = self.state.all_derived_invalidated != DerivedInvalidation::None
+                        || self.state.pending_invalidated.contains(&b)
+                        || newly_invalidated.contains(&b);
+                    let prev_len = if let Some(existing) = self.state.pending_edits.get(&edit.run_id) {
+                        existing.xml.len()
+                    } else if derived_active
+                        && let Some(dp_len) = cache_dp_len
+                    {
+                        dp_len
+                    } else {
+                        end - start
+                    };
+                    let remove_pending = if node.cache_split.is_some() {
+                        edit.text == node.text
+                    } else {
+                        full_xml == self.state.source[start..end] || edit.text == node.text
+                    };
+                    let new_active_len = if remove_pending {
+                        if let Some(dp_len) = cache_dp_len {
+                            // While `b` is still invalidated, `dp.replacement` takes over;
+                            // if `b` is un-invalidated in Pass 3, Pass 3 reverses `derived_len_delta`.
+                            dp_len
+                        } else {
+                            end - start
+                        }
+                    } else {
+                        full_xml.len()
+                    };
+                    next_len += new_active_len as isize - prev_len as isize;
+                    if remove_pending {
+                        pending_updates.insert(edit.run_id.clone(), None);
+                    } else {
+                        pending_updates.insert(edit.run_id.clone(), Some(PendingRunEdit { text: edit.text.clone(), xml: full_xml, start, end }));
+                    }
+                    resolved.push((*live_p_idx, node.run_index, edit.run_id.clone(), edit.text.clone(), false));
+                }
+                Target::Patched { live_p_idx, patch_key, slot, run_idx } => {
+                    let pat_para = &self.state.structural_patches[patch_key].paragraphs[*slot];
+                    let pat_run = &pat_para.runs[*run_idx];
+                    let (ts, tse, te) = pat_run.t_range.expect("validated t_range");
+                    let (new_t_xml, new_t_open_len) = if edit.text == pat_run.base_text {
+                        let open_len = pat_run.base_t_xml.find('>').map_or(pat_run.base_t_xml.len(), |i| i + 1);
+                        (pat_run.base_t_xml.clone(), open_len)
+                    } else {
+                        let opening = preserve_space(&pat_para.xml[ts..tse]);
+                        let open_len = opening.len();
+                        (format!("{opening}{escaped}</{}>", pat_run.t_name), open_len)
+                    };
+                    next_len += new_t_xml.len() as isize - (te - ts) as isize;
+                    patched_updates.push(PatchedRunUpdate {
+                        patch_key: *patch_key,
+                        slot: *slot,
+                        run_idx: *run_idx,
+                        new_t_xml,
+                        new_t_open_len,
+                    });
+                    resolved.push((*live_p_idx, *run_idx, edit.run_id.clone(), edit.text.clone(), true));
+                }
             }
         }
+
+        // Pass 3: confirm un-invalidation of any candidate base paragraph whose runs
+        // have ALL returned to their base text (zero remaining pending edits in that paragraph).
+        let mut confirmed_uninvalidate: BTreeSet<usize> = BTreeSet::new();
+        for b in uninvalidate_candidates {
+            let meta = &self.state.edit_index.base_paras[b];
+            let has_remaining_pending = self.state.pending_edits.iter().any(|(rid, pe)| {
+                pe.start >= meta.start
+                    && pe.end <= meta.end
+                    && !matches!(pending_updates.get(rid), Some(None))
+            }) || pending_updates.values().any(|opt| {
+                opt.as_ref().is_some_and(|pe| pe.start >= meta.start && pe.end <= meta.end)
+            });
+            if !has_remaining_pending {
+                confirmed_uninvalidate.insert(b);
+                let remaining_d = if self.state.all_derived_invalidated == DerivedInvalidation::LayoutOnly {
+                    meta.layout_derived_len_delta
+                } else {
+                    0
+                };
+                next_len -= meta.derived_len_delta - remaining_d;
+            }
+        }
+
         if next_len < 0 || (next_len as usize) > self.state.limits.max_entry_bytes {
             return Err(err("edit-limit", "Text edits exceed the document-part size limit."));
         }
         Ok(Some(PreparedTextEdits {
             newly_invalidated,
+            uninvalidate: confirmed_uninvalidate,
             pending_updates,
+            patched_updates,
             next_materialized_len: next_len as usize,
-            edits: edits.to_vec(),
+            resolved,
         }))
     }
 
     fn commit_text_edits(&mut self, prepared: PreparedTextEdits, next_revision: u64) -> DocxTextPatch {
         let previous_revision = self.doc.revision;
+        let newly_invalidated: Vec<usize> = prepared.newly_invalidated.iter().copied().collect();
         self.state.pending_invalidated.extend(prepared.newly_invalidated);
+        for b in &prepared.uninvalidate {
+            self.state.pending_invalidated.remove(b);
+        }
         for (run_id, entry) in prepared.pending_updates {
             match entry {
                 Some(pending) => {
@@ -1560,17 +1953,53 @@ impl DocxDocument {
                 }
             }
         }
+
+        // Apply in-place `<w:t>` XML updates to any touched `PatchedParagraph`s.
+        // Sort descending by `run_idx` within each `(patch_key, slot)` so earlier
+        // runs' byte ranges stay untouched as later runs splice.
+        let mut patched_updates = prepared.patched_updates;
+        patched_updates.sort_by_key(|a| (a.patch_key, a.slot, std::cmp::Reverse(a.run_idx)));
+        for upd in patched_updates {
+            let sp = self.state.structural_patches.get_mut(&upd.patch_key).expect("patch exists");
+            let pat_para = &mut sp.paragraphs[upd.slot];
+            let (ts, _, te) = pat_para.runs[upd.run_idx].t_range.expect("t_range");
+            let delta = upd.new_t_xml.len() as isize - (te - ts) as isize;
+            pat_para.xml.replace_range(ts..te, &upd.new_t_xml);
+            let run = &mut pat_para.runs[upd.run_idx];
+            run.end = (run.end as isize + delta) as usize;
+            run.t_range = Some((ts, ts + upd.new_t_open_len, ts + upd.new_t_xml.len()));
+            if let Some((a, b)) = run.rpr_range
+                && a >= te
+            {
+                run.rpr_range = Some(((a as isize + delta) as usize, (b as isize + delta) as usize));
+            }
+            for later in &mut pat_para.runs[upd.run_idx + 1..] {
+                later.start = (later.start as isize + delta) as usize;
+                later.end = (later.end as isize + delta) as usize;
+                later.start_tag_end = (later.start_tag_end as isize + delta) as usize;
+                later.rpr_range = later.rpr_range.map(|(a, b)| ((a as isize + delta) as usize, (b as isize + delta) as usize));
+                later.t_range = later.t_range.map(|(a, b, c)| ((a as isize + delta) as usize, (b as isize + delta) as usize, (c as isize + delta) as usize));
+            }
+            sp.xml_len = (sp.xml_len as isize + delta) as usize;
+        }
         self.state.materialized_len = prepared.next_materialized_len;
 
         let edit_index = Arc::clone(&self.state.edit_index);
-        let mut by_para: BTreeMap<usize, Vec<(usize, String, &TextNode)>> = BTreeMap::new();
-        let mut inverse: Vec<TextEdit> = Vec::with_capacity(prepared.edits.len());
-        for edit in prepared.edits {
-            let node = &edit_index.run_nodes[&edit.run_id];
-            let old_text = &self.doc.paragraphs[node.paragraph_index].runs[node.run_index].text;
-            if *old_text != edit.text {
-                inverse.push(TextEdit { run_id: edit.run_id, text: old_text.clone() });
-                by_para.entry(node.paragraph_index).or_default().push((node.run_index, edit.text, node));
+        type ResolvedRunEdit = (usize, String, Option<RunFontRule>, Vec<bool>);
+        let mut by_para: BTreeMap<usize, Vec<ResolvedRunEdit>> = BTreeMap::new();
+        let mut inverse: Vec<TextEdit> = Vec::with_capacity(prepared.resolved.len());
+        for (p_idx, r_idx, run_id, new_text, is_patched) in prepared.resolved {
+            let old_text = &self.doc.paragraphs[p_idx].runs[r_idx].text;
+            if *old_text != new_text {
+                let (font_rule, break_after) = if is_patched {
+                    let &(pk, slot, r) = &self.state.patched_run_locs[&run_id];
+                    (self.state.structural_patches[&pk].paragraphs[slot].runs[r].font_rule.clone(), Vec::new())
+                } else {
+                    let node = &edit_index.run_nodes[&run_id];
+                    (node.font_rule.clone(), node.break_after_text.clone())
+                };
+                inverse.push(TextEdit { run_id, text: old_text.clone() });
+                by_para.entry(p_idx).or_default().push((r_idx, new_text, font_rule, break_after));
             }
         }
         let changed_paragraphs: Vec<usize> = by_para.keys().copied().collect();
@@ -1586,18 +2015,19 @@ impl DocxDocument {
         let mut utf16_delta: isize = 0;
         for (p_idx, run_edits) in by_para {
             let p = &mut self.doc.paragraphs[p_idx];
+            let p_id = p.id.clone();
             let old_words = p.text.split_whitespace().count() as isize;
             let old_utf16 = p.text.encode_utf16().count() as isize;
-            for (r_idx, new_text, node) in run_edits {
+            for (r_idx, new_text, font_rule, break_after_text) in run_edits {
                 let run = &mut p.runs[r_idx];
                 let delta = new_text.len() as isize - run.text.len() as isize;
-                let resolved_font = node.font_rule.as_ref().and_then(|rule| rule.resolve(&new_text));
+                let resolved_font = font_rule.as_ref().and_then(|rule| rule.resolve(&new_text));
                 run.text = new_text.clone();
                 if let Some(resolved) = &mut run.resolved_style {
                     resolved.font_family = resolved_font.clone();
                 }
                 if !run.page_breaks.is_empty() && delta != 0 {
-                    for (pb, &after) in run.page_breaks.iter_mut().zip(&node.break_after_text) {
+                    for (pb, &after) in run.page_breaks.iter_mut().zip(&break_after_text) {
                         if after {
                             pb.offset = (pb.offset as isize + delta) as usize;
                         }
@@ -1611,7 +2041,7 @@ impl DocxDocument {
                         resolved.font_family = resolved_font;
                     }
                     if !orig_run.page_breaks.is_empty() && delta != 0 {
-                        for (pb, &after) in orig_run.page_breaks.iter_mut().zip(&node.break_after_text) {
+                        for (pb, &after) in orig_run.page_breaks.iter_mut().zip(&break_after_text) {
                             if after {
                                 pb.offset = (pb.offset as isize + delta) as usize;
                             }
@@ -1630,7 +2060,7 @@ impl DocxDocument {
             word_delta += p.text.split_whitespace().count() as isize - old_words;
             utf16_delta += p.text.encode_utf16().count() as isize - old_utf16;
 
-            if let Some(img_entries) = edit_index.inline_images_by_para.get(&p_idx) {
+            if let Some(img_entries) = edit_index.inline_images_by_para.get(&p_id) {
                 for &(img_idx, run_idx) in img_entries {
                     let offset: usize = p.runs[..run_idx].iter().map(|r| r.text.len()).sum();
                     if let Some(pic) = self.doc.images.get_mut(img_idx) {
@@ -1638,7 +2068,7 @@ impl DocxDocument {
                     }
                 }
             }
-            if let Some(pb_indices) = edit_index.page_breaks_by_para.get(&p_idx) {
+            if let Some(pb_indices) = edit_index.page_breaks_by_para.get(&p_id) {
                 let mut run_offset = 0usize;
                 for run in &p.runs {
                     for rpb in &run.page_breaks {
@@ -1649,7 +2079,7 @@ impl DocxDocument {
                     run_offset += run.text.len();
                 }
             }
-            if let Some(link_indices) = edit_index.hyperlinks_by_para.get(&p_idx) {
+            if let Some(link_indices) = edit_index.hyperlinks_by_para.get(&p_id) {
                 for &link_idx in link_indices {
                     let link = &mut self.doc.hyperlinks[link_idx];
                     let mut text = String::new();
@@ -1681,27 +2111,108 @@ impl DocxDocument {
 
         self.doc.revision = next_revision;
         self.doc.modified = self.state.modified();
-        DocxTextPatch { inverse, previous_revision, changed_paragraphs, word_delta, utf16_delta }
+        DocxTextPatch { inverse, newly_invalidated, previous_revision, changed_paragraphs, word_delta, utf16_delta }
     }
 
     /// Apply run text edits in place without cloning the document or reparsing XML.
     /// Returns `Ok(None)` if every edit is a no-op; on error the document is unchanged.
     pub fn replace_text_in_place(&mut self, edits: &[TextEdit]) -> Result<Option<DocxTextPatch>> {
-        let Some(prepared) = self.prepare_text_edits(edits)? else { return Ok(None) };
+        let Some(prepared) = self.prepare_text_edits(edits, &[])? else { return Ok(None) };
         let next_revision = self.doc.revision + 1;
         Ok(Some(self.commit_text_edits(prepared, next_revision)))
     }
 
     /// Apply inverse run text edits in place during undo/redo, restoring `target_revision`.
     pub fn restore_text_in_place(&mut self, edits: &[TextEdit], target_revision: u64) -> Result<Option<DocxTextPatch>> {
-        let Some(prepared) = self.prepare_text_edits(edits)? else { return Ok(None) };
+        self.restore_text_patch_in_place(edits, &[], target_revision)
+    }
+
+    /// Apply inverse run text edits in place during undo/redo, restoring
+    /// `target_revision` and un-invalidating any base paragraphs in `uninvalidate`
+    /// whose runs have returned to their base text.
+    pub fn restore_text_patch_in_place(
+        &mut self,
+        edits: &[TextEdit],
+        uninvalidate: &[usize],
+        target_revision: u64,
+    ) -> Result<Option<DocxTextPatch>> {
+        let Some(prepared) = self.prepare_text_edits(edits, uninvalidate)? else { return Ok(None) };
         Ok(Some(self.commit_text_edits(prepared, target_revision)))
+    }
+
+    /// Approximate heap bytes retained by a snapshot of this document, used for
+    /// bounded undo-history memory accounting.
+    pub fn approx_bytes(&self) -> usize {
+        self.approx_bytes_dedup(&mut HashSet::new())
+    }
+
+    /// Approximate heap bytes uniquely owned by this snapshot plus any `Arc`-shared
+    /// backing allocations (`source`, `original_source`, `original`, `entries`,
+    /// `identities`, `edit_index`, `original_run_nodes`) not yet recorded in `seen`.
+    pub fn approx_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.doc.text.len()
+            + self.doc.original_text.as_ref().map_or(0, String::len)
+            + self.doc.paragraphs.len() * std::mem::size_of::<Paragraph>()
+            + self.doc.blocks.len() * std::mem::size_of::<Block>()
+            + self.doc.tables.len() * std::mem::size_of::<Table>()
+            + std::mem::size_of_val(self.doc.pages.sections.as_slice())
+            + self.state.live_origins.len() * std::mem::size_of::<LiveOrigin>()
+            + self.state.patched_run_locs.len() * (std::mem::size_of::<String>() + 24);
+        for p in &self.doc.paragraphs {
+            bytes += p.id.len()
+                + p.text.len()
+                + p.original_text.as_ref().map_or(0, String::len)
+                + p.runs.len() * std::mem::size_of::<Run>();
+            for r in &p.runs {
+                bytes += r.id.len() + r.text.len();
+            }
+            if let Some(orig) = &p.original_runs {
+                bytes += orig.len() * std::mem::size_of::<Run>();
+                for r in orig {
+                    bytes += r.id.len() + r.text.len();
+                }
+            }
+        }
+        for (name, data) in self.state.part_overrides.iter() {
+            bytes += name.len() + data.len();
+        }
+        for pe in self.state.pending_edits.values() {
+            bytes += pe.text.len() + pe.xml.len() + std::mem::size_of::<PendingRunEdit>();
+        }
+        for sp in self.state.structural_patches.values() {
+            bytes += sp.xml_len + sp.paragraphs.len() * std::mem::size_of::<PatchedParagraph>();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.source) as usize) {
+            bytes += self.state.source.len();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.original_source) as usize) {
+            bytes += self.state.original_source.len();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.original) as usize) {
+            bytes += self.state.original.len();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.entries) as usize) {
+            bytes += self.state.entries.iter().map(|e| e.name.len() + e.data.len() + std::mem::size_of::<ZipEntry>()).sum::<usize>();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.identities) as usize) {
+            bytes += self.state.identities.len() * (std::mem::size_of::<usize>() + std::mem::size_of::<String>() + 12);
+        }
+        if seen.insert(Arc::as_ptr(&self.state.edit_index) as usize) {
+            let ei = &self.state.edit_index;
+            bytes += ei.run_nodes.len() * (std::mem::size_of::<String>() + std::mem::size_of::<TextNode>() + 16)
+                + ei.base_paras.len() * std::mem::size_of::<BaseParaMeta>();
+        }
+        if seen.insert(Arc::as_ptr(&self.state.original_run_nodes) as usize) {
+            bytes += self.state.original_run_nodes.len() * (std::mem::size_of::<String>() * 3 + 32);
+        }
+        bytes
     }
 }
 
 /// Edits are atomic, snapshot-local and only target supported run ids.
 pub fn replace_docx_text(document: &DocxDocument, edits: &[TextEdit]) -> Result<DocxDocument> {
-    let Some(prepared) = document.prepare_text_edits(edits)? else {
+    let Some(prepared) = document.prepare_text_edits(edits, &[])? else {
         return Ok(document.clone());
     };
     let mut next = document.clone();
@@ -1982,6 +2493,10 @@ impl State {
             original_run_nodes: Arc::new(HashMap::new()),
             pending_edits: BTreeMap::new(),
             pending_invalidated: BTreeSet::new(),
+            structural_patches: BTreeMap::new(),
+            live_origins: Vec::new(),
+            patched_run_locs: HashMap::new(),
+            all_derived_invalidated: DerivedInvalidation::None,
             base_matches_original: true,
             materialized_len: 0,
             limits: DEFAULT_ZIP_LIMITS,

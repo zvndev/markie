@@ -26,7 +26,7 @@ use markie_office::rich_document::rich_image_bytes;
 use crate::actions::{self, CONTEXT, WordCopy, WordCut, WordFind, WordPaste, WordRedo, WordSelectAll, WordUndo};
 use crate::colors::{ColorRule, RunColor, paint_color};
 use crate::commands::{available_commands, menu_commands, run_command};
-use crate::editor::{Common, Outcome, Tool, WordEditor};
+use crate::editor::{Common, IncrementalEdit, Outcome, Tool, WordEditor};
 use crate::icons;
 use markie_office::model::RunFormat;
 use crate::flow::{FlowAlign, FlowCopy, FlowDrop, FlowLayout, FlowLine, FlowLook, FlowObject, FlowRun, FlowStroke, FlowTab, FlowTabAlign, FlowText, FlowUnderline};
@@ -777,7 +777,7 @@ impl WordView {
             self.editor.select(start.clone(), start);
             return;
         }
-        self.editor.replace_range(start, end, &text);
+        self.editor.commit_composition(start, end, &text);
     }
 
     /// The text shown for a paragraph: the engine's, the original's in the
@@ -2143,8 +2143,9 @@ impl WordView {
         self.sheet.last_text_seq = self.editor.text_seq();
     }
 
-    /// Update only the blocks touched by recent in-place run-text edits.
-    /// Returns `false` when a full `rebuild_sheet` is needed.
+    /// Update only the blocks touched by recent in-place run-text edits and
+    /// structural paragraph splices. Returns `false` when a full `rebuild_sheet`
+    /// is needed.
     fn try_update_sheet_blocks(&mut self, doc_key: DocKey, window: &Window) -> bool {
         if self.sheet.doc.is_none_or(|d| d.2 != doc_key.2)
             || self.sheet.last_structure != Some(self.editor.structure_generation())
@@ -2152,52 +2153,278 @@ impl WordView {
         {
             return false;
         }
-        let Some(changed_paragraphs) = self.editor.paragraphs_changed_since(self.sheet.last_text_seq) else {
+        let Some(edits) = self.editor.incremental_edits_since(self.sheet.last_text_seq) else {
             return false;
         };
-        let doc = self.editor.rich();
-        let mut blocks_to_update: Vec<usize> = Vec::with_capacity(changed_paragraphs.len());
-        for p_idx in changed_paragraphs {
-            let Some(p) = doc.paragraphs.get(p_idx) else { return false };
+        if edits.is_empty() {
+            self.sheet.doc = Some(doc_key);
+            return true;
+        }
+
+        let has_splice = edits.iter().any(|e| matches!(e, IncrementalEdit::ParagraphSplice { .. }));
+        if has_splice {
+            let doc = self.editor.rich();
+            if !self.sheet.drops.is_empty()
+                || !self.sheet.dropped.is_empty()
+                || !self.sheet.rules.is_empty()
+                || !doc.notes.is_empty()
+            {
+                return false;
+            }
+            for edit in &edits {
+                let IncrementalEdit::ParagraphSplice {
+                    old_count,
+                    new_count,
+                    body_block_first,
+                    table_id,
+                    removed_ids,
+                    inserted_ids,
+                    ..
+                } = edit
+                else {
+                    continue;
+                };
+                if removed_ids.len() != *old_count || inserted_ids.len() != *new_count {
+                    return false;
+                }
+                if body_block_first.is_none() && table_id.is_none() {
+                    return false;
+                }
+                for id in removed_ids.iter().chain(inserted_ids.iter()) {
+                    if self.sheet.pictures.contains_key(id) {
+                        return false;
+                    }
+                    if let Some(p) = self.editor.paragraph(id)
+                        && (p.display.drop_cap.is_some() || p.runs.iter().any(|r| !r.page_breaks.is_empty()))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let mut removed_slots: HashMap<String, Slot> = HashMap::new();
+        let mut dirty_para_ids: HashSet<String> = HashSet::new();
+        let mut dirty_table_ids: HashSet<String> = HashSet::new();
+        let mut placeholder_ids: HashSet<String> = HashSet::new();
+
+        for edit in edits {
+            match edit {
+                IncrementalEdit::Text(para_ids) => {
+                    dirty_para_ids.extend(para_ids);
+                }
+                IncrementalEdit::ParagraphSplice {
+                    old_count,
+                    new_count,
+                    body_block_first,
+                    table_id,
+                    removed_ids,
+                    inserted_ids,
+                    changed_neighbor_ids,
+                    ..
+                } => {
+                    if let Some(b0) = body_block_first {
+                        if b0 + old_count > self.sheet.blocks.len() {
+                            return false;
+                        }
+                        for (k, rid) in removed_ids.iter().enumerate() {
+                            if !matches!(&self.sheet.blocks[b0 + k], Block::Paragraph(id) if id == rid)
+                                || self.sheet.hints[b0 + k] != BreakHint::default()
+                            {
+                                return false;
+                            }
+                        }
+                        let placeholders = inserted_ids.iter().map(|id| Slot {
+                            id: id.clone(),
+                            stamp: 0,
+                            height: None,
+                            guess: 0.0,
+                            estimated: true,
+                            cuts: None,
+                            meta: None,
+                            marks: None,
+                            splits: None,
+                        });
+                        for old_slot in self.sheet.slots.splice(b0..b0 + old_count, placeholders) {
+                            if !placeholder_ids.remove(&old_slot.id) {
+                                removed_slots.insert(old_slot.id.clone(), old_slot);
+                            }
+                        }
+                        self.sheet.blocks.splice(
+                            b0..b0 + old_count,
+                            inserted_ids.iter().map(|id| Block::Paragraph(id.clone())),
+                        );
+                        self.sheet.hints.splice(b0..b0 + old_count, std::iter::repeat_n(BreakHint::default(), new_count));
+                        self.sheet.collapse.splice(b0..b0 + old_count, std::iter::repeat_n(px(0.), new_count));
+
+                        for rid in &removed_ids {
+                            self.sheet.block_of.remove(rid);
+                            dirty_para_ids.remove(rid);
+                        }
+                        let delta = new_count as isize - old_count as isize;
+                        if delta != 0 {
+                            let shift_from = b0 + old_count;
+                            for b in self.sheet.block_of.values_mut() {
+                                if *b >= shift_from {
+                                    *b = (*b as isize + delta) as usize;
+                                }
+                            }
+                        }
+                        for (k, id) in inserted_ids.iter().enumerate() {
+                            self.sheet.block_of.insert(id.clone(), b0 + k);
+                            dirty_para_ids.insert(id.clone());
+                            placeholder_ids.insert(id.clone());
+                        }
+                        dirty_para_ids.extend(changed_neighbor_ids);
+                    } else if let Some(tid) = table_id {
+                        let table_block_idx = removed_ids
+                            .iter()
+                            .find_map(|rid| self.sheet.block_of.get(rid).copied())
+                            .or_else(|| self.sheet.blocks.iter().position(|b| matches!(b, Block::Table(id) if id == &tid)));
+                        let Some(table_block_idx) = table_block_idx else { return false };
+                        for rid in &removed_ids {
+                            self.sheet.block_of.remove(rid);
+                            dirty_para_ids.remove(rid);
+                        }
+                        for id in &inserted_ids {
+                            self.sheet.block_of.insert(id.clone(), table_block_idx);
+                        }
+                        dirty_table_ids.insert(tid);
+                        dirty_para_ids.extend(changed_neighbor_ids);
+                    }
+                }
+            }
+        }
+
+        if has_splice && self.sheet.blocks.len() != self.editor.rich().blocks.len() {
+            return false;
+        }
+
+        let mut blocks_to_update: Vec<usize> = Vec::with_capacity(dirty_para_ids.len() + dirty_table_ids.len());
+        for pid in &dirty_para_ids {
+            let Some(p) = self.editor.paragraph(pid) else { return false };
             if p.display.drop_cap.is_some()
-                || self.sheet.drops.contains_key(&p.id)
-                || self.sheet.dropped.contains(&p.id)
-                || self.sheet.pictures.contains_key(&p.id)
+                || self.sheet.drops.contains_key(pid)
+                || self.sheet.dropped.contains(pid)
+                || self.sheet.pictures.contains_key(pid)
                 || p.runs.iter().any(|r| !r.page_breaks.is_empty())
             {
                 return false;
             }
-            let Some(&block_idx) = self.sheet.block_of.get(&p.id) else {
+            let Some(&block_idx) = self.sheet.block_of.get(pid) else {
                 return false;
             };
-            if !blocks_to_update.contains(&block_idx) {
-                blocks_to_update.push(block_idx);
+            blocks_to_update.push(block_idx);
+        }
+        for tid in &dirty_table_ids {
+            let table_block_idx = self
+                .editor
+                .rich()
+                .tables
+                .iter()
+                .find(|t| &t.id == tid)
+                .and_then(|t| t.rows.first()?.cells.first()?.paragraph_ids.first())
+                .and_then(|pid| self.sheet.block_of.get(pid).copied())
+                .or_else(|| self.sheet.blocks.iter().position(|b| matches!(b, Block::Table(id) if id == tid)));
+            let Some(block_idx) = table_block_idx else { return false };
+            blocks_to_update.push(block_idx);
+        }
+        blocks_to_update.sort_unstable();
+        blocks_to_update.dedup();
+
+        // Refresh margin-collapse values across touched blocks and propagate
+        // to any following block whose incoming collapse changed.
+        if has_splice {
+            let mut extra_blocks: Vec<usize> = Vec::new();
+            for &b in &blocks_to_update {
+                let prev = if b == 0 {
+                    px(0.)
+                } else {
+                    self.block_after(&self.sheet.blocks[b - 1], self.sheet.collapse[b - 1])
+                };
+                self.sheet.collapse[b] = prev;
+                let mut cur = self.block_after(&self.sheet.blocks[b], prev);
+                let mut k = b + 1;
+                while k < self.sheet.blocks.len() && self.sheet.collapse[k] != cur {
+                    self.sheet.collapse[k] = cur;
+                    extra_blocks.push(k);
+                    cur = self.block_after(&self.sheet.blocks[k], cur);
+                    k += 1;
+                }
+            }
+            if !extra_blocks.is_empty() {
+                blocks_to_update.extend(extra_blocks);
+                blocks_to_update.sort_unstable();
+                blocks_to_update.dedup();
             }
         }
+
         let scale = window.scale_factor();
         let paged = self.mode == ViewMode::Page;
+        let width = self.sheet.width.unwrap_or_else(|| match self.mode {
+            ViewMode::Page => {
+                let l = self.editor.rich().page_layout;
+                (l.width_points - l.margin_left_points - l.margin_right_points) as f32 * PX_PER_POINT * self.zoom
+            }
+            ViewMode::Continuous => (f32::from(window.viewport_size().width) - 60.0).min(960.0 * self.zoom) - 64.0 * self.zoom,
+        });
+
         for block_idx in blocks_to_update {
             let Some(block) = self.sheet.blocks.get(block_idx) else { return false };
             let hint = self.sheet.hints[block_idx];
             let collapse = self.sheet.collapse[block_idx];
             let stamp = self.block_stamp(block_idx, block, hint, collapse, None);
-            let slot = &self.sheet.slots[block_idx];
-            if slot.stamp != stamp {
-                let guess = (slot.size() * scale).round() / scale;
-                let estimated = slot.estimated && slot.height.is_none();
-                let meta = paged.then(|| Rc::new(self.block_meta(block, hint, f32::from(collapse))));
-                let id = slot.id.clone();
-                self.sheet.slots[block_idx] = Slot {
-                    id,
-                    stamp,
-                    height: None,
-                    guess,
-                    estimated,
-                    cuts: None,
-                    meta,
-                    marks: None,
-                    splits: None,
-                };
+            let id = match block {
+                Block::Paragraph(id) | Block::Table(id) => id.clone(),
+            };
+            let is_placeholder = placeholder_ids.remove(&id);
+            let prior = if is_placeholder {
+                removed_slots.remove(&id)
+            } else {
+                Some(self.sheet.slots[block_idx].clone())
+            };
+            match prior {
+                Some(old_slot) if old_slot.stamp == stamp => {
+                    if is_placeholder {
+                        self.sheet.slots[block_idx] = old_slot;
+                    }
+                }
+                Some(old_slot) => {
+                    let guess = (old_slot.size() * scale).round() / scale;
+                    let estimated = old_slot.estimated && old_slot.height.is_none();
+                    let meta = paged.then(|| Rc::new(self.block_meta(block, hint, f32::from(collapse))));
+                    self.sheet.slots[block_idx] = Slot {
+                        id: old_slot.id,
+                        stamp,
+                        height: None,
+                        guess,
+                        estimated,
+                        cuts: None,
+                        meta,
+                        marks: None,
+                        splits: None,
+                    };
+                }
+                None => {
+                    let guess = if paged {
+                        self.guess_height(block, BreakHint::default(), collapse, self.page_block_width(block_idx))
+                    } else {
+                        self.guess_height(block, hint, collapse, width)
+                    };
+                    let guess = (guess * scale).round() / scale;
+                    let meta = paged.then(|| Rc::new(self.block_meta(block, hint, f32::from(collapse))));
+                    self.sheet.slots[block_idx] = Slot {
+                        id,
+                        stamp,
+                        height: None,
+                        guess,
+                        estimated: true,
+                        cuts: None,
+                        meta,
+                        marks: None,
+                        splits: None,
+                    };
+                }
             }
         }
         self.sheet.doc = Some(doc_key);
@@ -2287,7 +2514,7 @@ impl WordView {
         let page = match self.mode {
             ViewMode::Page => {
                 // Each section's paper and columns; a block's height depends on its column's width.
-                let papers_for = (self.editor.structure_generation(), self.editor.rich().paragraphs.as_ptr() as usize, self.zoom.to_bits());
+                let papers_for = (self.editor.structure_generation(), self.editor.splice_seq(), self.zoom.to_bits());
                 if self.page.papers_for != Some(papers_for) {
                     (self.page.papers, self.page.geometry) = page::papers(self.editor.rich(), self.zoom);
                     self.page.papers_for = Some(papers_for);

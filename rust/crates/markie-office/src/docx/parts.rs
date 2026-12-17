@@ -7,8 +7,8 @@ use super::edit::{WORD_NAMESPACES, decode_docx_xml, is_word, own, val, word_chil
 use crate::error::{OfficeError, Result};
 use crate::model::{NamedStyle, ParagraphFormat, RunStyle};
 use crate::xml::{XmlElement, parse_xml, xml_attribute, xml_attribute_text};
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::RwLock;
 
 pub(crate) const DOCX_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 pub(crate) const DOCX_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -231,12 +231,13 @@ fn assign_paragraph(target: &mut ParagraphFormat, layer: &ParagraphFormat) {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct StyleResolver {
     root: Option<XmlElement>,
     themes: ThemeResolver,
     default_paragraph: Option<String>,
     default_character: Option<String>,
-    cache: RefCell<HashMap<String, Vec<usize>>>,
+    cache: RwLock<HashMap<String, Vec<usize>>>,
 }
 
 impl StyleResolver {
@@ -248,10 +249,17 @@ impl StyleResolver {
             None => None,
         };
         let root = source.map(|s| parse_xml(&s)).transpose()?;
-        let mut r = StyleResolver { root, themes, default_paragraph: None, default_character: None, cache: RefCell::new(HashMap::new()) };
+        let mut r = StyleResolver { root, themes, default_paragraph: None, default_character: None, cache: RwLock::new(HashMap::new()) };
         r.default_paragraph = r.default_id("paragraph");
         r.default_character = r.default_id("character");
         Ok(r)
+    }
+    pub(crate) fn has_paragraph_style(&self, id: &str) -> bool {
+        !id.is_empty()
+            && self
+                .definitions()
+                .into_iter()
+                .any(|n| own(Some(n), "type") == Some("paragraph") && own(Some(n), "styleId") == Some(id))
     }
     fn definitions(&self) -> Vec<&XmlElement> {
         self.root.as_ref().map_or(vec![], |r| r.children.iter().filter(|n| is_word(n, "style")).collect())
@@ -268,7 +276,7 @@ impl StyleResolver {
     /// Indices into `definitions()`, base first. Cycles and very deep chains stop.
     fn chain(&self, kind: &str, id: Option<&str>) -> Vec<usize> {
         let key = format!("{kind}:{}", id.unwrap_or(""));
-        if let Some(c) = self.cache.borrow().get(&key) {
+        if let Some(c) = self.cache.read().unwrap().get(&key) {
             return c.clone();
         }
         let defs = self.definitions();
@@ -285,7 +293,7 @@ impl StyleResolver {
             nodes.insert(0, index);
             next = val(word_child(Some(defs[index]), "basedOn")).map(str::to_string);
         }
-        self.cache.borrow_mut().insert(key, nodes.clone());
+        self.cache.write().unwrap().insert(key, nodes.clone());
         nodes
     }
 
@@ -700,6 +708,7 @@ pub(crate) struct ThemeRun {
     pub color: Option<Option<String>>,
 }
 
+#[derive(Debug)]
 pub(crate) struct ThemeResolver {
     /// `w:defaultTabStop` in points (half an inch when unset).
     default_tab_points: f64,

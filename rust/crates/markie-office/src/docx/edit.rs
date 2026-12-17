@@ -180,20 +180,20 @@ pub(crate) fn index_docx_identities(state: &mut State) -> Result<()> {
         if is_word(node, "p") {
             if !state.identities.contains_key(&node.start) {
                 let id = if state.next_id == 0 { format!("p{paragraph_index}") } else { state.fresh("p~") };
-                state.identities.insert(node.start, id);
+                state.insert_identity(node.start, id);
             }
             let paragraph_id = state.identities[&node.start].clone();
             for (run_index, run) in node.children.iter().filter(|n| is_word(n, "r")).enumerate() {
                 if !state.identities.contains_key(&run.start) {
                     let id = if state.next_id == 0 { format!("{paragraph_id}:r{run_index}") } else { state.fresh("r~") };
-                    state.identities.insert(run.start, id);
+                    state.insert_identity(run.start, id);
                 }
             }
             paragraph_index += 1;
         } else if is_word(node, "tbl") {
             if !state.identities.contains_key(&node.start) {
                 let id = if state.next_id == 0 { format!("table{table_index}") } else { state.fresh("table~") };
-                state.identities.insert(node.start, id);
+                state.insert_identity(node.start, id);
             }
             table_index += 1;
         }
@@ -247,7 +247,7 @@ pub(crate) fn patch_docx_source(state: &State, patches: Vec<Patch>) -> Result<St
         }
     }
     let mut identities = BTreeMap::new();
-    for (offset, id) in &state.identities {
+    for (offset, id) in state.identities.iter() {
         let mut displacement: isize = 0;
         let mut deleted = false;
         for patch in &sorted {
@@ -273,8 +273,7 @@ pub(crate) fn patch_docx_source(state: &State, patches: Vec<Patch>) -> Result<St
     }
     source.push_str(&state.source[cursor..]);
     let mut next = state.clone();
-    next.source = source;
-    next.identities = identities;
+    next.replace_source(source, identities);
     index_docx_identities(&mut next)?;
     Ok(next)
 }

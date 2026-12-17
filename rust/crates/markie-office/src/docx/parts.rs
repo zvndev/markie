@@ -366,6 +366,18 @@ impl StyleResolver {
     /// table first: they sit between the document defaults and the
     /// paragraph style, as Word layers them.
     pub(crate) fn run_with(&self, table: &[&XmlElement], paragraph_id: Option<&str>, character_id: Option<&str>, direct: &RunStyle, direct_props: Option<&XmlElement>, text: &str) -> RunStyle {
+        self.run_with_font_rule(table, paragraph_id, character_id, direct, direct_props, text).0
+    }
+
+    pub(crate) fn run_with_font_rule(
+        &self,
+        table: &[&XmlElement],
+        paragraph_id: Option<&str>,
+        character_id: Option<&str>,
+        direct: &RunStyle,
+        direct_props: Option<&XmlElement>,
+        text: &str,
+    ) -> (RunStyle, Option<RunFontRule>) {
         let default_props = word_child(word_child(self.defaults(), "rPrDefault"), "rPr");
         let mut result = read_docx_run_style(default_props);
         let mut layers: Vec<Option<&XmlElement>> = vec![default_props];
@@ -419,13 +431,13 @@ impl StyleResolver {
         direct!(font_family);
         direct!(font_size_points);
         layers.push(direct_props);
-        let themed = self.themes.run(&layers, text);
+        let (themed, rule) = self.themes.run_with_rule(&layers, text);
         // Undefined selected authority masks inherited values.
         result.font_family = themed.font_family;
         if let Some(color) = themed.color {
             result.color = color;
         }
-        result
+        (result, rule)
     }
 }
 
@@ -653,6 +665,35 @@ struct FontAuthority {
     theme: Option<String>,
 }
 
+/// Pre-resolved ASCII and high-ANSI font families for one editable run, so
+/// incremental text edits keep `resolved_style.font_family` exact across
+/// script transitions without re-parsing styles or theme parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunFontRule {
+    pub ascii: Option<String>,
+    pub hansi: Option<String>,
+}
+
+impl RunFontRule {
+    pub(crate) fn resolve(&self, text: &str) -> Option<String> {
+        if self.ascii.is_none() && self.hansi.is_none() {
+            return None;
+        }
+        let latin = |c: char| matches!(c as u32, 0..=0x24f | 0x1e00..=0x1eff | 0x2000..=0x206f);
+        if text.chars().any(|c| !latin(c)) {
+            return None;
+        }
+        if text.is_ascii() {
+            return self.ascii.clone();
+        }
+        let has_ascii = text.chars().any(|c| c.is_ascii());
+        if has_ascii && self.ascii != self.hansi {
+            return None;
+        }
+        self.hansi.clone()
+    }
+}
+
 pub(crate) struct ThemeRun {
     pub font_family: Option<String>,
     /// `None` = no color layer; `Some(None)` = a color layer with unresolved authority.
@@ -753,7 +794,12 @@ impl ThemeResolver {
         self.latin_fonts.get(if theme.starts_with("major") { "major" } else { "minor" }).cloned().flatten()
     }
 
+    #[cfg(test)]
     pub(crate) fn run(&self, layers: &[Option<&XmlElement>], text: &str) -> ThemeRun {
+        self.run_with_rule(layers, text).0
+    }
+
+    pub(crate) fn run_with_rule(&self, layers: &[Option<&XmlElement>], text: &str) -> (ThemeRun, Option<RunFontRule>) {
         let (mut ascii, mut hansi): (Option<FontAuthority>, Option<FontAuthority>) = (None, None);
         let mut effective: Option<String> = None;
         let (mut has_color, mut cs, mut rtl, mut ambiguous) = (false, false, false, false);
@@ -793,16 +839,11 @@ impl ThemeResolver {
                 effective = if color_nodes.len() == 1 { self.color(color_nodes[0]) } else { None };
             }
         }
-        let latin = |c: char| matches!(c as u32, 0..=0x24f | 0x1e00..=0x1eff | 0x2000..=0x206f);
-        let unsupported_script = text.chars().any(|c| !latin(c));
-        let guarded = cs || rtl || hint.as_deref().is_some_and(|h| h != "default") || unsupported_script || ambiguous;
-        let non_ascii = !text.is_ascii();
-        let has_ascii = text.chars().any(|c| c.is_ascii());
-        let selected = if non_ascii && !unsupported_script { hansi.as_ref() } else { ascii.as_ref() };
-        let mut font_family = if ambiguous { None } else { self.font(selected, guarded) };
-        if non_ascii && has_ascii && !unsupported_script && self.font(ascii.as_ref(), guarded) != self.font(hansi.as_ref(), guarded) {
-            font_family = None;
-        }
-        ThemeRun { font_family, color: has_color.then_some(effective) }
+        let base_guarded = cs || rtl || hint.as_deref().is_some_and(|h| h != "default") || ambiguous;
+        let ascii_font = if base_guarded { None } else { self.font(ascii.as_ref(), false) };
+        let hansi_font = if base_guarded { None } else { self.font(hansi.as_ref(), false) };
+        let rule = (ascii_font.is_some() || hansi_font.is_some()).then_some(RunFontRule { ascii: ascii_font, hansi: hansi_font });
+        let font_family = rule.as_ref().and_then(|r| r.resolve(text));
+        (ThemeRun { font_family, color: has_color.then_some(effective) }, rule)
     }
 }

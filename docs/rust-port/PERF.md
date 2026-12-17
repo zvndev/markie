@@ -143,6 +143,26 @@ Before is the same tree with fix 5 switched off, three frames each; after is 20 
 
 The first build of real pages cost 5 to 7 ms a scroll frame, at 50 pages as at 500. The row that holds a page's columns had no set minimum width, so taffy asked every paragraph on a built page for its narrowest width, and `FlowText` laid each one out unwrapped and then wrapped again, every frame: about 120 layouts a frame where Continuous view does 16. Each column's minimum width is now its width (`view_page.rs` `page_element`). A run of pages off the view is one spacer, so a frame lays out a few elements however long the document is.
 
+### Word typing speed (ENG-9540)
+
+Date: 2026-12-16, branch `rs/word-typing`. Typing in a large Word file used to re-parse all of `word/document.xml` and rebuild the full document model in `replace_docx_text` on every character, clone the full document into the undo stack, re-hash all 3,500 blocks in `WordView::rebuild_sheet`, and scan all paragraphs for toolbar fonts and status bar word counts.
+
+`markie-office` now indexes editable run text spans and defers XML patching until save (`export_docx`) or a structural edit (`replace_docx_range`, `apply_docx_operations`). `DocxDocument::replace_text_in_place` and `restore_text_in_place` update only the touched paragraphs and runs while keeping untouched paragraphs and ZIP parts byte-identical. `WordEditor` stores inverse text deltas in undo/redo history, keys its paragraph lookup map on structural changes, and updates word count and UTF-16 length incrementally. `WordView` re-hashes only the blocks touched by typing (`try_update_sheet_blocks`) and builds the toolbar font picker list lazily on click.
+
+Medians of three paired release runs of `type_cost` (17 typed characters in the middle of the document, plus 5 undos and a full `.docx` export), on `origin/rust/markie-rs` (`e367090c`, Before) and `rs/word-typing` (After), under a load average of 14 to 18. All times are ms.
+
+| Window | Document | Typed character: before | After | Engine edit: before | After | Undo: before | After | Export: before | After |
+|---|---|---|---|---|---|---|---|---|---|
+| Mac 1440x900 | 50 pages | 13.12 | 2.52 | 10.17 | 0.01 | 2.70 | 2.51 | 9.3 | 9.9 |
+| Mac 1440x900 | 500 pages | 119.72 | 2.51 | 112.08 | 0.04 | 7.55 | 2.30 | 106.3 | 102.9 |
+| iPad-sized 1180x820 | 50 pages | 13.03 | 2.22 | 10.16 | 0.01 | 2.62 | 2.30 | 9.7 | 9.5 |
+| iPad-sized 1180x820 | 500 pages | 115.85 | 2.26 | 108.65 | 0.04 | 7.90 | 2.48 | 98.3 | 105.9 |
+
+- **A typed character in the 500-page file drops from 119.7 ms (181 ms in the earlier ENG-9512 run) to 2.51 ms on the Mac**, and from 115.9 ms to 2.26 ms in the iPad-sized window, well under the 16 ms frame budget.
+- **Typing cost is flat from 50 to 500 pages**: 2.52 ms vs 2.51 ms on Mac, and 2.22 ms vs 2.26 ms in the iPad-sized window. The engine edit itself drops from 112.1 ms to 0.04 ms at 500 pages.
+- **Undo at 500 pages drops from 7.6 to 2.3 ms** and avoids cloning the full document on every keystroke.
+- **Export stays at ~100 ms at 500 pages** (including full re-read validation via `open_docx`), and `frame_cost` stays unchanged (scroll frames 0.74 to 0.82 ms, keys 1.32 to 1.70 ms, 500-page open 150 to 151 ms).
+
 ## Large documents (editors 7.9)
 
 Date: 2026-11-28, branch `t3/markie-rs-large-file-speed` (from `t3/markie-rs-perf-79`), against Electron Markie 0.9.7 (main e8440384 on Electron 42.11.18). Three runs of each, medians. The first timed run, on branch `t3/markie-rs-perf-79` before these fixes, is the "Before" column.

@@ -516,3 +516,86 @@ fn a_panel_beside_the_continuous_column_relays_out_only_when_the_column_narrows(
         }
     }
 }
+
+/// Incremental sheet block updates during typing, undo, redo, and table-cell
+/// editing must match drawing every block pixel for pixel.
+#[::core::prelude::v1::test]
+fn incremental_typing_undo_and_redo_match_drawing_every_block() {
+    let mut app = test_app();
+    let mut all = editable(&mut app, 180);
+    let mut lazy = editable(&mut app, 180);
+    all.update(|v, _, _| v.draw_all = true);
+    settle(&mut app, &mut all);
+    settle(&mut app, &mut lazy);
+
+    // Move caret to a middle paragraph and reveal it in both views.
+    for window in [&mut all, &mut lazy] {
+        window.update(|v, window, cx| {
+            let middle = v.editor.rich().paragraphs[90].id.clone();
+            v.editor.set_caret(TextPosition { paragraph_id: middle, offset: 0 }, false);
+            v.edited(window, cx);
+        });
+        draw(&mut app, window);
+        draw(&mut app, window);
+    }
+    same_view(&all, &lazy, "before typing");
+
+    // Type enough text to wrap the paragraph onto new lines, one chunk at a time.
+    for chunk in [
+        "Typed ", "words ", "that ", "extend ", "this ", "paragraph ", "across ",
+        "additional ", "lines ", "inside ", "the ", "incremental ", "sheet ", "path. ",
+    ] {
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| v.replace_text_in_range(None, chunk, window, cx));
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        same_view(&all, &lazy, &format!("after typing {chunk:?}"));
+        assert_eq!(extent(&lazy), extent(&all), "extent after typing {chunk:?}");
+    }
+
+    // Undo and redo incrementally.
+    for step in 0..5 {
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| {
+                v.editor.undo();
+                v.edited(window, cx);
+            });
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        same_view(&all, &lazy, &format!("after undo {step}"));
+        assert_eq!(extent(&lazy), extent(&all), "extent after undo {step}");
+    }
+    for step in 0..5 {
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| {
+                v.editor.redo();
+                v.edited(window, cx);
+            });
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        same_view(&all, &lazy, &format!("after redo {step}"));
+        assert_eq!(extent(&lazy), extent(&all), "extent after redo {step}");
+    }
+
+    // Insert a table and type inside a cell to exercise the incremental table block path.
+    for window in [&mut all, &mut lazy] {
+        window.update(|v, window, cx| {
+            assert!(v.editor.insert_table(2, 2));
+            v.edited(window, cx);
+        });
+        draw(&mut app, window);
+        draw(&mut app, window);
+    }
+    for chunk in ["Cell ", "text ", "updated ", "incrementally."] {
+        for window in [&mut all, &mut lazy] {
+            window.update(|v, window, cx| v.replace_text_in_range(None, chunk, window, cx));
+            draw(&mut app, window);
+            draw(&mut app, window);
+        }
+        same_view(&all, &lazy, &format!("after table cell typing {chunk:?}"));
+        assert_eq!(extent(&lazy), extent(&all), "extent after table cell typing {chunk:?}");
+    }
+}

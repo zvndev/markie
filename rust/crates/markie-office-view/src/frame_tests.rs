@@ -340,61 +340,83 @@ fn zoom_cost() {
 
 /// One typed character in the middle of a long document, through the input
 /// handler as a key typed on the Mac or the iPad arrives: the edit, the
-/// sheet's fingerprints over every block, and the frame it paints.
+/// incremental sheet update, and the frame it paints, in both Mac and
+/// iPad-sized windows at 50 and 500 pages.
 #[::core::prelude::v1::test]
 #[ignore = "benchmark: run with --release -- --ignored --nocapture"]
 fn type_cost() {
-    for pages in [50usize, 500] {
-        // The fixture's tables open read-only, so the same text without them:
-        // per page a heading line and six paragraphs of four sentences.
-        let mut seed = 50u64;
-        let mut word = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ["markdown", "editor", "document", "paragraph", "heading", "table", "render", "native", "window", "scroll", "layout", "pixel"][((seed >> 33) as usize) % 12]
-        };
-        let mut lines = Vec::new();
-        for p in 0..pages {
-            lines.push(format!("Page {}", p + 1));
-            for _ in 0..6 {
-                lines.push((0..4).map(|_| format!("{}.", (0..12).map(|_| word()).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(" "));
+    for (label, viewport) in [("Mac 1440x900", size(px(1440.), px(900.))), ("iPad 1180x820", size(px(1180.), px(820.)))] {
+        for pages in [50usize, 500] {
+            // The fixture's tables open read-only, so the same text without them:
+            // per page a heading line and six paragraphs of four sentences.
+            let mut seed = 50u64;
+            let mut word = move || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ["markdown", "editor", "document", "paragraph", "heading", "table", "render", "native", "window", "scroll", "layout", "pixel"][((seed >> 33) as usize) % 12]
+            };
+            let mut lines = Vec::new();
+            for p in 0..pages {
+                lines.push(format!("Page {}", p + 1));
+                for _ in 0..6 {
+                    lines.push((0..4).map(|_| format!("{}.", (0..12).map(|_| word()).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(" "));
+                }
             }
-        }
-        let doc = markie_office::rich_document::create_rich_document(Format::Docx, &lines.join("\n")).unwrap();
-        let mut app = test_app();
-        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))))), ..Default::default() };
-        let mut window = app.open_window_with_options(options, move |window, cx| WordView::new(WordEditor::new(doc.clone()), window, cx));
-        for _ in 0..300 {
+            let doc = markie_office::rich_document::create_rich_document(Format::Docx, &lines.join("\n")).unwrap();
+            let mut app = test_app();
+            let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), viewport))), ..Default::default() };
+            let mut window = app.open_window_with_options(options, move |window, cx| WordView::new(WordEditor::new(doc.clone()), window, cx));
+            for _ in 0..300 {
+                draw(&mut app, &window);
+            }
+            let editable = window.read(|v, _| v.editor.can_mutate());
+            assert!(editable, "the fixture opens editable");
+            // The caret in the middle paragraph, revealed.
+            window.update(|v, window, cx| {
+                let middle = v.editor.rich().paragraphs[v.editor.rich().paragraphs.len() / 2].id.clone();
+                v.editor.set_caret(markie_office::model::TextPosition { paragraph_id: middle, offset: 0 }, false);
+                v.edited(window, cx);
+            });
             draw(&mut app, &window);
-        }
-        let editable = window.read(|v, _| v.editor.can_mutate());
-        assert!(editable, "the fixture opens editable");
-        // The caret in the middle paragraph, revealed.
-        window.update(|v, window, cx| {
-            let middle = v.editor.rich().paragraphs[v.editor.rich().paragraphs.len() / 2].id.clone();
-            v.editor.set_caret(markie_office::model::TextPosition { paragraph_id: middle, offset: 0 }, false);
-            v.edited(window, cx);
-        });
-        draw(&mut app, &window);
-        draw(&mut app, &window);
-        let mut typed = Vec::new();
-        let mut edit = Vec::new();
-        let mut sheet = Vec::new();
-        for c in "markie types here".chars() {
-            let start = Instant::now();
-            window.update(|v, window, cx| v.replace_text_in_range(None, &c.to_string(), window, cx));
-            edit.push(ms(start.elapsed()));
             draw(&mut app, &window);
-            typed.push(ms(start.elapsed()));
-            // The sheet's share: its rebuild over every block, timed alone.
-            sheet.push(window.update(|v, window, _| {
-                let keys = (v.editor.generation(), v.editor.rich().paragraphs.as_ptr() as usize, v.editor.original_view);
-                let look = v.sheet.look.unwrap();
+            let mut typed = Vec::new();
+            let mut engine = Vec::new();
+            let mut update = Vec::new();
+            for c in "markie types here".chars() {
                 let start = Instant::now();
-                v.rebuild_sheet(keys, look, window);
-                ms(start.elapsed())
-            }));
+                let edit_ms = window.update(|v, window, cx| {
+                    let t = Instant::now();
+                    v.replace_text_in_range(None, &c.to_string(), window, cx);
+                    ms(t.elapsed())
+                });
+                engine.push(edit_ms);
+                update.push(ms(start.elapsed()));
+                draw(&mut app, &window);
+                typed.push(ms(start.elapsed()));
+            }
+            let mut undos = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                window.update(|v, window, cx| {
+                    v.editor.undo();
+                    v.edited(window, cx);
+                });
+                draw(&mut app, &window);
+                undos.push(ms(start.elapsed()));
+            }
+            let export_ms = window.read(|v, _| {
+                let t = Instant::now();
+                let bytes = v.editor.export().unwrap();
+                assert!(!bytes.is_empty());
+                ms(t.elapsed())
+            });
+            println!(
+                "{label}, {pages} pages: typed character {}: engine {}, update {}, undo {}, export {export_ms:.1} ms",
+                summary(typed),
+                summary(engine),
+                summary(update),
+                summary(undos),
+            );
         }
-        println!("{pages} pages: typed character {}: the edit {}, the sheet's rebuild {}", summary(typed), summary(edit), summary(sheet));
     }
 }
 

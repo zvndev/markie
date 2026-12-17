@@ -167,28 +167,28 @@ Medians of three paired release runs of `type_cost` (17 typed characters in the 
 
 Date: 2026-12-16, branch `rs/word-enter-undo`. After ENG-9540 made single-paragraph typing fast, edits that changed paragraph structure — Enter (mid-paragraph or at end), Backspace at a paragraph's start, Delete at a paragraph's end, and cross-paragraph selection deletes — still fell back to `replace_rich_range`, which reparsed `word/document.xml`, rebuilt the full document model (~230 to 250 ms at 500 pages), pushed a whole-document `Snapshot` into undo history, and bumped `structure_generation` so `WordView::rebuild_sheet` re-hashed all ~3,500 blocks (~15 to 21 ms). In addition, the first keystroke in each paragraph of a Word-saved file carrying `w:proofErr` or `w:lastRenderedPageBreak` markers bypassed the in-place typing path because `WordEditor` refused in-place edits that invalidated derived markers.
 
-`markie-office` now implements incremental structural range edits (`DocxDocument::replace_range_in_place` and `restore_range_in_place` in `docx/incremental.rs`) that materialize and patch only the touched `<w:p>` byte spans in place, defer full XML assembly until save or non-structural operations, and emit compact reversible `DocxRangeDelta`s instead of cloning the document. In-place typing now also handles derived-marker invalidation (`newly_invalidated` / `restore_text_patch_in_place`) so the first key in every Word-saved paragraph stays on the fast path while full undo restores exact original bytes. `WordEditor` updates `ParagraphIndex` and stats incrementally and logs `IncrementalEdit::ParagraphSplice` alongside `IncrementalEdit::Text`, and `WordView::try_update_sheet_blocks` splices `blocks`, `slots`, `hints`, `collapse` and `block_of` in place without rebuilding the sheet.
+`markie-office` now implements incremental structural range edits (`DocxDocument::replace_range_in_place` and `restore_range_in_place` in `docx/incremental.rs`) and single-paragraph formatting edits (`DocxDocument::apply_format_in_place` for `FormatRun`, `FormatRange`, and `FormatParagraph`) that materialize and patch only the touched `<w:p>` byte spans in place, re-resolve run and paragraph styles via cached `StyleResolver` / `ListDisplay` / table-cell layers, defer full XML assembly until save or non-incremental operations, and emit compact reversible `DocxRangeDelta`s instead of cloning the document. In-place typing now also handles derived-marker invalidation (`newly_invalidated` / `restore_text_patch_in_place`) so the first key in every Word-saved paragraph stays on the fast path while full undo restores exact original bytes. `WordEditor` updates `ParagraphIndex` and stats incrementally, deduplicates `Arc`-shared backing buffers in snapshot history accounting, and logs `IncrementalEdit::ParagraphSplice` alongside `IncrementalEdit::Text`, while `WordView::try_update_sheet_blocks` splices `blocks`, `slots`, `hints`, `collapse` and `block_of` in place without rebuilding the sheet.
 
-Extended release benchmark `type_cost` at 500 pages (`scripts/bench/gen-fixtures.py` shape: Heading1, 6 body paragraphs, editable 4×3 table every 5th page, hard page breaks; plus a Word-saved variant with `w:proofErr` and `w:lastRenderedPageBreak` markers). Before is a baseline run on `origin/rust/markie-rs` (`dcffa2d9`, load average ~117); After is the median of 3 runs on `rs/word-enter-undo` (load average 9 to 12). All times are ms (engine median in parentheses).
+Extended release benchmark `type_cost` at 500 pages (`scripts/bench/gen-fixtures.py` shape: Heading1, 6 body paragraphs, grid-less 4×3 table every 5th page, hard page breaks; plus a Word-saved variant with `w:proofErr` and `w:lastRenderedPageBreak` markers). Before is a baseline run on `origin/rust/markie-rs` (`dcffa2d9`, load average ~117); After is the median of 3 runs on `rs/word-enter-undo` (load average 9 to 11). All times are ms (engine median in parentheses).
 
 | Edit (500 pages) | Mac 1440×900: before | After | iPad 1180×820: before | After |
 |---|---|---|---|---|
-| Typed char | 3.05 (0.06) | 1.53 (0.03) | 2.42 (0.06) | 1.32 (0.03) |
-| Plain backspace (in-para) | 2.68 (0.06) | 1.59 (0.03) | 2.90 (0.06) | 1.34 (0.03) |
-| Enter mid-paragraph | 251.38 (230.33) | 1.77 (0.12) | 264.08 (243.97) | 1.69 (0.12) |
-| Enter at paragraph end | 266.17 (249.10) | 2.02 (0.10) | 253.96 (242.14) | 1.77 (0.10) |
-| Backspace at paragraph start | 248.64 (234.35) | 1.97 (0.10) | 254.58 (232.21) | 1.97 (0.10) |
-| Delete at paragraph end | 241.82 (225.39) | 2.02 (0.10) | 249.72 (234.25) | 2.06 (0.10) |
-| Delete selection (in-para) | 3.21 (0.07) | 1.41 (0.03) | 2.56 (0.07) | 1.29 (0.03) |
-| Delete selection (cross-para) | 255.06 (241.73) | 1.45 (0.11) | 243.26 (231.61) | 1.48 (0.10) |
-| Paste one line | 2.70 (0.07) | 1.23 (0.03) | 2.91 (0.07) | 1.21 (0.03) |
-| First key in Word-saved file | 23.65 (4.51) | 1.54 (0.03) | 26.36 (4.86) | 1.46 (0.03) |
-| Undo (mixed structural + text) | 4.69 (worst 25.55) | 1.53 (worst 1.84) | 3.32 (worst 24.18) | 1.53 (worst 2.09) |
+| Typed char | 3.05 (0.06) | 1.61 (0.03) | 2.42 (0.06) | 1.37 (0.03) |
+| Plain backspace (in-para) | 2.68 (0.06) | 1.68 (0.03) | 2.90 (0.06) | 1.35 (0.03) |
+| Enter mid-paragraph | 251.38 (230.33) | 1.87 (0.15) | 264.08 (243.97) | 1.69 (0.13) |
+| Enter at paragraph end | 266.17 (249.10) | 2.09 (0.13) | 253.96 (242.14) | 1.93 (0.12) |
+| Backspace at paragraph start | 248.64 (234.35) | 1.99 (0.11) | 254.58 (232.21) | 2.00 (0.12) |
+| Delete at paragraph end | 241.82 (225.39) | 2.11 (0.11) | 249.72 (234.25) | 2.07 (0.12) |
+| Delete selection (in-para) | 3.21 (0.07) | 1.42 (0.03) | 2.56 (0.07) | 1.33 (0.03) |
+| Delete selection (cross-para) | 255.06 (241.73) | 1.49 (0.12) | 243.26 (231.61) | 1.53 (0.13) |
+| Paste one line | 2.70 (0.07) | 1.23 (0.04) | 2.91 (0.07) | 1.22 (0.04) |
+| First key in Word-saved file | 23.65 (4.51) | 1.73 (0.05) | 26.36 (4.86) | 1.57 (0.04) |
+| Undo (mixed structural + text) | 4.69 (worst 25.55) | 1.56 (worst 1.88) | 3.32 (worst 24.18) | 1.55 (worst 1.91) |
 
-- **Every tested edit at 500 pages is now 1.2 to 2.1 ms** (worst case 1.3 to 2.3 ms) on both Mac and iPad-sized windows, well under the 16 ms frame budget. Even discounting the load-average difference between baseline and after runs, structural edits dropped from ~85 to 110× the cost of typing to ~1.1 to 1.4×, with engine work dropping from ~230 to 250 ms to 0.10 to 0.12 ms.
-- **First key in Word-saved paragraphs** drops from 23.7 to 26.4 ms (~8 to 11× typing) to 1.46 to 1.54 ms (same as ordinary typing).
-- **`frame_cost` stays unchanged**: 500-page open 146.5 to 149.8 ms, scroll frame 0.73 to 0.92 ms, key 1.39 to 1.44 ms. Export at 500 pages is 132 to 136 ms.
-- **Correctness**: `docx_incremental_differential.rs` runs 108 random sequences (1,308 fast text edits, 956 fast structural edits, 691 undos, 315 redos plus full unwind) across 6 fixtures against full `replace_docx_range`/`replace_docx_text` rebuilds, verifying identical models, reopened exports, untouched-paragraph and ZIP-part byte identity, and exact original bytes on unwind. `sheet_tests.rs` verifies incremental structural splices match drawing every block pixel for pixel in Page and Continuous view.
+- **Every tested edit at 500 pages is now 1.2 to 2.1 ms** (worst case 1.3 to 2.3 ms) on both Mac and iPad-sized windows, well under the 16 ms frame budget. Even discounting the load-average difference between baseline and after runs, structural edits dropped from ~85 to 110× the cost of typing to ~1.1 to 1.5×, with engine work dropping from ~230 to 250 ms to 0.11 to 0.15 ms.
+- **First key in Word-saved paragraphs** drops from 23.7 to 26.4 ms (~8 to 11× typing) to 1.57 to 1.73 ms (same as ordinary typing).
+- **`frame_cost` stays unchanged**: 500-page open 146.5 to 149.8 ms, scroll frame 0.73 to 0.92 ms, key 1.39 to 1.44 ms. Export at 500 pages is 134 to 141 ms.
+- **Correctness**: `docx_incremental_differential.rs` runs 108 random sequences across 6 synthetic fixtures plus a permanent non-ignored real-corpus pass over all 36 editable `word-fidelity` and `markie-export` golden `.docx` files (432 release sequences: 3,398 fast text edits, 2,068 fast structural edits, 1,148 fast format edits, 2,106 undos, 995 redos plus full unwind) against full `replace_docx_range`/`replace_docx_text`/`apply_docx_operations` rebuilds, verifying identical models (including run `resolved_style` and `display`), reopened exports, untouched-paragraph and ZIP-part byte identity, list-numbering restarts, and exact original bytes on unwind. `sheet_tests.rs` verifies incremental structural and formatting splices match drawing every block pixel for pixel in Page and Continuous view.
 
 ## Large documents (editors 7.9)
 

@@ -683,6 +683,15 @@ fn incremental_structural_splices_match_drawing_every_block() {
         for i in 0..3 {
             step(&mut app, &mut all, &mut lazy, &format!("redo {i}"), |v| v.editor.redo());
         }
+        // 7b. In-place single-paragraph formatting (bold + alignment + undo)
+        step(&mut app, &mut all, &mut lazy, "bold caret run", |v| {
+            assert!(v.editor.toggle_bold());
+        });
+        step(&mut app, &mut all, &mut lazy, "align center", |v| {
+            assert!(v.editor.align("center"));
+        });
+        step(&mut app, &mut all, &mut lazy, "undo align", |v| v.editor.undo());
+        step(&mut app, &mut all, &mut lazy, "undo bold", |v| v.editor.undo());
 
         // 8. Table-cell Enter & Backspace join
         for window in [&mut all, &mut lazy] {

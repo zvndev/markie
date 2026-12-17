@@ -30,8 +30,8 @@ use markie_office::rich_document::{
 
 use crate::text::{next_boundary, prev_boundary, snap_back};
 
-const UNDO_LIMIT: usize = 500;
-const HISTORY_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+const UNDO_LIMIT: usize = 1000;
+const HISTORY_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 const EDIT_LOG_LIMIT: usize = 128;
 
 /// An incremental document change recorded by `WordEditor` so views can update
@@ -106,12 +106,13 @@ enum HistoryOp {
     RangeDelta(Box<DocxRangeDelta>),
 }
 
-fn office_doc_approx_bytes(doc: &OfficeDocument) -> usize {
+fn office_doc_approx_bytes_dedup(doc: &OfficeDocument, seen: &mut HashSet<usize>) -> usize {
     match doc {
-        OfficeDocument::Docx(d) => d.approx_bytes(),
+        OfficeDocument::Docx(d) => d.approx_bytes_dedup(seen),
         OfficeDocument::Rtf(_) | OfficeDocument::Odt(_) => {
             let mut bytes = std::mem::size_of::<OfficeDocument>()
                 + doc.text.len()
+                + doc.original_text.as_ref().map_or(0, String::len)
                 + doc.paragraphs.len() * std::mem::size_of::<Paragraph>();
             for p in &doc.paragraphs {
                 bytes += p.id.len() + p.text.len() + p.runs.len() * std::mem::size_of::<Run>();
@@ -125,9 +126,9 @@ fn office_doc_approx_bytes(doc: &OfficeDocument) -> usize {
 }
 
 impl HistoryOp {
-    fn approx_bytes(&self) -> usize {
+    fn delta_bytes(&self) -> usize {
         match self {
-            HistoryOp::Snapshot(doc) => std::mem::size_of::<Self>() + office_doc_approx_bytes(doc),
+            HistoryOp::Snapshot(_) => 0,
             HistoryOp::TextDelta { inverse, newly_invalidated, .. } => {
                 std::mem::size_of::<Self>()
                     + inverse.iter().map(|e| std::mem::size_of::<TextEdit>() + e.run_id.len() + e.text.len()).sum::<usize>()
@@ -135,6 +136,10 @@ impl HistoryOp {
             }
             HistoryOp::RangeDelta(delta) => std::mem::size_of::<Self>() + delta.approx_bytes(),
         }
+    }
+
+    fn is_snapshot(&self) -> bool {
+        matches!(self, HistoryOp::Snapshot(_))
     }
 }
 
@@ -146,7 +151,8 @@ struct HistoryStep {
     after_focus: TextPosition,
     before_generation: u64,
     after_generation: u64,
-    bytes: usize,
+    delta_bytes: usize,
+    snapshot_count: usize,
 }
 
 impl HistoryStep {
@@ -159,7 +165,8 @@ impl HistoryStep {
         before_generation: u64,
         after_generation: u64,
     ) -> Self {
-        let bytes = std::mem::size_of::<Self>() + op.approx_bytes();
+        let delta_bytes = std::mem::size_of::<Self>() + op.delta_bytes();
+        let snapshot_count = usize::from(op.is_snapshot());
         Self {
             ops: vec![op],
             before_anchor,
@@ -168,19 +175,22 @@ impl HistoryStep {
             after_focus,
             before_generation,
             after_generation,
-            bytes,
+            delta_bytes,
+            snapshot_count,
         }
     }
 
-    fn recompute_bytes(&mut self) {
-        self.bytes = std::mem::size_of::<Self>() + self.ops.iter().map(HistoryOp::approx_bytes).sum::<usize>();
+    fn recompute_metrics(&mut self) {
+        self.delta_bytes = std::mem::size_of::<Self>() + self.ops.iter().map(HistoryOp::delta_bytes).sum::<usize>();
+        self.snapshot_count = self.ops.iter().filter(|op| op.is_snapshot()).count();
     }
 
     /// Append `op` into this compound step, compacting adjacent `TextDelta`s or
     /// adjacent `Snapshot`s so typing a word stays O(1) in history memory.
-    /// Returns the change in `self.bytes`.
-    fn push_op(&mut self, op: HistoryOp, forward_text_edits: Option<&[TextEdit]>) -> isize {
-        let old_bytes = self.bytes;
+    /// Returns `(delta_bytes_change, snapshot_count_change)`.
+    fn push_op(&mut self, op: HistoryOp, forward_text_edits: Option<&[TextEdit]>) -> (isize, isize) {
+        let old_bytes = self.delta_bytes;
+        let old_snaps = self.snapshot_count;
         match (self.ops.last_mut(), op) {
             (
                 Some(HistoryOp::TextDelta { inverse: prev_inv, newly_invalidated: prev_inval, .. }),
@@ -214,8 +224,8 @@ impl HistoryStep {
                 self.ops.push(op);
             }
         }
-        self.recompute_bytes();
-        self.bytes as isize - old_bytes as isize
+        self.recompute_metrics();
+        (self.delta_bytes as isize - old_bytes as isize, self.snapshot_count as isize - old_snaps as isize)
     }
 }
 
@@ -343,6 +353,8 @@ pub struct WordEditor {
     undo: VecDeque<HistoryStep>,
     redo: VecDeque<HistoryStep>,
     open_group: OpenGroup,
+    delta_history_bytes: usize,
+    snapshot_op_count: usize,
     history_bytes: usize,
     history_memory_limit: usize,
     /// Review: edits inside a paragraph become tracked text changes.
@@ -456,6 +468,8 @@ impl WordEditor {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             open_group: OpenGroup::Closed,
+            delta_history_bytes: 0,
+            snapshot_op_count: 0,
             history_bytes: 0,
             history_memory_limit: HISTORY_MEMORY_LIMIT,
             tracking: false,
@@ -662,15 +676,19 @@ impl WordEditor {
         self.anchor.paragraph_id != self.focus.paragraph_id
     }
 
+    fn order_positions(&self, a_pos: &TextPosition, b_pos: &TextPosition) -> (TextPosition, TextPosition) {
+        let a = self.paragraph_index(&a_pos.paragraph_id).unwrap_or(0);
+        let b = self.paragraph_index(&b_pos.paragraph_id).unwrap_or(0);
+        if a < b || (a == b && a_pos.offset <= b_pos.offset) {
+            (a_pos.clone(), b_pos.clone())
+        } else {
+            (b_pos.clone(), a_pos.clone())
+        }
+    }
+
     /// The selection in document order.
     pub fn ordered(&self) -> (TextPosition, TextPosition) {
-        let a = self.paragraph_index(&self.anchor.paragraph_id).unwrap_or(0);
-        let b = self.paragraph_index(&self.focus.paragraph_id).unwrap_or(0);
-        if a < b || (a == b && self.anchor.offset <= self.focus.offset) {
-            (self.anchor.clone(), self.focus.clone())
-        } else {
-            (self.focus.clone(), self.anchor.clone())
-        }
+        self.order_positions(&self.anchor, &self.focus)
     }
 
     /// The selected byte range inside one paragraph, if the selection touches it.
@@ -712,9 +730,31 @@ impl WordEditor {
     }
 
     pub fn select(&mut self, anchor: TextPosition, focus: TextPosition) {
-        self.close_undo_group();
-        self.anchor = self.clamp(&anchor);
-        self.focus = self.clamp(&focus);
+        let anchor = self.clamp(&anchor);
+        let focus = self.clamp(&focus);
+        // Keep the open undo group when UIKit / iPad `collapse_keyboard_selection`
+        // selects the single grapheme about to be deleted or collapses back to the
+        // group's expected caret right before sending Delete/Backspace.
+        let keep_open = match &self.open_group {
+            OpenGroup::Closed => false,
+            OpenGroup::Typing { expected_caret, .. } => anchor == focus && anchor == *expected_caret,
+            OpenGroup::Deleting { direction, expected_caret, .. } => {
+                if anchor == focus {
+                    anchor == *expected_caret
+                } else {
+                    let (start, end) = self.order_positions(&anchor, &focus);
+                    match direction {
+                        DeleteDirection::Backward => end == *expected_caret && start == self.step(expected_caret, false),
+                        DeleteDirection::Forward => start == *expected_caret && end == self.step(expected_caret, true),
+                    }
+                }
+            }
+        };
+        if !keep_open {
+            self.close_undo_group();
+        }
+        self.anchor = anchor;
+        self.focus = focus;
     }
 
     pub fn select_all(&mut self) {
@@ -789,21 +829,62 @@ impl WordEditor {
         self.open_group = OpenGroup::Closed;
     }
 
+    fn recompute_history_bytes(&mut self) {
+        if self.snapshot_op_count == 0 {
+            self.history_bytes = self.delta_history_bytes;
+            return;
+        }
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut snap_bytes = 0usize;
+        for step in self.undo.iter().chain(self.redo.iter()) {
+            for op in &step.ops {
+                if let HistoryOp::Snapshot(doc) = op {
+                    snap_bytes += std::mem::size_of::<HistoryOp>() + office_doc_approx_bytes_dedup(doc, &mut seen);
+                }
+            }
+        }
+        self.history_bytes = self.delta_history_bytes + snap_bytes;
+    }
+
     fn clear_redo(&mut self) {
+        let mut snaps_removed = 0usize;
         while let Some(step) = self.redo.pop_back() {
-            self.history_bytes = self.history_bytes.saturating_sub(step.bytes);
+            self.delta_history_bytes = self.delta_history_bytes.saturating_sub(step.delta_bytes);
+            snaps_removed += step.snapshot_count;
+        }
+        if snaps_removed > 0 {
+            self.snapshot_op_count = self.snapshot_op_count.saturating_sub(snaps_removed);
+            self.recompute_history_bytes();
+        } else if self.snapshot_op_count == 0 {
+            self.history_bytes = self.delta_history_bytes;
+        } else {
+            self.recompute_history_bytes();
         }
     }
 
     fn enforce_history_limits(&mut self) {
+        let mut snaps_removed = 0usize;
         while self.undo.len() > UNDO_LIMIT {
             if let Some(evicted) = self.undo.pop_front() {
-                self.history_bytes = self.history_bytes.saturating_sub(evicted.bytes);
+                self.delta_history_bytes = self.delta_history_bytes.saturating_sub(evicted.delta_bytes);
+                snaps_removed += evicted.snapshot_count;
             }
+        }
+        if snaps_removed > 0 {
+            self.snapshot_op_count = self.snapshot_op_count.saturating_sub(snaps_removed);
+            self.recompute_history_bytes();
+        } else if self.snapshot_op_count == 0 {
+            self.history_bytes = self.delta_history_bytes;
         }
         while self.history_bytes > self.history_memory_limit && self.undo.len() > 1 {
             if let Some(evicted) = self.undo.pop_front() {
-                self.history_bytes = self.history_bytes.saturating_sub(evicted.bytes);
+                self.delta_history_bytes = self.delta_history_bytes.saturating_sub(evicted.delta_bytes);
+                if evicted.snapshot_count > 0 {
+                    self.snapshot_op_count = self.snapshot_op_count.saturating_sub(evicted.snapshot_count);
+                    self.recompute_history_bytes();
+                } else {
+                    self.history_bytes = self.history_bytes.saturating_sub(evicted.delta_bytes);
+                }
             }
         }
     }
@@ -852,12 +933,22 @@ impl WordEditor {
         self.focus = self.clamp(&self.focus);
 
         if self.should_join_group(intent, &pre_anchor, &pre_focus) {
+            let mut need_recompute = false;
             if let Some(step) = self.undo.back_mut() {
-                let delta = step.push_op(op, forward_text_edits);
-                self.history_bytes = (self.history_bytes as isize + delta).max(0) as usize;
+                let (delta, snap_delta) = step.push_op(op, forward_text_edits);
+                self.delta_history_bytes = (self.delta_history_bytes as isize + delta).max(0) as usize;
+                self.snapshot_op_count = (self.snapshot_op_count as isize + snap_delta).max(0) as usize;
+                if snap_delta != 0 {
+                    need_recompute = true;
+                } else {
+                    self.history_bytes = (self.history_bytes as isize + delta).max(0) as usize;
+                }
                 step.after_anchor = self.anchor.clone();
                 step.after_focus = self.focus.clone();
                 step.after_generation = self.generation;
+            }
+            if need_recompute {
+                self.recompute_history_bytes();
             }
         } else {
             let step = HistoryStep::new(
@@ -869,8 +960,16 @@ impl WordEditor {
                 pre_generation,
                 self.generation,
             );
-            self.history_bytes += step.bytes;
+            let step_delta_bytes = step.delta_bytes;
+            let step_snaps = step.snapshot_count;
+            self.delta_history_bytes += step_delta_bytes;
+            self.snapshot_op_count += step_snaps;
             self.undo.push_back(step);
+            if step_snaps > 0 {
+                self.recompute_history_bytes();
+            } else {
+                self.history_bytes += step_delta_bytes;
+            }
         }
 
         self.enforce_history_limits();
@@ -1076,21 +1175,26 @@ impl WordEditor {
                         utf16_delta,
                         ..
                     }) => {
-                        self.record_range_patch(
-                            first,
-                            old_count,
-                            new_count,
-                            body_block_first,
-                            table_id,
-                            removed_ids,
-                            inserted_ids,
-                            changed_neighbors,
-                            word_delta,
-                            utf16_delta,
-                        );
+                        if old_count > 0 || new_count > 0 {
+                            self.record_range_patch(
+                                first,
+                                old_count,
+                                new_count,
+                                body_block_first,
+                                table_id,
+                                removed_ids,
+                                inserted_ids,
+                                changed_neighbors,
+                                word_delta,
+                                utf16_delta,
+                            );
+                        }
                         Ok(HistoryOp::RangeDelta(Box::new(inverse)))
                     }
-                    Err(error) => Err((None, message(error))),
+                    Err(boxed) => {
+                        let (returned_delta, error) = *boxed;
+                        Err((Some(HistoryOp::RangeDelta(Box::new(returned_delta))), message(error)))
+                    }
                 }
             }
         }
@@ -1102,7 +1206,12 @@ impl WordEditor {
         }
         self.close_undo_group();
         let Some(mut step) = (if from_undo { self.undo.pop_back() } else { self.redo.pop_back() }) else { return };
-        self.history_bytes = self.history_bytes.saturating_sub(step.bytes);
+        self.delta_history_bytes = self.delta_history_bytes.saturating_sub(step.delta_bytes);
+        self.snapshot_op_count = self.snapshot_op_count.saturating_sub(step.snapshot_count);
+        let step_had_snapshot = step.snapshot_count > 0;
+        if !step_had_snapshot {
+            self.history_bytes = self.history_bytes.saturating_sub(step.delta_bytes);
+        }
 
         let mut reversed_ops: Vec<HistoryOp> = Vec::with_capacity(step.ops.len());
         let mut failed: Option<(Option<HistoryOp>, String)> = None;
@@ -1125,12 +1234,20 @@ impl WordEditor {
                     step.ops.push(restored);
                 }
             }
-            step.recompute_bytes();
-            self.history_bytes += step.bytes;
+            step.recompute_metrics();
+            self.delta_history_bytes += step.delta_bytes;
+            self.snapshot_op_count += step.snapshot_count;
+            let put_back_snaps = step.snapshot_count;
+            let put_back_delta = step.delta_bytes;
             if from_undo {
                 self.undo.push_back(step);
             } else {
                 self.redo.push_back(step);
+            }
+            if step_had_snapshot || put_back_snaps > 0 {
+                self.recompute_history_bytes();
+            } else {
+                self.history_bytes += put_back_delta;
             }
             self.error = Some(format!("{} could not be applied: {reason}", if from_undo { "Undo" } else { "Redo" }));
             return;
@@ -1144,10 +1261,14 @@ impl WordEditor {
             after_focus: step.after_focus.clone(),
             before_generation: step.before_generation,
             after_generation: step.after_generation,
-            bytes: 0,
+            delta_bytes: 0,
+            snapshot_count: 0,
         };
-        opposite.recompute_bytes();
-        self.history_bytes += opposite.bytes;
+        opposite.recompute_metrics();
+        let opp_delta = opposite.delta_bytes;
+        let opp_snaps = opposite.snapshot_count;
+        self.delta_history_bytes += opp_delta;
+        self.snapshot_op_count += opp_snaps;
         if from_undo {
             self.redo.push_back(opposite);
             self.generation = step.before_generation;
@@ -1158,6 +1279,11 @@ impl WordEditor {
             self.generation = step.after_generation;
             self.anchor = self.clamp(&step.after_anchor);
             self.focus = self.clamp(&step.after_focus);
+        }
+        if step_had_snapshot || opp_snaps > 0 {
+            self.recompute_history_bytes();
+        } else {
+            self.history_bytes += opp_delta;
         }
         self.error = None;
     }
@@ -1178,6 +1304,65 @@ impl WordEditor {
     fn apply_then(&mut self, operations: Vec<Operation>, after: Option<TextRange>) -> bool {
         if !self.can_mutate() || operations.is_empty() {
             return false;
+        }
+        if operations.len() == 1
+            && matches!(
+                operations[0],
+                Operation::FormatRun { .. } | Operation::FormatRange { .. } | Operation::FormatParagraph { .. }
+            )
+            && let OfficeDocument::Docx(docx) = &mut self.doc
+        {
+            match docx.apply_format_in_place(&operations[0]) {
+                Ok(InPlaceRangeOutcome::Applied(patch)) => {
+                    let DocxRangePatch {
+                        inverse,
+                        selection,
+                        first,
+                        old_count,
+                        new_count,
+                        body_block_first,
+                        table_id,
+                        removed_ids,
+                        inserted_ids,
+                        changed_neighbors,
+                        word_delta,
+                        utf16_delta,
+                    } = *patch;
+                    if old_count > 0 || new_count > 0 {
+                        self.record_range_patch(
+                            first,
+                            old_count,
+                            new_count,
+                            body_block_first,
+                            table_id,
+                            removed_ids,
+                            inserted_ids,
+                            changed_neighbors,
+                            word_delta,
+                            utf16_delta,
+                        );
+                    }
+                    self.push_history_op(
+                        HistoryOp::RangeDelta(Box::new(inverse)),
+                        None,
+                        after.or(Some(selection)),
+                        EditIntent::Standalone,
+                    );
+                    return true;
+                }
+                Ok(InPlaceRangeOutcome::NoOp(_)) => {
+                    if let Some(range) = after {
+                        self.select(range.anchor, range.focus);
+                    }
+                    self.error = None;
+                    return true;
+                }
+                Ok(InPlaceRangeOutcome::Fallback) => {}
+                Err(error) => {
+                    self.reject(error.message);
+                    return false;
+                }
+            }
         }
         match apply_rich_operations(&self.doc, &operations) {
             Ok(next) => {
@@ -2025,6 +2210,11 @@ impl WordEditor {
 
     pub fn text_utf16_len(&self) -> usize {
         self.text_stats().1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_doc_for_test(&mut self, doc: OfficeDocument) {
+        self.doc = doc;
     }
 }
 

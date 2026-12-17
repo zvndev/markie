@@ -125,10 +125,18 @@ rm -rf "/Applications/Markie Nightly.app"
 
 ```sh
 export MARKIE_NIGHTLY_VERSION=0.10.0-super-nightly.1
-# Supplied privately by the root agent, never written to a file here:
-#   APPLE_ID  APPLE_APP_SPECIFIC_PASSWORD  APPLE_TEAM_ID=3VU8SG5TD9
-rust/scripts/nightly-release.sh all
+# In a subshell, so the values reach this one command and nothing else.
+(
+  set -a
+  eval "$(grep -E '^(APPLE_ID|APPLE_APP_SPECIFIC_PASSWORD|APPLE_TEAM_ID)=' ~/Desktop/Coding/ZVN/markdown-viewer-zvn/.env)"
+  MARKIE_GOOGLE_DESKTOP_CLIENT_ID="$(cat ~/.markie-secrets/google-desktop-client-2026-11-26/client_id)"
+  MARKIE_GOOGLE_DESKTOP_CLIENT_SECRET="$(cat ~/.markie-secrets/google-desktop-client-2026-11-26/client_secret)"
+  set +a
+  rust/scripts/nightly-release.sh all
+)
 ```
+
+The Google client is required here. Without it the app hides Google Docs, and no later check notices: `0.10.3-super-nightly.1` was published that way. The public app leaves it out on purpose while Google's consent screen is in testing.
 
 `all` runs `build`, `sign`, `notarize` and `zip`, and `zip` runs `verify` first. The result is `rust/target/nightly/<version>/Markie-<version>-arm64.zip`.
 

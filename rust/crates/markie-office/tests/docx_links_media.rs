@@ -141,11 +141,15 @@ fn places_page_break_offsets_on_visible_text_after_a_tab() {
     assert_eq!(reopen(&inserted).page_breaks.iter().map(|b| b.offset).collect::<Vec<_>>(), vec![1, 2]);
 }
 #[test]
-fn keeps_unsupported_breaks_read_only() {
+fn locks_a_run_with_an_unsupported_break() {
     for br in [r#"<w:br w:type="page" w:clear="all"/>"#, r#"<w:br w:type="unknown"/>"#] {
-        let bytes = swap_part(&export(&create("A")), "word/document.xml", |x| x.replacen("</w:t>", &format!("</w:t>{br}"), 1));
-        let d = open(&bytes);
-        assert!(!d.can_edit, "{br}"); assert_eq!(export(&d), bytes);
+        let bytes = swap_part(&export(&create("A\nFree")), "word/document.xml", |x| x.replacen("</w:t>", &format!("</w:t>{br}"), 1).replace(r#"<w:t xml:space="preserve">Free"#, "<w:t>Free"));
+        let d = open_with_lock(&bytes, "Free");
+        assert!(!d.paragraphs[0].runs[0].can_edit, "{br}");
+        // The break is shown, and not one the editor removes.
+        for b in &d.page_breaks {
+            assert!(apply_err(&d, &[Operation::RemovePageBreak { page_break_id: b.id.clone() }]).contains("Unknown"));
+        }
     }
 }
 
@@ -208,12 +212,45 @@ fn rejects_forged_oversized_truncated_and_corrupt_rasters() {
     assert!(inspect_docx_bitmap(&vec![0u8; 9 * 1024 * 1024], ImageType::Png).unwrap_err().message.contains("byte"));
 }
 #[test]
-fn fails_closed_for_unsupported_picture_effects() {
+fn locks_a_picture_with_unsupported_effects() {
     let d = apply(&create("A"), &[image(InsertAt::End, 72.0, 72.0)]);
-    let bytes = swap_part(&export(&d), "word/document.xml", |x| x.replace(r#"prst="rect""#, r#"prst="ellipse""#));
-    let readonly = open(&bytes);
-    assert!(!readonly.can_edit); assert!(readonly.diagnostics.iter().any(|x| x.code == "unsupported-image"));
-    assert_eq!(export(&readonly), bytes);
+    let bytes = swap_part(&export(&d), "word/document.xml", |x| x.replace(r#"prst="rect""#, r#"prst="ellipse""#).replace(r#"<w:t xml:space="preserve">A"#, "<w:t>A"));
+    let d = open_with_lock(&bytes, "A");
+    assert_eq!(d.locked, [LockedContent::Picture]);
+    // It is shown, and stays.
+    assert_eq!(get_docx_image_bytes(&d, &d.images[0].id).unwrap(), png(1, 1));
+    assert!(apply_err(&d, &[Operation::DeleteImage { image_id: d.images[0].id.clone() }]).contains("Unknown"));
+    // A new picture takes an identity of its own.
+    let more = reopen(&apply(&d, &[image(InsertAt::Start, 36.0, 36.0)]));
+    assert_eq!(more.images.len(), 2);
+    let added = more.images.iter().find(|i| i.width_points == 36.0).unwrap();
+    assert_eq!(added.id, "2");
+    let removed = reopen(&apply(&more, &[Operation::DeleteImage { image_id: added.id.clone() }]));
+    assert_eq!(removed.images.len(), 1);
+    assert_eq!(get_docx_image_bytes(&removed, &removed.images[0].id).unwrap(), png(1, 1));
+}
+#[test]
+fn deleting_a_picture_keeps_the_copy_a_locked_one_shows() {
+    let d = apply(&create("A"), &[image(InsertAt::End, 72.0, 72.0)]);
+    let bytes = swap_part(&export(&d), "word/document.xml", |x| {
+        // The whole run, which declares the drawing's namespaces.
+        let a = x[..x.find("<w:drawing>").unwrap()].rfind("<w:r ").unwrap();
+        let b = x.find("</w:drawing></w:r>").unwrap() + 18;
+        format!("{}{}{}", &x[..b], x[a..b].replace(r#"prst="rect""#, r#"prst="ellipse""#), &x[b..])
+    });
+    // Once by the same relationship, once by another to the same part.
+    let aliased = {
+        let last = |x: &str| x.rfind(r#"r:embed="rIdImage1""#).unwrap();
+        let x = swap_part(&bytes, "word/document.xml", |x| format!("{}{}", &x[..last(x)], x[last(x)..].replacen("rIdImage1", "rIdOther", 1)));
+        swap_part(&x, "word/_rels/document.xml.rels", |x| x.replace("</Relationships>", r#"<Relationship Id="rIdOther" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/markie-image1.png"/></Relationships>"#))
+    };
+    for bytes in [bytes, aliased] {
+        let d = open(&bytes);
+        assert_eq!(d.images.len(), 2);
+        let after = reopen(&apply(&d, &[Operation::DeleteImage { image_id: "1".into() }]));
+        assert_eq!(after.images.len(), 1);
+        assert_eq!(get_docx_image_bytes(&after, &after.images[0].id).unwrap(), png(1, 1));
+    }
 }
 #[test]
 fn refuses_deletion_when_another_alias_owns_the_image() {

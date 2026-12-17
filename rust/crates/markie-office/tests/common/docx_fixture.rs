@@ -32,6 +32,22 @@ pub fn edit(id: &str, text: &str) -> Vec<TextEdit> { vec![TextEdit { run_id: id.
 pub fn replace(d: &DocxDocument, id: &str, text: &str) -> DocxDocument { replace_docx_text(d, &edit(id, text)).unwrap_or_else(|e| panic!("{}", e.message)) }
 pub fn apply(d: &DocxDocument, ops: &[Operation]) -> DocxDocument { apply_docx_operations(d, ops).unwrap_or_else(|e| panic!("{}", e.message)) }
 pub fn apply_err(d: &DocxDocument, ops: &[Operation]) -> String { apply_docx_operations(d, ops).err().expect("expected rejection").message }
+/// Opens a file with one unsupported part beside a run reading `free`: the
+/// file is editable, the part is not, and an edit to `free` changes nothing else.
+pub fn open_with_lock(bytes: &[u8], free: &str) -> DocxDocument {
+    let d = open(bytes);
+    assert!(d.can_edit, "{:?}\n{}", d.diagnostics, document_xml(bytes));
+    assert_eq!(export(&d), bytes);
+    for run in d.paragraphs.iter().flat_map(|p| &p.runs).filter(|r| !r.can_edit) {
+        assert!(replace_docx_text(&d, &edit(&run.id, "no")).is_err(), "{:?} is locked", run.text);
+    }
+    let id = &d.paragraphs.iter().flat_map(|p| &p.runs).find(|r| r.text == free).unwrap_or_else(|| panic!("no run {free:?}")).id;
+    let saved = export(&replace(&d, id, "Edited"));
+    let expected = document_xml(bytes).replacen(&format!("<w:t>{free}</w:t>"), r#"<w:t xml:space="preserve">Edited</w:t>"#, 1);
+    assert_eq!(document_xml(&saved), expected);
+    assert!(open(&saved).can_edit);
+    d
+}
 pub fn part(bytes: &[u8], name: &str) -> Option<String> {
     read_zip(bytes, DEFAULT_ZIP_LIMITS).unwrap().into_iter().find(|e| e.name == name).map(|e| String::from_utf8(e.data).unwrap())
 }

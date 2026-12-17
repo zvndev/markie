@@ -2,8 +2,9 @@
 //! explicit page breaks (17.3.3.1). Ported from `docx-hyperlinks.ts` and
 //! `docx-page-breaks.ts`. Nothing is fetched, launched or followed here.
 
-use super::State;
+use super::{State, runs_once};
 use super::edit::*;
+use super::locks::editable_root;
 use super::parts::{DOCX_R, DOCX_R_STRICT, DOCX_REL, append_docx_xml, declare_docx_relationship_part, docx_part_source, docx_relationships_part};
 use crate::error::Result;
 use crate::xml::{XMLNS_NAMESPACE, XmlElement, parse_xml, xml_attribute, xml_attribute_text, xml_descendants};
@@ -95,6 +96,8 @@ pub(crate) struct Link {
 
 pub(crate) struct LinkInspection {
     pub links: Vec<Link>,
+    /// Where each link outside the subset starts.
+    pub refused: Vec<usize>,
     pub problem: Option<&'static str>,
 }
 
@@ -104,17 +107,32 @@ fn r_namespace(ns: &str) -> &'static str {
 
 /// Assigns identities to link runs (hence `&mut`), as the TypeScript does.
 pub(crate) fn inspect_docx_hyperlinks(state: &mut State) -> Result<LinkInspection> {
-    let fail = |p| Ok(LinkInspection { links: vec![], problem: Some(p) });
-    let root = parse_xml(&state.source)?;
-    let all = xml_descendants(&root);
+    let root = editable_root(state)?;
+    let mut found = read_links(state, &root)?;
+    if found.problem.is_some() {
+        found.links.clear();
+    }
+    Ok(found)
+}
+
+/// The links of a file with locked parts: the editable ones, and those in a
+/// locked part that read the same way, so they can still be followed.
+pub(crate) fn shown_docx_hyperlinks(state: &mut State, root: &XmlElement) -> Result<LinkInspection> {
+    Ok(LinkInspection { problem: None, ..read_links(state, root)? })
+}
+
+fn read_links(state: &mut State, root: &XmlElement) -> Result<LinkInspection> {
+    let all = xml_descendants(root);
     let rel_source = docx_part_source(state, &docx_relationships_part(&state.main_part))?;
     let rel_root = rel_source.map(|s| parse_xml(&s)).transpose()?;
     let rels: &[XmlElement] = rel_root.as_ref().map_or(&[], |r| &r.children);
     let nodes: Vec<&XmlElement> = all.iter().copied().filter(|n| is_word(n, "hyperlink")).collect();
     if nodes.len() > 2000 {
-        return fail("Too many text hyperlinks.");
+        return Ok(LinkInspection { links: vec![], refused: vec![], problem: Some("Too many text hyperlinks.") });
     }
     let mut links = Vec::new();
+    let mut refused = Vec::new();
+    let mut problem = None;
     for node in nodes {
         let paragraph = all.iter().find(|p| is_word(p, "p") && p.has_child(node.start));
         let r = r_namespace(&node.namespace);
@@ -132,12 +150,16 @@ pub(crate) fn inspect_docx_hyperlinks(state: &mut State) -> Result<LinkInspectio
             })
             || node.children.iter().any(|run| !is_word(run, "r") || run.namespace != node.namespace)
         {
-            return fail("Only direct ordinary text hyperlinks are editable.");
+            problem = problem.or(Some("Only direct ordinary text hyperlinks are editable."));
+            refused.push(node.start);
+            continue;
         }
         if let Some(rel) = relation
             && !preservable_docx_hyperlink_target(rel.plain("Target"))
         {
-            return fail("Hyperlink destination is unsafe or unsupported.");
+            problem = problem.or(Some("Hyperlink destination is unsafe or unsupported."));
+            refused.push(node.start);
+            continue;
         }
         let target = relation
             .filter(|_| own(Some(node), "anchor").is_none() && own(Some(node), "docLocation").is_none())
@@ -166,7 +188,7 @@ pub(crate) fn inspect_docx_hyperlinks(state: &mut State) -> Result<LinkInspectio
             relationship_id: id.to_string(),
         });
     }
-    Ok(LinkInspection { links, problem: None })
+    Ok(LinkInspection { links, refused, problem })
 }
 
 fn add_relationship(state: &State, target: &str) -> Result<(State, String)> {
@@ -215,7 +237,7 @@ pub(crate) fn set_docx_hyperlink(state: &State, paragraph_id: &str, start: usize
         .into_iter()
         .find(|n| is_word(n, "p") && state.identities.get(&n.start).is_some_and(|x| x == paragraph_id))
         .ok_or_else(|| invalid("invalid-link", "Unknown paragraph identity."))?;
-    let runs: Vec<&XmlElement> = xml_descendants(paragraph).into_iter().filter(|n| is_word(n, "r")).collect();
+    let runs: Vec<&XmlElement> = runs_once(paragraph);
     let text: String = runs.iter().map(|r| docx_inline_text(r, false)).collect();
     if end <= start || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
         return Err(invalid("invalid-link", "Select a valid nonempty text range inside one paragraph."));
@@ -317,14 +339,17 @@ pub(crate) struct PageBreakInfo {
 
 pub(crate) struct BreakInspection {
     pub breaks: Vec<PageBreakInfo>,
+    /// Where each break outside the subset starts.
+    pub refused: Vec<usize>,
     pub problem: Option<&'static str>,
 }
 
 pub(crate) fn inspect_docx_page_breaks(state: &mut State) -> Result<BreakInspection> {
-    let fail = |p| Ok(BreakInspection { breaks: vec![], problem: Some(p) });
-    let root = parse_xml(&state.source)?;
+    let root = editable_root(state)?;
     let all = xml_descendants(&root);
     let mut result = Vec::new();
+    let mut refused = Vec::new();
+    let mut problem = None;
     let mut line_breaks = 0usize;
     for paragraph in all.iter().filter(|n| is_word(n, "p")) {
         let mut offset = 0usize;
@@ -344,7 +369,8 @@ pub(crate) fn inspect_docx_page_breaks(state: &mut State) -> Result<BreakInspect
                         || !child.text.is_empty()
                         || child.attributes.iter().any(|a| a.namespace != XMLNS_NAMESPACE && !(a.namespace == child.namespace && (a.local_name == "type" || a.local_name == "clear")))
                     {
-                        return fail("Unsupported line break markup.");
+                        problem = problem.or(Some("Unsupported line break markup."));
+                        refused.push(child.start);
                     }
                     line_breaks += 1;
                     offset += 1;
@@ -356,7 +382,10 @@ pub(crate) fn inspect_docx_page_breaks(state: &mut State) -> Result<BreakInspect
                     || !child.text.is_empty()
                     || child.attributes.iter().any(|a| a.namespace != XMLNS_NAMESPACE && !(a.namespace == child.namespace && a.local_name == "type"))
                 {
-                    return fail("Only ordinary direct-run explicit page breaks are editable.");
+                    problem = problem.or(Some("Only ordinary direct-run explicit page breaks are editable."));
+                    refused.push(child.start);
+                    line_breaks += 1;
+                    continue;
                 }
                 state.ensure_identity(child.start, "page-break~");
                 state.ensure_identity(run.start, "r~");
@@ -371,15 +400,18 @@ pub(crate) fn inspect_docx_page_breaks(state: &mut State) -> Result<BreakInspect
                     local_offset: local,
                 });
                 if result.len() > 2000 {
-                    return fail("Too many explicit page breaks.");
+                    return Ok(BreakInspection { breaks: vec![], refused: vec![], problem: Some("Too many explicit page breaks.") });
                 }
             }
         }
     }
     if all.iter().filter(|n| is_word(n, "br")).count() != result.len() + line_breaks {
-        return fail("Break is outside a supported paragraph run.");
+        problem = problem.or(Some("Break is outside a supported paragraph run."));
     }
-    Ok(BreakInspection { breaks: result, problem: None })
+    if problem.is_some() {
+        result.clear();
+    }
+    Ok(BreakInspection { breaks: result, refused, problem })
 }
 
 pub(crate) fn insert_docx_page_break(state: &State, paragraph_id: &str, offset: usize) -> Result<State> {
@@ -391,7 +423,10 @@ pub(crate) fn insert_docx_page_break(state: &State, paragraph_id: &str, offset: 
     if xml_descendants(paragraph).iter().any(|n| any_word(n) && (n.local_name == "ins" || n.local_name == "del")) {
         return Err(invalid("unsupported-break", "Resolve paragraph revisions before inserting a page break."));
     }
-    let text: String = paragraph.children.iter().filter(|n| is_word(n, "r") || is_word(n, "hyperlink")).map(|n| docx_inline_text(n, false)).collect();
+    // Offsets count the runs the snapshot shows, those of a locked content control too.
+    let holds_text = |n: &XmlElement| is_word(n, "r") || is_word(n, "hyperlink") || state.locks.holds(n.start);
+    let shown_text = |n: &XmlElement| -> String { runs_once(n).iter().map(|r| docx_inline_text(r, false)).collect() };
+    let text: String = paragraph.children.iter().filter(|n| holds_text(n)).map(shown_text).collect();
     if offset > text.len() || !text.is_char_boundary(offset) {
         return Err(invalid("invalid-break", "Page break offset must be a valid paragraph text boundary."));
     }
@@ -399,10 +434,10 @@ pub(crate) fn insert_docx_page_break(state: &State, paragraph_id: &str, offset: 
     let xml = format!("<w:r xmlns:w=\"{ns}\"><w:br w:type=\"page\"/></w:r>");
     let mut cursor = 0;
     for child in &paragraph.children {
-        if !is_word(child, "r") && !is_word(child, "hyperlink") {
+        if !holds_text(child) {
             continue;
         }
-        let value = docx_inline_text(child, false);
+        let value = shown_text(child);
         if value.is_empty() && (word_child(Some(child), "commentReference").is_some() || word_child(Some(child), "drawing").is_some()) {
             continue;
         }

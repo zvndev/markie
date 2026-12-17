@@ -3,8 +3,9 @@
 //! `docx-numbering.ts`, `docx-comments.ts`, `docx-revisions.ts` and
 //! `docx-revisions-range.ts`.
 
-use super::State;
+use super::{State, runs_once};
 use super::edit::*;
+use super::locks::editable_root;
 use super::parts::{append_docx_xml, docx_part_source, ensure_docx_part, related_docx_part};
 use crate::error::Result;
 use crate::model::*;
@@ -243,7 +244,7 @@ pub(crate) struct CommentInspection {
 
 pub(crate) fn inspect_docx_comments(state: &State) -> Result<CommentInspection> {
     let fail = |p: &'static str| Ok(CommentInspection { comments: vec![], problem: Some(p) });
-    let root = parse_xml(&state.source)?;
+    let root = editable_root(state)?;
     let all = xml_descendants(&root);
     let anchors: Vec<&XmlElement> =
         all.iter().copied().filter(|n| any_word(n) && ["commentRangeStart", "commentRangeEnd", "commentReference"].contains(&n.local_name.as_str())).collect();
@@ -480,7 +481,7 @@ fn valid_date(value: &str) -> bool {
 
 pub(crate) fn inspect_docx_revisions(state: &State) -> Result<RevisionInspection> {
     let fail = |p| Ok(RevisionInspection { ranges: vec![], problem: Some(p) });
-    let root = parse_xml(&state.source)?;
+    let root = editable_root(state)?;
     let all = xml_descendants(&root);
     let nodes: Vec<&XmlElement> = all.iter().copied().filter(|n| any_word(n) && (n.local_name == "ins" || n.local_name == "del")).collect();
     if nodes.len() > 2000 {
@@ -591,9 +592,9 @@ pub(crate) fn project_docx_revision_view(state: &State, final_view: bool) -> Res
         inspected.ranges.iter().map(|r| Ok(Patch::new(r.node.start, r.node.end, restored_range(&state.source, r, final_view)?))).collect::<Result<_>>()?;
     let mut next = patch_docx_source(state, patches)?;
     // A whole-paragraph deletion can leave a point comment with no text runs.
-    let root = parse_xml(&next.source)?;
+    let root = editable_root(&next)?;
     let mut empty = Vec::new();
-    for paragraph in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p")) {
+    for paragraph in xml_descendants(&root).into_iter().filter(|n| is_word(n, "p") && !next.locks.holds(n.start)) {
         if !paragraph.children.iter().any(|n| is_word(n, "r") && word_child(Some(n), "t").is_some()) {
             let end = paragraph.children.iter().find(|n| is_word(n, "commentRangeEnd")).map_or(paragraph.end_tag_start, |n| n.start);
             if !paragraph.self_closing() && end >= paragraph.start_tag_end {
@@ -776,7 +777,7 @@ pub(crate) fn format_docx_text_range(state: &State, paragraph_id: &str, start: u
     if xml_descendants(paragraph).iter().any(|n| any_word(n) && (n.local_name == "ins" || n.local_name == "del")) {
         return Err(invalid("unsupported-edit", "Resolve paragraph revisions before changing inline formatting."));
     }
-    let runs: Vec<&XmlElement> = xml_descendants(paragraph).into_iter().filter(|n| is_word(n, "r")).collect();
+    let runs: Vec<&XmlElement> = runs_once(paragraph);
     let text: String = runs.iter().map(|r| docx_inline_text(r, false)).collect();
     if end <= start || end > text.len() {
         return Err(invalid("invalid-range", "Select a nonempty text range inside one paragraph."));
@@ -786,17 +787,24 @@ pub(crate) fn format_docx_text_range(state: &State, paragraph_id: &str, start: u
     }
     let mut cursor = 0;
     let mut selected: Vec<(String, usize, usize)> = Vec::new();
+    let mut locked = false;
     for run in &runs {
         let content = docx_inline_text(run, false);
         let local_start = start.saturating_sub(cursor);
         let local_end = content.len().min(end.saturating_sub(cursor));
-        if local_start < local_end {
+        // Hidden text and the like keep their look, as they keep their text.
+        if local_start < local_end && state.locks.holds(run.start) {
+            locked = true;
+        } else if local_start < local_end {
             if run.children.iter().any(|c| !is_word(c, "rPr") && !is_word(c, "t")) || run.children.iter().filter(|c| is_word(c, "t")).count() != 1 {
                 return Err(invalid("unsupported-edit", "Selection intersects a mixed text/object run."));
             }
             selected.push((state.identities.get(&run.start).cloned().unwrap_or_default(), local_start, local_end));
         }
         cursor += content.len();
+    }
+    if selected.is_empty() && locked {
+        return Err(locked_content());
     }
     let mut next = state.clone();
     for (id, a, b) in selected.into_iter().rev() {

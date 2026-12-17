@@ -213,11 +213,8 @@ fn rejects_untracked_destruction_through_ordinary_apis() {
 #[test]
 fn keeps_unsupported_incoming_revision_combinations_read_only() {
     let cases = [
-        format!(r#"<w:p><w:ins {ATTRS}><w:ins w:id="2" w:author="R" w:date="2026-10-15T05:00:00Z"><w:r><w:t>N</w:t></w:r></w:ins></w:ins></w:p>"#),
         format!(r#"<w:p><w:del {ATTRS}><w:r><w:t>Wrong text kind</w:t></w:r></w:del></w:p>"#),
         "<w:p><w:r><w:delText>Orphan</w:delText></w:r></w:p>".to_string(),
-        format!(r#"<w:p><w:rPr><w:del {ATTRS}/></w:rPr><w:r><w:t>A</w:t></w:r></w:p>"#),
-        format!(r#"<w:p><w:moveFrom {ATTRS}><w:r><w:t>Move</w:t></w:r></w:moveFrom></w:p>"#),
         format!(r#"<w:p><w:ins {}><w:r><w:t>Bad date</w:t></w:r></w:ins></w:p>"#, ATTRS.replace("2026-10-15T05:00:00Z", "2026-02-30T05:00:00Z")),
         format!(r#"<w:p><w:ins {}><w:r><w:t>Bad ID</w:t></w:r></w:ins></w:p>"#, ATTRS.replace(r#"w:id="1""#, r#"w:id="01""#)),
         format!(r#"<w:p><w:ins {ATTRS}><w:r><w:t>A</w:t></w:r></w:ins><w:ins {ATTRS}><w:r><w:t>B</w:t></w:r></w:ins></w:p>"#),
@@ -229,6 +226,20 @@ fn keeps_unsupported_incoming_revision_combinations_read_only() {
         assert!(!d.can_edit, "{body}");
         assert_eq!(export(&d), bytes);
         assert!(apply_err(&d, &[Operation::AcceptAllRevisions]).contains("safely"));
+    }
+}
+#[test]
+fn locks_moved_text_and_nested_revisions() {
+    for body in [
+        format!(r#"<w:p><w:ins {ATTRS}><w:ins w:id="2" w:author="R" w:date="2026-10-15T05:00:00Z"><w:r><w:t>N</w:t></w:r></w:ins></w:ins></w:p>"#),
+        format!(r#"<w:p><w:rPr><w:del {ATTRS}/></w:rPr><w:r><w:t>A</w:t></w:r></w:p>"#),
+        format!(r#"<w:p><w:moveFrom {ATTRS}><w:r><w:t>Move</w:t></w:r></w:moveFrom></w:p>"#),
+    ] {
+        let d = open_with_lock(&incoming(&format!("{body}<w:p><w:r><w:t>Free</w:t></w:r></w:p>")), "Free");
+        assert_eq!(d.locked, [LockedContent::TrackedChange], "{body}");
+        // Accepting what can be accepted leaves it alone.
+        let accepted = apply(&d, &[Operation::AcceptAllRevisions]);
+        assert!(document_xml(&export(&accepted)).contains(&body));
     }
 }
 #[test]

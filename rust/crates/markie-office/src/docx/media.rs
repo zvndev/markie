@@ -4,6 +4,7 @@
 
 use super::State;
 use super::edit::*;
+use super::locks::editable_root;
 use super::parts::{DOCX_R, DOCX_R_STRICT, DOCX_REL, append_docx_xml, declare_docx_relationship_part, docx_part, docx_part_source, docx_relationships_part, resolve_relative};
 use crate::error::Result;
 use crate::model::{ImageInput, ImageType, InsertAt, js_number, js_round};
@@ -266,17 +267,19 @@ pub(crate) struct InternalImage {
 
 pub(crate) struct ImageInspection {
     pub images: Vec<InternalImage>,
+    /// Where each drawing outside the editable subset starts.
+    pub refused: Vec<usize>,
     pub problem: Option<&'static str>,
 }
 
 pub(crate) fn inspect_docx_images(state: &State) -> Result<ImageInspection> {
-    let fail = |p| Ok(ImageInspection { images: vec![], problem: Some(p) });
-    let root = parse_xml(&state.source)?;
+    let fail = |p| Ok(ImageInspection { images: vec![], refused: vec![], problem: Some(p) });
+    let root = editable_root(state)?;
     let ns = namespaces(&root.namespace);
     let all = xml_descendants(&root);
     let drawings: Vec<&XmlElement> = all.iter().copied().filter(|n| is_word(n, "drawing")).collect();
     if drawings.is_empty() {
-        return Ok(ImageInspection { images: vec![], problem: None });
+        return Ok(ImageInspection { images: vec![], refused: vec![], problem: None });
     }
     if drawings.len() > 100 {
         return fail("Too many inline pictures.");
@@ -286,6 +289,8 @@ pub(crate) fn inspect_docx_images(state: &State) -> Result<ImageInspection> {
     let rels: &[XmlElement] = rel_root.as_ref().map_or(&[], |r| &r.children);
     let manifest = parse_xml(&docx_part_source(state, "[Content_Types].xml")?.unwrap_or_default())?;
     let mut images = Vec::new();
+    let mut refused = Vec::new();
+    let mut problem = None;
     let mut ids: Vec<String> = Vec::new();
     let mut total_pixels: u64 = 0;
     let image_relation = |rid: Option<&str>| -> Option<&XmlElement> {
@@ -323,7 +328,9 @@ pub(crate) fn inspect_docx_images(state: &State) -> Result<ImageInspection> {
             *local != "embed"
                 || image_relation(Some(value)).and_then(|r| r.plain("Target")).is_none_or(|t| docx_part(state, &resolve_relative(&state.main_part, t)).is_none())
         }) {
-            return fail("Picture references a linked or unresolved resource.");
+            problem = problem.or(Some("Picture references a linked or unresolved resource."));
+            refused.push(drawing.start);
+            continue;
         }
         let data = part_name.as_deref().and_then(|p| docx_part(state, p));
         let run = all.iter().find(|n| is_word(n, "r") && n.has_child(drawing.start));
@@ -344,7 +351,9 @@ pub(crate) fn inspect_docx_images(state: &State) -> Result<ImageInspection> {
             && emu(cx).is_some()
             && emu(cy).is_some();
         if !valid {
-            return fail("Unsupported or unresolved inline image.");
+            problem = problem.or(Some("Unsupported or unresolved inline image."));
+            refused.push(drawing.start);
+            continue;
         }
         let graphic_data = find(&ns.a, "graphicData");
         let geometry = find(&ns.a, "prstGeom");
@@ -353,7 +362,9 @@ pub(crate) fn inspect_docx_images(state: &State) -> Result<ImageInspection> {
             || graphic_data.is_none_or(|g| g.plain("uri") != Some(ns.pic.as_str()))
             || nodes.iter().filter(|n| n.namespace == ns.a && n.local_name == "blip").count() != 1
         {
-            return fail("Picture contains unsupported DrawingML effects, shapes or links.");
+            problem = problem.or(Some("Picture contains unsupported DrawingML effects, shapes or links."));
+            refused.push(drawing.start);
+            continue;
         }
         match inspect_docx_bitmap(data.unwrap(), kind.unwrap()) {
             Ok(bitmap) => {
@@ -362,7 +373,11 @@ pub(crate) fn inspect_docx_images(state: &State) -> Result<ImageInspection> {
                     return fail("Document exceeds the aggregate image pixel budget.");
                 }
             }
-            Err(_) => return fail("Embedded bitmap failed structural validation."),
+            Err(_) => {
+                problem = problem.or(Some("Embedded bitmap failed structural validation."));
+                refused.push(drawing.start);
+                continue;
+            }
         }
         // Generators sometimes repeat a drawing id; repeats get an occurrence suffix.
         let id = id.unwrap();
@@ -386,7 +401,10 @@ pub(crate) fn inspect_docx_images(state: &State) -> Result<ImageInspection> {
             relationship_id: relationship_id.unwrap().to_string(),
         });
     }
-    Ok(ImageInspection { images, problem: None })
+    if problem.is_some() {
+        images.clear();
+    }
+    Ok(ImageInspection { images, refused, problem })
 }
 
 pub(crate) fn insert_docx_image(state: &State, input: &ImageInput) -> Result<State> {
@@ -442,8 +460,13 @@ pub(crate) fn insert_docx_image(state: &State, input: &ImageInput) -> Result<Sta
                 .end
         }
     };
-    let next_image_id =
-        state.next_image_id.unwrap_or_else(|| current.images.iter().map(|i| i.id.split('~').next().unwrap_or("0").parse::<u64>().unwrap_or(0)).max().unwrap_or(0) + 1);
+    // Past every id in the file, those of locked drawings too. One past the
+    // nine digits a picture may have (Word writes random ones) is counted from 1 instead.
+    let next_image_id = state.next_image_id.unwrap_or_else(|| {
+        let used: Vec<u64> = xml_descendants(&root).iter().filter(|n| n.namespace == ns.wp && n.local_name == "docPr").filter_map(|n| n.plain("id")?.parse().ok()).collect();
+        let past = used.iter().max().map_or(1, |m| m + 1);
+        if past <= 999_000_000 { past } else { (1..).find(|id| !used.contains(id)).unwrap_or(1) }
+    });
     let xml = format!(
         "<w:p xmlns:w=\"{}\">{}</w:p>",
         root.namespace,
@@ -465,17 +488,25 @@ pub(crate) fn delete_docx_image(state: &State, id: &str) -> Result<State> {
     let mut deleted = state.deleted_parts.clone();
     // A run can hold text or another picture alongside this drawing; remove only the drawing.
     let mut next = patch_docx_source(state, vec![Patch::new(image.drawing_start, image.drawing_end, "")])?;
-    if !inspected.images.iter().any(|o| o.id != id && o.relationship_id == image.relationship_id) {
-        let rel_name = docx_relationships_part(&state.main_part);
-        let source = docx_part_source(state, &rel_name)?.unwrap_or_default();
-        let rels = parse_xml(&source)?;
-        if let Some(relation) = rels.children.iter().find(|n| n.plain("Id") == Some(image.relationship_id.as_str())) {
-            overrides.set(&rel_name, format!("{}{}", &source[..relation.start], &source[relation.end..]).into_bytes());
-        }
+    // A locked drawing (a text box, a chart) can show the same picture.
+    let left = parse_xml(&next.source)?;
+    let left = xml_descendants(&left);
+    let used = |id: &str| left.iter().any(|n| n.attributes.iter().any(|a| (a.namespace == DOCX_R || a.namespace == DOCX_R_STRICT) && a.value == id));
+    if used(&image.relationship_id) {
+        return Ok(next);
     }
-    if !inspected.images.iter().any(|o| o.id != id && o.part_name == image.part_name) {
+    let main_rels = docx_relationships_part(&state.main_part);
+    let source = docx_part_source(state, &main_rels)?.unwrap_or_default();
+    let rels = parse_xml(&source)?;
+    if let Some(relation) = rels.children.iter().find(|n| n.plain("Id") == Some(image.relationship_id.as_str())) {
+        overrides.set(&main_rels, format!("{}{}", &source[..relation.start], &source[relation.end..]).into_bytes());
+    }
+    // The body can also show the same part through another relationship.
+    let shown_again = rels.children.iter().any(|n| {
+        n.plain("Id").is_some_and(&used) && n.plain("TargetMode") != Some("External") && resolve_relative(&state.main_part, n.plain("Target").unwrap_or("")) == image.part_name
+    });
+    if !shown_again {
         // Refuse to erase data referenced anywhere else in the package graph.
-        let main_rels = docx_relationships_part(&state.main_part);
         for name in state.all_part_names().into_iter().filter(|n| n.ends_with(".rels")) {
             let source_part = super::relationship_source(&name).unwrap_or_default();
             let Some(source) = docx_part_source(state, &name)? else { continue };

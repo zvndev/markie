@@ -32,6 +32,11 @@ pub(crate) fn invalid(code: &str, message: &str) -> OfficeError {
     OfficeError::docx(code, message)
 }
 
+/// An edit that would change something locks.rs holds.
+pub(crate) fn locked_content() -> OfficeError {
+    invalid("locked-content", "Markie can\u{2019}t edit this part of the file yet. It stays as it is.")
+}
+
 pub(crate) fn is_word(node: &XmlElement, name: &str) -> bool {
     WORD_NAMESPACES.contains(&node.namespace.as_str()) && (name.is_empty() || node.local_name == name)
 }
@@ -245,7 +250,11 @@ pub(crate) fn patch_docx_source(state: &State, patches: Vec<Patch>) -> Result<St
         if p.end < p.start || p.end > state.source.len() || (i > 0 && p.start < sorted[i - 1].end) {
             return Err(invalid("invalid-edit", "Overlapping source edits."));
         }
+        if state.locks.touched_by(p.start, p.end) {
+            return Err(locked_content());
+        }
     }
+    let locks = state.locks.shifted(sorted.iter().map(|p| (p.start, p.end, p.text.len())));
     let mut identities = BTreeMap::new();
     for (offset, id) in state.identities.iter() {
         let mut displacement: isize = 0;
@@ -273,7 +282,7 @@ pub(crate) fn patch_docx_source(state: &State, patches: Vec<Patch>) -> Result<St
     }
     source.push_str(&state.source[cursor..]);
     let mut next = state.clone();
-    next.replace_source(source, identities);
+    next.replace_source(source, identities, locks);
     index_docx_identities(&mut next)?;
     Ok(next)
 }
@@ -812,7 +821,7 @@ pub(crate) fn invalidate_docx_derived(state: &State, proofing: bool, scope: Opti
     let root = parse_xml(&state.source)?;
     let nodes: Vec<&XmlElement> = xml_descendants(&root)
         .into_iter()
-        .filter(|n| scope.is_none_or(|s| s.iter().any(|(a, b)| n.start >= *a && n.end <= *b)))
+        .filter(|n| scope.is_none_or(|s| s.iter().any(|(a, b)| n.start >= *a && n.end <= *b)) && !state.locks.holds(n.start))
         .collect();
     let merged: Vec<&XmlElement> = nodes
         .iter()
@@ -863,6 +872,8 @@ pub(crate) struct FieldScan {
     pub paragraphs: HashSet<usize>,
     /// Start offsets of paragraphs whose paragraph mark is inside an open field.
     pub open_after: HashSet<usize>,
+    /// Start offsets of paragraphs that begin inside an open field.
+    pub open_before: HashSet<usize>,
     pub problem: Option<&'static str>,
 }
 
@@ -870,6 +881,9 @@ pub(crate) fn scan_docx_fields(root: &XmlElement) -> FieldScan {
     let mut scan = FieldScan::default();
     let mut depth: i64 = 0;
     for paragraph in xml_descendants(root).into_iter().filter(|n| is_word(n, "p")) {
+        if depth > 0 {
+            scan.open_before.insert(paragraph.start);
+        }
         for run in xml_descendants(paragraph).into_iter().filter(|n| is_word(n, "r")) {
             let mut inside = depth > 0;
             for child in &run.children {

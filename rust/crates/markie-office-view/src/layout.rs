@@ -455,6 +455,7 @@ mod tests {
             notes: vec![],
             metadata: Default::default(),
             diagnostics: vec![],
+            locked: vec![],
             can_edit: true,
             revision: 0,
             modified: false,

@@ -3,10 +3,9 @@
 //! footnotes then endnotes, at the end of the sheet. Page view sets each
 //! footnote at the foot of the page that holds its mark (ENG-9525).
 //!
-//! Display only, like display.rs. A file with notes opens read-only (its
-//! runs hold `w:footnoteReference`, which the editing reader does not take),
-//! and nothing here is written back. Each reader is lenient: a part that does
-//! not parse costs the notes, not the file.
+//! Display only, like display.rs. The marks are locked (locks.rs) and the
+//! notes are not edited, so nothing here is written back. Each reader is
+//! lenient: a part that does not parse costs the notes, not the file.
 
 use super::display::{format_number, paragraph_display, run_display};
 use super::edit::{docx_inline_text, is_word, own, val, word_child};
@@ -164,6 +163,7 @@ fn note_paragraph(resolver: &StyleResolver, p: &XmlElement, id: String, mark: &s
         line_spacing_multiple: if rule.is_none_or(|r| r == "auto") { number("line", 240.0).or(inherited.line_spacing_multiple.flatten()) } else { None },
         style_id,
         runs,
+        locked: true,
         display: paragraph_display(&layers, resolver.theme()),
         ..Default::default()
     }

@@ -1,0 +1,525 @@
+//! Differential test suite verifying that incremental DOCX typing, derived-marker
+//! invalidation/undo, structural range edits (Enter, Backspace, Delete, selection
+//! deletes, multi-line paste), and compact delta undo/redo produce the EXACT same
+//! document model and byte-identical exported `.docx` as full rebuilds (ENG-9548).
+
+#[allow(unused_imports)]
+#[path = "common/docx_fixture.rs"]
+mod docx_fixture;
+
+use docx_fixture::*;
+use markie_office::docx::{DocxRangeDelta, InPlaceRangeOutcome, grapheme_boundary};
+use unicode_segmentation::UnicodeSegmentation as _;
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn range(&mut self, n: usize) -> usize {
+        if n <= 1 {
+            0
+        } else {
+            (self.next_u64() as usize) % n
+        }
+    }
+}
+
+fn grapheme_offsets(text: &str) -> Vec<usize> {
+    let mut offsets: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+    offsets.push(text.len());
+    offsets
+}
+
+/// Pure paragraph-level run edit builder (matching `WordEditor::paragraph_input`).
+fn paragraph_run_edits(p: &Paragraph, start: usize, end: usize, insert: &str) -> Option<Vec<TextEdit>> {
+    if start > end || end > p.text.len() || insert.contains(['\r', '\n', '\t']) || !p.revision_ids.is_empty() {
+        return None;
+    }
+    if !grapheme_boundary(&p.text, start) || !grapheme_boundary(&p.text, end) {
+        return None;
+    }
+    if &p.text[start..end] == insert {
+        return Some(Vec::new());
+    }
+    let mut edits = Vec::new();
+    let mut offset = 0;
+    let mut inserted = false;
+    for run in &p.runs {
+        let from = offset;
+        let to = offset + run.text.len();
+        offset = to;
+        let overlap = from < end && to > start;
+        let insertion = !inserted && ((start >= from && start < to) || (start == p.text.len() && to == start));
+        if !overlap && !insertion {
+            continue;
+        }
+        if !run.can_edit || run.hyperlink_id.is_some() || !run.page_breaks.is_empty() {
+            return None;
+        }
+        let head_end = start.saturating_sub(from).min(run.text.len());
+        let tail_start = end.saturating_sub(from).min(run.text.len());
+        let next = format!("{}{}{}", &run.text[..head_end], if inserted { "" } else { insert }, &run.text[tail_start..]);
+        inserted = true;
+        if next != run.text {
+            edits.push(TextEdit { run_id: run.id.clone(), text: next });
+        }
+    }
+    inserted.then_some(edits)
+}
+
+enum FastStep {
+    Text { inverse: Vec<TextEdit>, newly_invalidated: Vec<usize>, revision: u64 },
+    Range { inverse: DocxRangeDelta },
+    Snapshot(Box<DocxDocument>),
+}
+
+fn assert_docs_identical(fast: &DocxDocument, oracle: &DocxDocument, ctx: &str) {
+    assert_eq!(fast.doc.text, oracle.doc.text, "text mismatch ({ctx})");
+    assert_eq!(fast.doc.original_text, oracle.doc.original_text, "original_text mismatch ({ctx})");
+    assert_eq!(fast.doc.paragraphs, oracle.doc.paragraphs, "paragraphs mismatch ({ctx})");
+    assert_eq!(fast.doc.blocks, oracle.doc.blocks, "blocks mismatch ({ctx})");
+    assert_eq!(fast.doc.tables, oracle.doc.tables, "tables mismatch ({ctx})");
+    assert_eq!(fast.doc.pages, oracle.doc.pages, "pages mismatch ({ctx})");
+    assert_eq!(fast.doc.modified, oracle.doc.modified, "modified mismatch ({ctx})");
+    assert_eq!(fast.doc.revision, oracle.doc.revision, "revision mismatch ({ctx})");
+
+    let fast_bytes = export_docx(fast).unwrap_or_else(|e| panic!("fast export failed ({ctx}): {}", e.message));
+    let oracle_bytes = export_docx(oracle).unwrap_or_else(|e| panic!("oracle export failed ({ctx}): {}", e.message));
+    if fast_bytes != oracle_bytes {
+        let fxml = document_xml(&fast_bytes);
+        let oxml = document_xml(&oracle_bytes);
+        assert_eq!(fxml, oxml, "word/document.xml mismatch ({ctx})");
+        assert_eq!(fast_bytes, oracle_bytes, "zip bytes mismatch ({ctx})");
+    }
+
+    let reopened = open_docx(&fast_bytes, DEFAULT_ZIP_LIMITS).unwrap_or_else(|e| panic!("reopen failed ({ctx}): {}", e.message));
+    assert_eq!(reopened.doc.text, fast.doc.text, "reopened text mismatch ({ctx})");
+    assert_eq!(reopened.doc.paragraphs.len(), fast.doc.paragraphs.len(), "reopened paragraph count mismatch ({ctx})");
+    assert_eq!(reopened.doc.blocks.len(), fast.doc.blocks.len(), "reopened blocks count mismatch ({ctx})");
+    assert_eq!(reopened.doc.tables.len(), fast.doc.tables.len(), "reopened tables count mismatch ({ctx})");
+    for (i, (a, b)) in reopened.doc.paragraphs.iter().zip(&fast.doc.paragraphs).enumerate() {
+        assert_eq!(a.text, b.text, "reopened para {i} text mismatch ({ctx})");
+        assert_eq!(a.style_id, b.style_id, "reopened para {i} style_id mismatch ({ctx})");
+        assert_eq!(a.display, b.display, "reopened para {i} display mismatch ({ctx})");
+        assert_eq!(a.runs.len(), b.runs.len(), "reopened para {i} run count mismatch ({ctx})");
+        for (r, (ra, rb)) in a.runs.iter().zip(&b.runs).enumerate() {
+            assert_eq!(ra.text, rb.text, "reopened para {i} run {r} text mismatch ({ctx})");
+            assert_eq!(ra.style, rb.style, "reopened para {i} run {r} style mismatch ({ctx})");
+            assert_eq!(ra.resolved_style, rb.resolved_style, "reopened para {i} run {r} resolved_style mismatch ({ctx})");
+        }
+    }
+}
+
+fn assert_untouched_parts_identical(original_bytes: &[u8], exported_bytes: &[u8], ctx: &str) {
+    let orig = read_zip(original_bytes, DEFAULT_ZIP_LIMITS).unwrap();
+    let exp = read_zip(exported_bytes, DEFAULT_ZIP_LIMITS).unwrap();
+    for entry in orig.iter().filter(|e| e.name != "word/document.xml") {
+        let got = exp.iter().find(|e| e.name == entry.name).expect("missing zip part");
+        assert_eq!(got.data, entry.data, "untouched ZIP part {} changed ({ctx})", entry.name);
+    }
+}
+
+fn build_rich_fixtures() -> Vec<(&'static str, Vec<u8>, String)> {
+    const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+    let theme_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Cambria"/><a:ea typeface="MS Mincho"/><a:cs typeface="Times New Roman"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Yu Gothic"/><a:cs typeface="Arial"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+    let styles_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="minorHAnsi"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style></w:styles>"#
+    );
+    let sentinel = r#"<w:p><w:r><w:t>SENTINEL_UNTOUCHED_PARA_000</w:t></w:r></w:p>"#.to_string();
+
+    let make_pkg = |body_xml: &str, extra_doc_attrs: &str| -> Vec<u8> {
+        let mut entries = read_zip(&export(&create_docx("Seed").unwrap()), DEFAULT_ZIP_LIMITS).unwrap();
+        let doc_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W}" {extra_doc_attrs}><w:body>{body_xml}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+        );
+        entries.iter_mut().find(|e| e.name == "word/document.xml").unwrap().data = doc_xml.into_bytes();
+        entries.push(ZipEntry::new(
+            "word/_rels/document.xml.rels",
+            format!(r#"<Relationships xmlns="{REL}"><Relationship Id="rId2" Type="{R}/styles" Target="styles.xml"/><Relationship Id="rId3" Type="{R}/theme" Target="theme/theme1.xml"/></Relationships>"#),
+        ));
+        entries.push(ZipEntry::new("word/styles.xml", styles_xml.clone()));
+        entries.push(ZipEntry::new("word/theme/theme1.xml", theme_xml));
+        entries.push(ZipEntry::new("custom/preserved.bin", vec![0xDE, 0xAD, 0xBE, 0xEF, 42]));
+        change_xml(&mut entries, "[Content_Types].xml", |x| {
+            x.replace(
+                "</Types>",
+                r#"<Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#,
+            )
+        });
+        write_zip(&entries, DEFAULT_ZIP_LIMITS).unwrap()
+    };
+
+    // 1. Plain multi-paragraph
+    let f1_body = format!(
+        "{sentinel}<w:p><w:r><w:t xml:space=\"preserve\">Alpha beta gamma</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\">Delta epsilon zeta</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\">Eta theta iota</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\">Kappa lambda mu</w:t></w:r></w:p>"
+    );
+
+    // 2. Mixed runs, borders/shading neighbor joins, w14 paraId/textId, rsidR, contextualSpacing
+    let border_ppr = r#"<w:pPr><w:pBdr><w:top w:val="single" w:sz="4" w:space="1" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:space="1" w:color="auto"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="EEEEEE"/><w:contextualSpacing/></w:pPr>"#;
+    let f2_body = format!(
+        r#"{sentinel}<w:p w:rsidR="00112233" w14:paraId="12345678" w14:textId="22345678">{border_ppr}<w:r><w:rPr><w:b/></w:rPr><w:t>Bold</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> Italic</w:t></w:r></w:p><w:p w14:paraId="33333333">{border_ppr}<w:r><w:t>Second boxed</w:t></w:r></w:p><w:p><w:r><w:t>Plain third</w:t></w:r></w:p>"#
+    );
+
+    // 3. Word-saved with proofErr, standalone lastRenderedPageBreak, and cache_split runs
+    let f3_body = format!(
+        r#"{sentinel}<w:p><w:proofErr w:type="spellStart"/><w:r><w:t>First</w:t><w:lastRenderedPageBreak/><w:t xml:space="preserve"> split run</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p><w:p><w:proofErr w:type="gramStart"/><w:r><w:t>Second cached</w:t><w:lastRenderedPageBreak/></w:r><w:proofErr w:type="gramEnd"/></w:p><w:p><w:r><w:t>Third</w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:t xml:space="preserve"> word</w:t><w:lastRenderedPageBreak/><w:t>s</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p><w:p><w:proofErr w:type="spellStart"/><w:r><w:t>Fourth</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p>"#
+    );
+
+    // 4. Document with body paragraphs and editable table cells
+    let f4_body = format!(
+        r#"{sentinel}<w:p><w:r><w:t>Before table one</w:t></w:r></w:p><w:p><w:r><w:t>Before table two</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="6000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Cell A1</w:t></w:r></w:p><w:p><w:r><w:t>Cell A1 line 2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cell B1</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>After table one</w:t></w:r></w:p><w:p><w:r><w:t>After table two</w:t></w:r></w:p>"#
+    );
+
+    // 5. Inter-paragraph whitespace, self-closing `<w:t/>`, authored empty run, Unicode graphemes
+    let f5_body = format!(
+        "{sentinel}\n  <w:p><w:r><w:rPr><w:b/></w:rPr><w:t/></w:r><w:r><w:t>A👨\u{200d}👩\u{200d}👧\u{200d}👦e\u{301}Z</w:t></w:r></w:p>\n  <w:p><w:r><w:t>日本語テスト</w:t></w:r></w:p>\n  <w:p><w:r><w:t xml:space=\"preserve\">café &amp; résumé</w:t></w:r></w:p>"
+    );
+
+    // 6. Multiple sections + Heading1
+    let f6_body = format!(
+        r#"{sentinel}<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Section One Title</w:t></w:r></w:p><w:p><w:r><w:t>Body one</w:t></w:r></w:p><w:p><w:r><w:t>Body two</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t>Section break para</w:t></w:r></w:p><w:p><w:r><w:t>Section two body A</w:t></w:r></w:p><w:p><w:r><w:t>Section two body B</w:t></w:r></w:p>"#
+    );
+
+    vec![
+        ("plain", make_pkg(&f1_body, ""), sentinel.clone()),
+        ("mixed-borders-w14", make_pkg(&f2_body, &format!(r#"xmlns:w14="{W14}""#)), sentinel.clone()),
+        ("word-saved-derived", make_pkg(&f3_body, ""), sentinel.clone()),
+        ("tables-and-body", make_pkg(&f4_body, ""), sentinel.clone()),
+        ("ws-empty-unicode", make_pkg(&f5_body, ""), sentinel.clone()),
+        ("sections-and-headings", make_pkg(&f6_body, ""), sentinel),
+    ]
+}
+
+#[test]
+fn differential_random_edit_sequences_match_full_rebuild_and_preserve_untouched_bytes() {
+    let fixtures = build_rich_fixtures();
+    let inserts = ["a", " ", "x!", "é", "日", "<&>", "hello ", "pasted line", "one\ntwo", "\n", "\n\n", ""];
+
+    // 18 random sequences per fixture = 108 total sequences x 36 operations = ~3,888 randomized steps.
+    let sequences_per_fixture = 18usize;
+    let steps_per_sequence = 36usize;
+    let mut total_sequences = 0usize;
+    let mut total_fast_range_edits = 0usize;
+    let mut total_fast_text_edits = 0usize;
+    let mut total_undos = 0usize;
+    let mut total_redos = 0usize;
+
+    for (fx_idx, (fx_name, original_bytes, sentinel)) in fixtures.iter().enumerate() {
+        for seq in 0..sequences_per_fixture {
+            total_sequences += 1;
+            let mut rng = Rng::new((fx_idx as u64 + 1) * 10_000 + seq as u64 + 1);
+            let mut fast = open(original_bytes);
+            let mut oracle = open(original_bytes);
+            assert!(fast.can_edit, "fixture {fx_name} must open editable: {:?}", fast.diagnostics);
+
+            let mut fast_undo: Vec<FastStep> = Vec::new();
+            let mut fast_redo: Vec<FastStep> = Vec::new();
+            let mut oracle_undo: Vec<DocxDocument> = Vec::new();
+            let mut oracle_redo: Vec<DocxDocument> = Vec::new();
+
+            for step in 0..steps_per_sequence {
+                let ctx = format!("{fx_name} seq={seq} step={step}");
+                // Keep paragraph 0 (sentinel) untouched so we verify byte-identical preservation!
+                let n_paras = fast.doc.paragraphs.len();
+                if n_paras <= 1 {
+                    break;
+                }
+                let action = rng.range(100);
+
+                if action < 18 && !fast_undo.is_empty() {
+                    // Undo
+                    let fstep = fast_undo.pop().unwrap();
+                    let prev_oracle = oracle_undo.pop().unwrap();
+                    let cur_oracle = std::mem::replace(&mut oracle, prev_oracle);
+                    oracle_redo.push(cur_oracle);
+                    match fstep {
+                        FastStep::Text { inverse, newly_invalidated, revision } => {
+                            let patch = fast.restore_text_patch_in_place(&inverse, &newly_invalidated, revision).unwrap().unwrap();
+                            fast_redo.push(FastStep::Text {
+                                inverse: patch.inverse,
+                                newly_invalidated: patch.newly_invalidated,
+                                revision: patch.previous_revision,
+                            });
+                        }
+                        FastStep::Range { inverse } => {
+                            let patch = fast.restore_range_in_place(inverse).unwrap();
+                            fast_redo.push(FastStep::Range { inverse: patch.inverse });
+                        }
+                        FastStep::Snapshot(prev_fast) => {
+                            let cur_fast = std::mem::replace(&mut fast, *prev_fast);
+                            fast_redo.push(FastStep::Snapshot(Box::new(cur_fast)));
+                        }
+                    }
+                    total_undos += 1;
+                } else if action < 58 && !fast_redo.is_empty() {
+                    // Redo
+                    let fstep = fast_redo.pop().unwrap();
+                    let next_oracle = oracle_redo.pop().unwrap();
+                    let cur_oracle = std::mem::replace(&mut oracle, next_oracle);
+                    oracle_undo.push(cur_oracle);
+                    match fstep {
+                        FastStep::Text { inverse, newly_invalidated, revision } => {
+                            let patch = fast.restore_text_patch_in_place(&inverse, &newly_invalidated, revision).unwrap().unwrap();
+                            fast_undo.push(FastStep::Text {
+                                inverse: patch.inverse,
+                                newly_invalidated: patch.newly_invalidated,
+                                revision: patch.previous_revision,
+                            });
+                        }
+                        FastStep::Range { inverse } => {
+                            let patch = fast.restore_range_in_place(inverse).unwrap();
+                            fast_undo.push(FastStep::Range { inverse: patch.inverse });
+                        }
+                        FastStep::Snapshot(next_fast) => {
+                            let cur_fast = std::mem::replace(&mut fast, *next_fast);
+                            fast_undo.push(FastStep::Snapshot(Box::new(cur_fast)));
+                        }
+                    }
+                    total_redos += 1;
+                } else if action < 60 {
+                    // Single-paragraph typing, plain backspace, in-paragraph selection delete, or one-line paste
+                    let p_idx = 1 + rng.range(n_paras - 1);
+                    let p = &fast.doc.paragraphs[p_idx];
+                    let offs = grapheme_offsets(&p.text);
+                    let a_i = rng.range(offs.len());
+                    let b_i = rng.range(offs.len());
+                    let (start, end) = if a_i <= b_i { (offs[a_i], offs[b_i]) } else { (offs[b_i], offs[a_i]) };
+                    let insert = inserts[rng.range(8)]; // non-newline
+                    if let Some(edits) = paragraph_run_edits(p, start, end, insert)
+                        && !edits.is_empty()
+                    {
+                        let fast_res = fast.replace_text_in_place(&edits);
+                        let oracle_res = replace_docx_text(&oracle, &edits);
+                        assert_eq!(fast_res.is_ok(), oracle_res.is_ok(), "text ok mismatch ({ctx})");
+                        if let (Ok(Some(patch)), Ok(next_oracle)) = (fast_res, oracle_res) {
+                            fast_undo.push(FastStep::Text {
+                                inverse: patch.inverse,
+                                newly_invalidated: patch.newly_invalidated,
+                                revision: patch.previous_revision,
+                            });
+                            fast_redo.clear();
+                            let prev_o = std::mem::replace(&mut oracle, next_oracle);
+                            oracle_undo.push(prev_o);
+                            oracle_redo.clear();
+                            total_fast_text_edits += 1;
+                        }
+                    }
+                } else if action < 94 {
+                    // Structural range edit: Enter mid/start/end, Backspace at start, Delete at end,
+                    // cross-paragraph selection delete, or multi-line paste!
+                    let p0_idx = 1 + rng.range(n_paras - 1);
+                    let mode = rng.range(5);
+                    let (a_idx, a_off, b_idx, b_off, rep) = match mode {
+                        0 => {
+                            // Enter at random offset (start, mid, or end)
+                            let offs = grapheme_offsets(&fast.doc.paragraphs[p0_idx].text);
+                            let off = offs[rng.range(offs.len())];
+                            (p0_idx, off, p0_idx, off, "\n")
+                        }
+                        1 => {
+                            // Backspace at paragraph start (join with previous, keeping sentinel 0 untouched!)
+                            let target = (p0_idx).max(2).min(n_paras - 1);
+                            if target <= 1 {
+                                continue;
+                            }
+                            let prev_len = fast.doc.paragraphs[target - 1].text.len();
+                            (target - 1, prev_len, target, 0, "")
+                        }
+                        2 => {
+                            // Delete at paragraph end (join with next)
+                            if p0_idx + 1 >= n_paras {
+                                continue;
+                            }
+                            let cur_len = fast.doc.paragraphs[p0_idx].text.len();
+                            (p0_idx, cur_len, p0_idx + 1, 0, "")
+                        }
+                        3 => {
+                            // Cross-paragraph selection delete or replace (possibly reversed anchor/focus)
+                            let span = 1 + rng.range(3.min(n_paras - 1 - p0_idx).max(1));
+                            let p1_idx = (p0_idx + span).min(n_paras - 1);
+                            let o0 = grapheme_offsets(&fast.doc.paragraphs[p0_idx].text);
+                            let o1 = grapheme_offsets(&fast.doc.paragraphs[p1_idx].text);
+                            let off0 = o0[rng.range(o0.len())];
+                            let off1 = o1[rng.range(o1.len())];
+                            let text = inserts[rng.range(inserts.len())];
+                            if rng.range(2) == 0 {
+                                (p0_idx, off0, p1_idx, off1, text)
+                            } else {
+                                (p1_idx, off1, p0_idx, off0, text)
+                            }
+                        }
+                        _ => {
+                            // Multi-line paste inside one paragraph
+                            let offs = grapheme_offsets(&fast.doc.paragraphs[p0_idx].text);
+                            let i0 = rng.range(offs.len());
+                            let i1 = rng.range(offs.len());
+                            let (s, e) = if i0 <= i1 { (offs[i0], offs[i1]) } else { (offs[i1], offs[i0]) };
+                            let text = if rng.range(2) == 0 { "line1\nline2" } else { "\n\n" };
+                            (p0_idx, s, p0_idx, e, text)
+                        }
+                    };
+                    let range = TextRange {
+                        anchor: TextPosition { paragraph_id: fast.doc.paragraphs[a_idx].id.clone(), offset: a_off },
+                        focus: TextPosition { paragraph_id: fast.doc.paragraphs[b_idx].id.clone(), offset: b_off },
+                    };
+                    let oracle_res = replace_docx_range(&oracle, &range, rep);
+                    let fast_res = fast.replace_range_in_place(&range, rep);
+                    match (fast_res, oracle_res) {
+                        (Ok(InPlaceRangeOutcome::NoOp(f_sel)), Ok(o_edit)) => {
+                            assert_eq!(f_sel, o_edit.selection, "NoOp selection mismatch ({ctx})");
+                            assert_eq!(o_edit.document.revision, oracle.revision, "expected oracle NoOp ({ctx})");
+                        }
+                        (Ok(InPlaceRangeOutcome::Applied(patch)), Ok(o_edit)) => {
+                            assert_eq!(patch.selection, o_edit.selection, "Applied selection mismatch ({ctx})");
+                            fast_undo.push(FastStep::Range { inverse: patch.inverse });
+                            fast_redo.clear();
+                            let prev_o = std::mem::replace(&mut oracle, o_edit.document);
+                            oracle_undo.push(prev_o);
+                            oracle_redo.clear();
+                            total_fast_range_edits += 1;
+                        }
+                        (Ok(InPlaceRangeOutcome::Fallback), Ok(o_edit)) => {
+                            let next_fast = replace_docx_range(&fast, &range, rep).unwrap();
+                            assert_eq!(next_fast.selection, o_edit.selection, "Fallback selection mismatch ({ctx})");
+                            let prev_f = std::mem::replace(&mut fast, next_fast.document);
+                            fast_undo.push(FastStep::Snapshot(Box::new(prev_f)));
+                            fast_redo.clear();
+                            let prev_o = std::mem::replace(&mut oracle, o_edit.document);
+                            oracle_undo.push(prev_o);
+                            oracle_redo.clear();
+                        }
+                        (Ok(InPlaceRangeOutcome::Fallback), Err(_)) => {
+                            assert!(replace_docx_range(&fast, &range, rep).is_err(), "Fallback should also err ({ctx})");
+                        }
+                        (Err(fe), Err(oe)) => {
+                            assert_eq!(fe.code, oe.code, "error code mismatch ({ctx}): fast={fe:?}, oracle={oe:?}");
+                        }
+                        (f, o) => {
+                            panic!("fast/oracle divergence ({ctx}): fast={f:?}, oracle_ok={}", o.is_ok());
+                        }
+                    }
+                } else {
+                    // Interleave a formatting operation via `apply_docx_operations` to verify
+                    // `State::materialize()` preserves every patched paragraph/run identity!
+                    let p_idx = 1 + rng.range(n_paras - 1);
+                    let pid = fast.doc.paragraphs[p_idx].id.clone();
+                    let op = Operation::FormatParagraph {
+                        paragraph_id: pid,
+                        format: ParagraphFormat {
+                            alignment: Some(Some(if rng.range(2) == 0 { "center" } else { "left" }.into())),
+                            ..Default::default()
+                        },
+                    };
+                    let f_res = apply_docx_operations(&fast, std::slice::from_ref(&op));
+                    let o_res = apply_docx_operations(&oracle, &[op]);
+                    assert_eq!(f_res.is_ok(), o_res.is_ok(), "op ok mismatch ({ctx})");
+                    if let (Ok(nf), Ok(no)) = (f_res, o_res) {
+                        let prev_f = std::mem::replace(&mut fast, nf);
+                        fast_undo.push(FastStep::Snapshot(Box::new(prev_f)));
+                        fast_redo.clear();
+                        let prev_o = std::mem::replace(&mut oracle, no);
+                        oracle_undo.push(prev_o);
+                        oracle_redo.clear();
+                    }
+                }
+
+                // Periodically run full export + model differential assertion (and on every structural step).
+                if step % 3 == 0 || step + 1 == steps_per_sequence {
+                    assert_docs_identical(&fast, &oracle, &ctx);
+                    let exported = export_docx(&fast).unwrap();
+                    assert_untouched_parts_identical(original_bytes, &exported, &ctx);
+                    assert!(
+                        document_xml(&exported).contains(sentinel),
+                        "untouched sentinel paragraph bytes mutated ({ctx})"
+                    );
+                }
+            }
+
+            // Now unwind ALL undo steps back to the initial state and verify exact original bytes!
+            while let Some(fstep) = fast_undo.pop() {
+                let prev_oracle = oracle_undo.pop().unwrap();
+                oracle = prev_oracle;
+                match fstep {
+                    FastStep::Text { inverse, newly_invalidated, revision } => {
+                        fast.restore_text_patch_in_place(&inverse, &newly_invalidated, revision).unwrap().unwrap();
+                    }
+                    FastStep::Range { inverse } => {
+                        fast.restore_range_in_place(inverse).unwrap();
+                    }
+                    FastStep::Snapshot(prev_fast) => {
+                        fast = *prev_fast;
+                    }
+                }
+            }
+            let unwind_ctx = format!("{fx_name} seq={seq} full-unwind");
+            assert_docs_identical(&fast, &oracle, &unwind_ctx);
+            assert!(!fast.doc.modified, "document still modified after full unwind ({unwind_ctx})");
+            assert_eq!(
+                export_docx(&fast).unwrap(),
+                *original_bytes,
+                "full unwind did not restore exact original .docx bytes ({unwind_ctx})"
+            );
+        }
+    }
+
+    eprintln!(
+        "differential summary: sequences={total_sequences} fast_text={total_fast_text_edits} fast_range={total_fast_range_edits} undos={total_undos} redos={total_redos}"
+    );
+    assert!(total_sequences >= 100);
+    assert!(total_fast_range_edits > 500, "expected many fast structural edits, got {total_fast_range_edits}");
+    assert!(total_fast_text_edits > 400, "expected many fast text edits, got {total_fast_text_edits}");
+    assert!(total_undos > 200 && total_redos > 150, "undos={total_undos} redos={total_redos}");
+}
+
+#[test]
+fn word_saved_derived_markers_in_place_typing_and_undo_keep_untouched_and_original_bytes() {
+    let body = r#"<w:p><w:proofErr w:type="spellStart"/><w:r><w:t>First</w:t><w:lastRenderedPageBreak/><w:t xml:space="preserve"> split</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p><w:p><w:proofErr w:type="gramStart"/><w:r><w:t>Untouched</w:t><w:lastRenderedPageBreak/></w:r><w:proofErr w:type="gramEnd"/></w:p>"#;
+    let original = fixture(|e| {
+        docx_fixture::body(e, body);
+        e.push(ZipEntry::new("custom/meta.bin", vec![1, 2, 3, 4]));
+        change_xml(e, "[Content_Types].xml", |x| {
+            x.replace("</Types>", r#"<Default Extension="bin" ContentType="application/octet-stream"/></Types>"#)
+        });
+    });
+
+    let mut fast = open(&original);
+    let oracle = open(&original);
+    let r0 = fast.doc.paragraphs[0].runs[0].id.clone();
+
+    // First key in Word-saved paragraph with proofErr + cache_split lastRenderedPageBreak.
+    let p1 = fast.replace_text_in_place(&edit(&r0, "First split!")).unwrap().unwrap();
+    assert_eq!(p1.newly_invalidated, vec![0]);
+    let oracle1 = replace_docx_text(&oracle, &edit(&r0, "First split!")).unwrap();
+    assert_docs_identical(&fast, &oracle1, "first key on Word-saved cache_split para");
+
+    // Untouched paragraph 1 still retains its exact proofErr + lastRenderedPageBreak XML!
+    let xml1 = document_xml(&export_docx(&fast).unwrap());
+    assert!(xml1.contains(r#"<w:p><w:proofErr w:type="gramStart"/><w:r><w:t>Untouched</w:t><w:lastRenderedPageBreak/></w:r><w:proofErr w:type="gramEnd"/></w:p>"#));
+
+    // Second key in same paragraph does NOT re-invalidate.
+    let p2 = fast.replace_text_in_place(&edit(&r0, "First split!!")).unwrap().unwrap();
+    assert!(p2.newly_invalidated.is_empty());
+
+    // Undo second key -> still invalidated, matches oracle1.
+    fast.restore_text_patch_in_place(&p2.inverse, &p2.newly_invalidated, p2.previous_revision).unwrap().unwrap();
+    assert_docs_identical(&fast, &oracle1, "undo second key on Word-saved para");
+
+    // Undo first key -> un-invalidates paragraph 0 and restores exact original bytes!
+    let redo1 = fast.restore_text_patch_in_place(&p1.inverse, &p1.newly_invalidated, p1.previous_revision).unwrap().unwrap();
+    assert!(!fast.doc.modified);
+    assert_eq!(export_docx(&fast).unwrap(), original);
+
+    // Redo first key -> re-invalidates paragraph 0 and matches oracle1!
+    let undo1_again = fast.restore_text_patch_in_place(&redo1.inverse, &[], redo1.previous_revision).unwrap().unwrap();
+    assert_eq!(undo1_again.newly_invalidated, vec![0]);
+    assert_docs_identical(&fast, &oracle1, "redo first key on Word-saved para");
+}

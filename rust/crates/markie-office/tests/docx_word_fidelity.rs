@@ -154,13 +154,14 @@ fn shows_blocks_inside_content_controls() {
     let (d, _) = corpus("21-table-of-contents.docx");
     let contents = paragraph(&d, "Contents");
     assert!(d.blocks.iter().any(|b| matches!(b, Block::Paragraph(id) if *id == contents.id)));
-    assert!(!d.can_edit);
+    assert!(contents.locked);
+    assert_eq!(d.locked, [LockedContent::TableOfContents]);
 }
 
 #[test]
-fn shows_floating_pictures_read_only_instead_of_dropping_every_picture() {
+fn shows_floating_pictures_instead_of_dropping_every_picture() {
     let (d, bytes) = corpus("18-pictures-floating.docx");
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::Picture]);
     assert!(d.images.len() >= 2, "{} pictures", d.images.len());
     for picture in &d.images {
         assert!(d.paragraph(&picture.paragraph_id).is_some());
@@ -203,7 +204,7 @@ fn near(a: f64, b: f64) -> bool {
 }
 
 #[test]
-fn draws_a_text_box_once_and_keeps_it_read_only() {
+fn draws_a_text_box_once_and_locks_it() {
     // Word writes the box in mc:Choice and again in mc:Fallback.
     let (d, bytes) = corpus("20-text-box.docx");
     // The box's paragraphs are its own blocks, not text in the paragraph that holds it.
@@ -223,7 +224,7 @@ fn draws_a_text_box_once_and_keeps_it_read_only() {
     assert_eq!((float.wrap, float.top, float.behind_text), (FloatWrap::Square, FloatTop::Paragraph(0.0), false));
     assert_eq!(float.shapes[0].fill, solid("deeaf6"));
     assert_eq!(float.shapes[0].line.as_ref().map(|l| (l.color.rgb.as_str(), l.width_points)), Some(("5b9bd5", 0.75)));
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::TextBox]);
     assert_eq!(export(&d), bytes);
 }
 
@@ -248,7 +249,7 @@ fn draws_text_boxes_with_paragraphs_of_their_own() {
     let page = &d.page_layout;
     assert!(near(older.left_points + older.width_points, page.width_points - page.margin_right_points));
     assert_eq!((older.wrap, older.top), (FloatWrap::Square, FloatTop::Paragraph(6.0)));
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::TextBox]);
     assert_eq!(export(&d), bytes);
 }
 
@@ -285,7 +286,7 @@ fn draws_shapes_groups_and_inline_shapes() {
     assert!(star.inline && star.wrap == FloatWrap::TopAndBottom);
     assert!(near(star.left_points, d.page_layout.margin_left_points));
     assert_eq!(star.shapes[0].paths[0].steps.len(), 11);
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::TextBox, LockedContent::Shape]);
     assert_eq!(export(&d), bytes);
 }
 
@@ -328,7 +329,7 @@ fn a_cover_page_of_boxes_and_shapes_reads_as_a_cover() {
     assert_eq!(tab.top, FloatTop::Page(28.8));
     assert_eq!(box_text(&d, &tab.shapes[0]), ["Plan"]);
     assert_eq!(d.paragraph(&tab.paragraph_id).unwrap().text, "Overview");
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::CoverPage, LockedContent::TextBox]);
     assert_eq!(export(&d), bytes);
 }
 
@@ -351,10 +352,10 @@ fn floating_pictures_draw_in_front_of_and_behind_the_text() {
     let (older, _) = corpus("18-pictures-floating.docx");
     assert_eq!((older.images.len(), older.floats.len()), (3, 3));
     assert!(older.floats.iter().any(|f| f.behind_text));
-    // An editable file has no floating objects.
+    // Inline pictures alone are no floating objects.
     let (inline, _) = corpus("17-pictures-inline.docx");
     assert!(inline.floats.is_empty() && inline.can_edit);
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::Picture]);
     assert_eq!(export(&d), bytes);
 }
 
@@ -368,7 +369,8 @@ fn a_chart_draws_the_fallback_picture_the_file_carries() {
     let logo = d.images.iter().find(|i| i.id != chart.id).expect("the VML picture");
     assert!(near(logo.width_points, 72.0));
     assert!(d.floats.is_empty());
-    assert!(!d.can_edit);
+    // Both are named for what the reader sees: a picture.
+    assert_eq!(d.locked, [LockedContent::Picture]);
     assert_eq!(export(&d), bytes);
 }
 
@@ -377,7 +379,7 @@ fn a_word_2007_text_box_is_drawn_in_a_file_with_no_drawingml_shapes() {
     // The file's only DrawingML is an editable inline picture, so the picture
     // reader finds nothing amiss; the box's text was shown nowhere.
     let (d, bytes) = corpus("30-vml-text-box.docx");
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::TextBox]);
     let host = paragraph(&d, "The treasurer read the figures twice");
     assert!(!host.text.contains("Market hours"), "{:?}", host.text);
     assert_eq!(d.floats.len(), 1);
@@ -543,7 +545,8 @@ fn reads_underline_colors_and_text_effects() {
 #[test]
 fn reads_nested_tables_into_their_cells() {
     let (d, _) = corpus("33-nested-tables.docx");
-    assert!(!d.can_edit, "a nested table keeps the file read-only");
+    assert_eq!(d.locked, [LockedContent::Table]);
+    assert_eq!(d.tables.iter().map(|t| t.locked).collect::<Vec<_>>(), [false, true, true, true, false, true], "only the nested ones");
     let body: Vec<&str> = d.blocks.iter().filter_map(|b| if let Block::Table(id) = b { Some(id.as_str()) } else { None }).collect();
     assert_eq!(body.len(), 2, "two body tables");
     // Each body table, then the tables nested in it: 2 + 2 levels in the form, 1 in the second.
@@ -580,9 +583,10 @@ fn numbers_footnote_and_endnote_marks_and_reads_the_notes() {
     // The note opens with its own number, in the reference style.
     assert_eq!(first.runs[0].display.note_mark.as_deref(), Some("1"));
     assert_eq!(first.runs[0].display.vertical, Some(VerticalAlign::Superscript));
-    // Notes are in no body block, and the file stays read-only.
+    // Notes are in no body block, and are not edited.
     assert!(!d.blocks.iter().any(|b| matches!(b, Block::Paragraph(id) if id.starts_with("note~"))));
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::Note]);
+    assert!(first.locked);
     let (d, _) = corpus("19-footnotes.docx");
     assert_eq!(d.notes.len(), 2);
 }

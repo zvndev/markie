@@ -10,6 +10,7 @@ Phase 1 built a way to compare, ranked the gaps, and fixed the top ones that sit
 - **Fixed in phase 2, lane P:** real pages in Page view. Text flows onto each section's paper by Word's keep rules, with headers and footers, page numbers, columns, sections on their own paper, watermarks, page borders, the page color, and footnotes at the foot of their page.
 - **Fixed in phase 2, lane Q:** text boxes, shapes, cover pages and floating pictures at their anchors. In Page view each sits on the page that holds its anchor.
 - **Fixed in phase 2, lane R:** ten more. Caladea 1.002 for Cambria, the file's own colors on Light Paper, character spacing, scale and kerning, Word's underline kinds and text effects, nested tables, footnote and endnote marks with their notes, pictures in the line, drop caps, bar tabs and right-to-left paragraphs.
+- **Editable in phase 3:** every corpus file. The 14 with something Markie only draws used to open fully read-only. Now that part alone is locked. See [Locked parts](#locked-parts).
 - **Still open:** objects in headers and footers, which follow from lane P. The rest is in [Open gaps, ranked](#open-gaps-ranked).
 - **Fonts:** Carlito for Calibri, the metric-compatible Caladea 1.002 for Cambria (bundled in phase 2), Source Sans 3 for Aptos. Details in [Fonts](#fonts).
 
@@ -301,6 +302,18 @@ Left after lane P, and why:
 - **A page break inside a paragraph** breaks after the whole paragraph, so text after the break in that paragraph stays on the page before. The page counts of the corpus are unaffected.
 - **The first frame after a far jump** into blocks not measured yet can split a paragraph or a table at estimated lines. The next frame settles it.
 - **Line numbers, a page's vertical alignment, gutters and mirrored margins** (`w:lnNumType`, `w:vAlign`, `w:gutter`, `w:mirrorMargins`) are kept in the file but not drawn.
+
+## Locked parts
+
+ENG-9625. A Word file with a part the editor cannot change (a text box, a shape, a floating picture, a chart, a footnote mark, a nested table, a table of contents, a cover page, hidden text) opens editable with that part locked. It is drawn, it is saved byte for byte, and everything around it takes every edit.
+
+- **Where:** `docx/locks.rs` finds the smallest unit to lock once, when the file opens: one run or content control, a paragraph, a block in a cell, a table, or a block of the body. Every source patch is checked against the locks, so no edit can change a locked byte.
+- **What the person sees:** one line over the page that names what stays as it is, and can be dismissed. A change inside a locked part is refused with a reason. Replace All changes the rest and says how many it left.
+- **Edits beside an object:** Enter, Backspace, typing and deleting cut a paragraph around its note marks, pictures, links, tabs, bookmarks, fields and section break (`docx/structure.rs`, `replace_around`). An object inside the selection is never deleted: the edit is refused.
+- **Joins:** text joined to the paragraph before it takes that paragraph's look, as in Word. When nothing of the first is left, the second keeps its own.
+- **PDF:** Markie's Word PDF has no place for these parts, so Print and PDF stay off for a file that has one.
+- **Still read-only as a whole:** a file whose problem is not one such part, such as a comment on part of a paragraph, or one where everything is locked.
+- **Tests:** `docx_locked_parts.rs`, and `docx_incremental_differential.rs`, which makes random edits to every corpus file and compares the locked bytes and the saved file with a full rebuild. `MARKIE_DIFF_SEQS` sets how many sequences each file gets.
 
 ## Open gaps, ranked
 

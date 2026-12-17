@@ -586,7 +586,7 @@ fn up_and_down_step_over_a_pages_footnotes_to_the_body() {
     window.update(|v, _, _| v.editor.set_caret(TextPosition { paragraph_id: above.clone(), offset }, false));
     draw(&mut app, &window);
     press(&mut app, &mut window, "down");
-    let (focus, footnote) = window.read(|v, _| (v.editor.focus.paragraph_id.clone(), v.in_footnote(&v.editor.focus.paragraph_id)));
+    let (focus, footnote) = window.read(|v, _| (v.editor.focus.paragraph_id.clone(), v.editor.story(&v.editor.focus.paragraph_id) == crate::editor::Story::Footnotes));
     assert!(!footnote, "down stays in the body: {focus}");
     assert_eq!(focus, below, "down from page {p}'s last line");
     press(&mut app, &mut window, "up");

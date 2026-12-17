@@ -3,8 +3,8 @@
 //! (ECMA-376 Part 1, 20.1 DrawingML and 20.4 WordprocessingML Drawing;
 //! MS-ODRAWXML for `wps`, `wpg` and `wp14`; VML for files from older Word).
 //!
-//! Display only. A file with any of these opens read-only, and nothing here
-//! is written back: the file still saves its original bytes. Like the rest
+//! Display only. These are locked (locks.rs), and nothing here is written
+//! back: they are saved as the bytes they arrived with. Like the rest
 //! of the display readers, it is lenient where the editing readers are
 //! strict, since a wrong guess costs a look, not a file. Linked pictures are
 //! never fetched, and only embedded PNG and JPEG pictures are shown.
@@ -86,17 +86,17 @@ impl Drawings {
     }
 }
 
-/// Every drawing in the main part, read once.
-pub(crate) fn read_drawings(state: &State, root: &XmlElement, theme: &ThemeResolver) -> Result<Drawings> {
-    let reader = Reader::new(state, root, Some(theme))?;
+/// Every drawing in the main part, read once. `editable` are the pictures
+/// the editor can change, which keep the identities they are edited by.
+pub(crate) fn read_drawings(state: &State, root: &XmlElement, theme: &ThemeResolver, editable: &[InternalImage]) -> Result<Drawings> {
+    let reader = Reader::new(state, root, Some(theme), editable)?;
     Ok(reader.read(root))
 }
 
 /// The pictures alone, as `read_drawings` names them: for a picture's bytes.
-pub(crate) fn display_pictures(state: &State) -> Result<Vec<InternalImage>> {
-    let root = parse_xml(&state.source)?;
-    let reader = Reader::new(state, &root, None)?;
-    Ok(reader.read(&root).images)
+pub(crate) fn display_pictures(state: &State, root: &XmlElement, editable: &[InternalImage]) -> Result<Vec<InternalImage>> {
+    let reader = Reader::new(state, root, None, editable)?;
+    Ok(reader.read(root).images)
 }
 
 /// The page the anchors are measured on: the document's (last) section.
@@ -164,6 +164,7 @@ struct Reader<'a> {
     ns: Ns,
     page: Page,
     theme: Option<&'a ThemeResolver>,
+    editable: &'a [InternalImage],
     rels: Vec<XmlElement>,
     manifest: XmlElement,
     /// Every paragraph, innermost last for a given position.
@@ -243,12 +244,12 @@ fn on(value: Option<&str>, default: bool) -> bool {
 }
 
 impl<'a> Reader<'a> {
-    fn new(state: &'a State, root: &XmlElement, theme: Option<&'a ThemeResolver>) -> Result<Self> {
+    fn new(state: &'a State, root: &XmlElement, theme: Option<&'a ThemeResolver>, editable: &'a [InternalImage]) -> Result<Self> {
         let rel_source = docx_part_source(state, &docx_relationships_part(&state.main_part))?;
         let rels = rel_source.map(|s| parse_xml(&s)).transpose()?.map(|r| r.children).unwrap_or_default();
         let manifest = parse_xml(&docx_part_source(state, "[Content_Types].xml")?.unwrap_or_default())?;
         let paragraphs = xml_descendants(root).into_iter().filter(|n| is_word(n, "p")).map(|n| (n.start, n.end)).collect();
-        Ok(Reader { state, ns: namespaces(&root.namespace), page: docx_page_layout(root).into(), theme, rels, manifest, paragraphs })
+        Ok(Reader { state, ns: namespaces(&root.namespace), page: docx_page_layout(root).into(), theme, editable, rels, manifest, paragraphs })
     }
 
     fn read(&self, root: &XmlElement) -> Drawings {
@@ -278,6 +279,9 @@ impl<'a> Reader<'a> {
                 if let Some(branch) = branch {
                     self.walk(branch, found);
                 }
+            } else if let Some(image) = self.editable.iter().find(|i| i.drawing_start == c.start && is_word(c, "drawing")) {
+                found.picture_ids.push(image.id.clone());
+                found.images.push(image.clone());
             } else if is_word(c, "drawing") {
                 self.drawing(c, found);
                 self.walk(c, found);

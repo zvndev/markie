@@ -68,7 +68,7 @@ fn a_guide_that_is_not_a_number_does_not_stop_the_file_opening() {
         let guides = format!(r#"<a:gd name="g" fmla="{formula}"/>"#);
         let d = with_body(&anchored_shape(AT_ORIGIN, "<wp:wrapNone/>", &custom(&guides, r#"<a:lnTo><a:pt x="g" y="100"/></a:lnTo>"#)));
         assert_eq!(d.floats.len(), 1, "{formula}");
-        assert!(!d.can_edit);
+        assert_eq!(d.locked, [LockedContent::Shape]);
         assert_bounded(&d);
     }
 }
@@ -150,7 +150,7 @@ fn a_word_2007_text_box_with_no_drawingml_in_the_file_keeps_its_text() {
     // No w:drawing at all: the picture reader finds nothing amiss, yet the
     // box's text is not the paragraph's.
     let d = with_body(&vml_box("position:absolute;margin-left:0;margin-top:0;width:144pt;height:72pt;z-index:1", "Inside the box"));
-    assert!(!d.can_edit);
+    assert_eq!(d.locked, [LockedContent::TextBox]);
     assert_eq!(d.floats.len(), 1);
     assert_eq!(float_text(&d, &d.floats[0]), ["Inside the box"]);
     assert_eq!(d.paragraphs.iter().filter(|p| p.text.contains("Inside the box")).count(), 1);
@@ -170,11 +170,12 @@ fn a_word_2007_text_box_beside_an_editable_inline_picture_keeps_its_text_and_the
         x.replacen("<w:document ", &format!(r#"<w:document xmlns:v="{V}" xmlns:o="{O}" "#), 1)
     });
     let d = open(&boxed);
-    assert!(!d.can_edit);
+    assert!(d.can_edit);
     assert_eq!(d.floats.len(), 1);
     assert_eq!(float_text(&d, &d.floats[0]), ["Beside a picture"]);
-    // The picture is still shown, and its identity still finds its bytes.
-    assert_eq!(d.images.len(), 1);
+    // The picture is still shown under the identity it is edited by, which finds its bytes.
+    assert_eq!(d.images.iter().map(|i| &i.id).collect::<Vec<_>>(), open(&bytes).images.iter().map(|i| &i.id).collect::<Vec<_>>());
+    assert!(reopen(&apply(&d, &[Operation::DeleteImage { image_id: d.images[0].id.clone() }])).images.is_empty());
     assert!(!get_docx_image_bytes(&d, &d.images[0].id).unwrap().is_empty());
     assert_eq!(export(&d), boxed);
 }

@@ -163,7 +163,7 @@ fn inserts_alignment_and_numbering_at_schema_positions() {
     assert_eq!((r.paragraphs[0].alignment.as_deref(), r.paragraphs[0].list_kind), (Some("center"), Some(ListKind::Bullet)));
 }
 #[test]
-fn splits_copying_opaque_properties_and_joins_only_identical_ppr() {
+fn splits_copying_opaque_properties_and_joins_into_the_first_ones() {
     let d = open(&plain(&format!("{}<w:p><w:r><w:t>Plain</w:t></w:r></w:p>", opaque_paragraph())));
     let pos = |d: &DocxDocument, p: usize, o: usize| TextPosition { paragraph_id: d.paragraphs[p].id.clone(), offset: o };
     let split = replace_docx_range(&d, &TextRange { anchor: pos(&d, 0, 6), focus: pos(&d, 0, 6) }, "\n").unwrap().document;
@@ -172,7 +172,12 @@ fn splits_copying_opaque_properties_and_joins_only_identical_ppr() {
     assert_eq!(split.text, "Opaque\n formatting\nPlain");
     let rejoined = replace_docx_range(&split, &TextRange { anchor: pos(&split, 0, 6), focus: pos(&split, 1, 0) }, "").unwrap().document;
     assert_eq!(rejoined.text, "Opaque formatting\nPlain");
-    assert!(replace_docx_range(&rejoined, &TextRange { anchor: pos(&rejoined, 0, 17), focus: pos(&rejoined, 1, 0) }, "").unwrap_err().message.contains("different paragraph properties"));
+    // A plain paragraph joined to it takes its look, as in Word.
+    let joined = replace_docx_range(&rejoined, &TextRange { anchor: pos(&rejoined, 0, 17), focus: pos(&rejoined, 1, 0) }, "").unwrap().document;
+    assert_eq!(joined.text, "Opaque formattingPlain");
+    let xml = document_xml(&export(&joined));
+    assert_eq!(xml.matches(P_PR).count(), 1);
+    assert!(xml.contains("<w:r><w:t>Plain</w:t></w:r></w:p>"));
 }
 #[test]
 fn opens_word_and_google_table_shapes_editable_and_verbatim() {
@@ -214,38 +219,45 @@ fn opens_tables_without_a_grid_editable_and_works_out_their_columns() {
     assert_eq!(reopen(&replace(&d, &run_of(&d, "D").id, "Dee")).tables[1].rows[1].cells.len(), 2);
 }
 #[test]
-fn keeps_tables_with_misplaced_or_doubled_heads_or_ragged_rows_read_only() {
+fn locks_tables_with_misplaced_or_doubled_heads_or_ragged_rows() {
     let cell = "<w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>";
     for markup in [
-        format!("<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tblPr/><w:tr>{cell}</w:tr></w:tbl><w:p/>"),
-        format!("<w:tbl><w:tblPr/><w:tblPr/><w:tr>{cell}</w:tr></w:tbl><w:p/>"),
-        format!("<w:tbl><w:tblGrid/><w:tblGrid/><w:tr>{cell}</w:tr></w:tbl><w:p/>"),
-        format!("<w:tbl><w:tr>{cell}</w:tr><w:tblPr/></w:tbl><w:p/>"),
-        format!("<w:tbl><w:tr>{cell}{cell}</w:tr><w:tr>{cell}</w:tr></w:tbl><w:p/>"),
+        format!("<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tblPr/><w:tr>{cell}</w:tr></w:tbl>"),
+        format!("<w:tbl><w:tblPr/><w:tblPr/><w:tr>{cell}</w:tr></w:tbl>"),
+        format!("<w:tbl><w:tblGrid/><w:tblGrid/><w:tr>{cell}</w:tr></w:tbl>"),
+        format!("<w:tbl><w:tr>{cell}</w:tr><w:tblPr/></w:tbl>"),
+        format!("<w:tbl><w:tr>{cell}{cell}</w:tr><w:tr>{cell}</w:tr></w:tbl>"),
     ] {
-        let bytes = plain(&markup); let d = open(&bytes);
-        assert!(!d.can_edit, "{markup}"); assert_eq!(export(&d), bytes);
+        let d = open_with_lock(&plain(&format!("{markup}<w:p><w:r><w:t>Free</w:t></w:r></w:p>")), "Free");
+        assert!(d.tables[0].locked && d.paragraphs[0].locked, "{markup}");
+        assert_eq!(d.locked, [LockedContent::Table]);
+        assert!(apply_docx_operations(&d, &[Operation::DeleteTable { table_id: d.tables[0].id.clone() }]).is_err());
     }
 }
 #[test]
-fn still_keeps_unsupported_shapes_read_only_and_byte_identical() {
-    for markup in [
-        r#"<w:p><w:pPr><w:jc w:val="center"/><w:pPrChange w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
-        r#"<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>A</w:t></w:r></w:p>"#,
-        r#"<w:p><w:pPr><w:rPr><w:ins w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
-        "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p>",
-        r#"<w:p><w:r><w:rPr><w:b/><w:b w:val="0"/></w:rPr><w:t>A</w:t></w:r></w:p>"#,
-        "<w:p><w:pPr>hidden</w:pPr><w:r><w:t>A</w:t></w:r></w:p>",
-        "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl><w:p/>",
-        r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"#,
-        r#"<w:sdt><w:sdtPr><w:alias w:val="X"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>A</w:t></w:r></w:p></w:sdtContent></w:sdt><w:p/>"#,
-        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:t>A</w:t></w:r></w:p>"#,
-        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="Check1"/></w:ffData></w:fldChar></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
-        r#"<w:bookmarkStart w:id="4" w:name="_orphan"/><w:p><w:r><w:t>A</w:t></w:r></w:p>"#,
+fn locks_unsupported_shapes_and_keeps_them_byte_identical() {
+    use LockedContent::*;
+    for (markup, locked) in [
+        (r#"<w:p><w:pPr><w:jc w:val="center"/><w:pPrChange w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#, Some(TrackedChange)),
+        (r#"<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>A</w:t></w:r></w:p>"#, Some(TrackedChange)),
+        (r#"<w:p><w:pPr><w:rPr><w:ins w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#, Some(TrackedChange)),
+        ("<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p>", Some(HiddenText)),
+        (r#"<w:p><w:r><w:rPr><w:b/><w:b w:val="0"/></w:rPr><w:t>A</w:t></w:r></w:p>"#, Some(Other)),
+        ("<w:p><w:pPr>hidden</w:pPr><w:r><w:t>A</w:t></w:r></w:p>", Some(Other)),
+        ("<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl>", Some(Table)),
+        (r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>"#, Some(Table)),
+        (r#"<w:sdt><w:sdtPr><w:alias w:val="X"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>A</w:t></w:r></w:p></w:sdtContent></w:sdt>"#, Some(Other)),
+        (r#"<w:p><w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="Check1"/></w:ffData></w:fldChar></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#, None),
+        (r#"<w:bookmarkStart w:id="4" w:name="_orphan"/>"#, None),
     ] {
-        let bytes = plain(markup); let d = open(&bytes);
-        assert!(!d.can_edit, "{markup}"); assert_eq!(export(&d), bytes);
+        let d = open_with_lock(&plain(&format!("{markup}<w:p><w:r><w:t>Free</w:t></w:r></w:p>")), "Free");
+        assert_eq!(d.locked, locked.into_iter().collect::<Vec<_>>(), "{markup}");
+        assert!(d.paragraphs.iter().flat_map(|p| &p.runs).filter(|r| r.text == "A").all(|r| !r.can_edit), "{markup}");
     }
+    // Fields pair up across the body, so one that never ends is the file's problem.
+    let bytes = plain(r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:t>A</w:t></w:r></w:p>"#);
+    let d = open(&bytes);
+    assert!(!d.can_edit); assert_eq!(export(&d), bytes);
 }
 #[test]
 fn keeps_tab_and_line_break_runs_read_only_while_neighbours_stay_editable() {
@@ -308,7 +320,7 @@ fn accepts_cropped_outlined_pictures_with_repeated_ids_and_deletes_one() {
     assert!(!parts_map(&export(&deleted)).contains_key("word/media/image2.png"));
     let linked = build(&format!("<w:p>{}</w:p>", picture("1", "rIdImg1").replace(r#"r:embed="rIdImg1""#, r#"r:link="rIdImg1""#)),
         Fx { parts: vec![("word/media/image1.png".into(), png(1, 1))], rels: vec![rel("rIdImg1", "image", "media/image1.png")], ..Default::default() });
-    assert!(!open(&linked).can_edit);
+    assert_eq!(open(&linked).locked, [LockedContent::Picture]);
 }
 #[test]
 fn opens_a_utf16le_custom_xml_item_and_keeps_it_byte_identical() {

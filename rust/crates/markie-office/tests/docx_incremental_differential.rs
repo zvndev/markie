@@ -89,6 +89,12 @@ fn assert_docs_identical(fast: &DocxDocument, oracle: &DocxDocument, ctx: &str) 
     assert_eq!(fast.doc.blocks, oracle.doc.blocks, "blocks mismatch ({ctx})");
     assert_eq!(fast.doc.tables, oracle.doc.tables, "tables mismatch ({ctx})");
     assert_eq!(fast.doc.pages, oracle.doc.pages, "pages mismatch ({ctx})");
+    assert_eq!(fast.doc.images, oracle.doc.images, "images mismatch ({ctx})");
+    assert_eq!(fast.doc.floats, oracle.doc.floats, "floats mismatch ({ctx})");
+    assert_eq!(fast.doc.notes, oracle.doc.notes, "notes mismatch ({ctx})");
+    assert_eq!(fast.doc.hyperlinks, oracle.doc.hyperlinks, "hyperlinks mismatch ({ctx})");
+    assert_eq!(fast.doc.page_breaks, oracle.doc.page_breaks, "page breaks mismatch ({ctx})");
+    assert_eq!(fast.doc.locked, oracle.doc.locked, "locked kinds mismatch ({ctx})");
     assert_eq!(fast.doc.modified, oracle.doc.modified, "modified mismatch ({ctx})");
     assert_eq!(fast.doc.revision, oracle.doc.revision, "revision mismatch ({ctx})");
 
@@ -103,6 +109,9 @@ fn assert_docs_identical(fast: &DocxDocument, oracle: &DocxDocument, ctx: &str) 
 
     let reopened = open_docx(&fast_bytes, DEFAULT_ZIP_LIMITS).unwrap_or_else(|e| panic!("reopen failed ({ctx}): {}", e.message));
     assert_eq!(reopened.doc.text, fast.doc.text, "reopened text mismatch ({ctx})");
+    assert!(reopened.doc.can_edit, "reopened read-only ({ctx}): {:?}", reopened.doc.diagnostics);
+    assert_eq!(reopened.doc.locked, fast.doc.locked, "reopened locked kinds mismatch ({ctx})");
+    assert_eq!(reopened.locked_source().unwrap(), fast.locked_source().unwrap(), "reopened locks mismatch ({ctx})");
     assert_eq!(reopened.doc.paragraphs.len(), fast.doc.paragraphs.len(), "reopened paragraph count mismatch ({ctx})");
     assert_eq!(reopened.doc.blocks.len(), fast.doc.blocks.len(), "reopened blocks count mismatch ({ctx})");
     assert_eq!(reopened.doc.tables.len(), fast.doc.tables.len(), "reopened tables count mismatch ({ctx})");
@@ -126,6 +135,48 @@ fn assert_untouched_parts_identical(original_bytes: &[u8], exported_bytes: &[u8]
         let got = exp.iter().find(|e| e.name == entry.name).expect("missing zip part");
         assert_eq!(got.data, entry.data, "untouched ZIP part {} changed ({ctx})", entry.name);
     }
+}
+
+/// Every drawing, note mark, content control and table in the main part, read
+/// from the XML with no help from the engine: start tag to matching end tag,
+/// in document order. The random edits delete none of them, and those the
+/// engine locks must come back byte for byte.
+fn fixed_parts(document: &str) -> Vec<&str> {
+    const NAMES: [&str; 8] = ["w:drawing", "w:pict", "w:object", "mc:AlternateContent", "w:sdt", "w:footnoteReference", "w:endnoteReference", "w:background"];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(open) = document[at..].find('<').map(|i| at + i) {
+        let tag_end = open + document[open..].find('>').unwrap() + 1;
+        at = tag_end;
+        let name = document[open + 1..tag_end].split([' ', '/', '>', '\n']).next().unwrap();
+        if !NAMES.contains(&name) {
+            continue;
+        }
+        let mut end = tag_end;
+        if !document[open..tag_end].ends_with("/>") {
+            let (start, close) = (format!("<{name}"), format!("</{name}>"));
+            let mut depth = 1;
+            while depth > 0 {
+                let next_close = end + document[end..].find(&close).unwrap();
+                let next_open = document[end..next_close].match_indices(&start).find(|(i, _)| {
+                    document[end + i + start.len()..].starts_with([' ', '>'])
+                });
+                match next_open {
+                    Some((i, _)) => {
+                        depth += 1;
+                        end += i + start.len();
+                    }
+                    None => {
+                        depth -= 1;
+                        end = next_close + close.len();
+                    }
+                }
+            }
+        }
+        out.push(&document[open..end]);
+        at = end;
+    }
+    out
 }
 
 fn build_rich_fixtures() -> Vec<(&'static str, Vec<u8>, String)> {
@@ -227,6 +278,9 @@ fn run_random_sequence(
     let mut fast = open(original_bytes);
     let mut oracle = open(original_bytes);
     assert!(fast.can_edit, "fixture {fx_name} must open editable: {:?}", fast.diagnostics);
+    let original_xml = document_xml(original_bytes);
+    let original_fixed = fixed_parts(&original_xml);
+    let original_locked = fast.locked_source().unwrap();
 
     let mut fast_undo: Vec<FastStep> = Vec::new();
     let mut fast_redo: Vec<FastStep> = Vec::new();
@@ -515,6 +569,8 @@ fn run_random_sequence(
             assert_docs_identical(&fast, &oracle, &ctx);
             let exported = export_docx(&fast).unwrap();
             assert_untouched_parts_identical(original_bytes, &exported, &ctx);
+            assert_eq!(fast.locked_source().unwrap(), original_locked, "a locked part changed ({ctx})");
+            assert_eq!(fixed_parts(&document_xml(&exported)), original_fixed, "a drawing, note mark or content control changed ({ctx})");
             if let Some(s) = sentinel {
                 assert!(document_xml(&exported).contains(s), "untouched sentinel paragraph bytes mutated ({ctx})");
             }
@@ -583,7 +639,7 @@ fn differential_random_edit_sequences_match_full_rebuild_and_preserve_untouched_
     assert!(stats.undos > 200 && stats.redos > 150, "undos={} redos={}", stats.undos, stats.redos);
 }
 
-/// Permanent differential pass over every editable real-world Word fixture in
+/// Permanent differential pass over every real-world Word fixture in
 /// `tests/fixtures/word-fidelity/` and `markie-export/tests/goldens/`.
 #[test]
 fn differential_real_word_fidelity_and_export_corpus() {
@@ -612,16 +668,14 @@ fn differential_real_word_fidelity_and_export_corpus() {
     let sequences_per_file: usize = std::env::var("MARKIE_DIFF_SEQS").ok().and_then(|s| s.parse().ok()).unwrap_or(default_seqs);
     let steps_per_sequence = default_steps;
     let mut stats = DiffStats::default();
-    let mut editable_files = 0usize;
+    let mut locked_files = 0usize;
 
     for (fx_idx, path) in paths.iter().enumerate() {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("fixture.docx");
         let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let doc = open(&bytes);
-        if !doc.can_edit {
-            continue;
-        }
-        editable_files += 1;
+        assert!(doc.can_edit, "{name} opens read-only: {:?}", doc.diagnostics);
+        locked_files += usize::from(!doc.locked_source().unwrap().is_empty());
         for seq in 0..sequences_per_file {
             let seed = (fx_idx as u64 + 1) * 10_000 + seq as u64 + 1;
             run_random_sequence(name, &bytes, None, 0, seed, seq, steps_per_sequence, check_every, &mut stats);
@@ -629,9 +683,9 @@ fn differential_real_word_fidelity_and_export_corpus() {
     }
 
     eprintln!(
-        "real corpus summary: files={} editable={} sequences={} fast_text={} fast_range={} fast_format={} undos={} redos={}",
+        "real corpus summary: files={} with locked parts={} sequences={} fast_text={} fast_range={} fast_format={} undos={} redos={}",
         paths.len(),
-        editable_files,
+        locked_files,
         stats.sequences,
         stats.fast_text,
         stats.fast_range,
@@ -639,7 +693,7 @@ fn differential_real_word_fidelity_and_export_corpus() {
         stats.undos,
         stats.redos
     );
-    assert!(editable_files >= 25, "expected at least 25 editable corpus fixtures, got {editable_files}");
+    assert!(locked_files >= 15, "expected at least 15 fixtures with locked parts, got {locked_files}");
     assert!(stats.fast_range > 100, "expected many fast structural edits across real corpus, got {}", stats.fast_range);
     assert!(stats.fast_format > 30, "expected many fast format edits across real corpus, got {}", stats.fast_format);
 }

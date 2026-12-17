@@ -66,10 +66,10 @@ fn resolves_the_main_part_through_relationships() {
 }
 #[test]
 fn fails_closed_for_unsupported_markup_while_preserving_original_bytes() {
-    for markup in [r#"<w:p><w:r><w:t>A</w:t><w:drawing/></w:r></w:p>"#, r#"<w:p><w:r><w:t>A</w:t><w:unknown/></w:r></w:p>"#,
-        r#"<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>A</w:t></w:r></w:p>"#, r#"<w:p><w:ins w:id="1"><w:r><w:t>A</w:t></w:r></w:ins></w:p>"#,
-        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:t>A</w:t></w:r></w:p>"#, r#"<w:p><w:bookmarkStart w:id="1" w:name="x"/><w:r><w:t>A</w:t></w:r></w:p>"#,
-        r#"<w:tbl><w:tblGrid/><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#, r#"<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>A</w:t></w:r></w:p>"#,
+    // A problem of the whole body, or a file with nothing outside a locked part.
+    for markup in [r#"<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>A</w:t></w:r></w:p>"#, r#"<w:p><w:ins w:id="1"><w:r><w:t>A</w:t></w:r></w:ins></w:p>"#,
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:tbl><w:tblGrid/><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
         r#"<w:p w:unknown="true"><w:r><w:t>A</w:t></w:r></w:p>"#] {
         let bytes = fixture(|e| body(e, markup));
         let d = open(&bytes);
@@ -78,6 +78,24 @@ fn fails_closed_for_unsupported_markup_while_preserving_original_bytes() {
         assert!(replace_docx_text(&d, &edit("p0:r0", "no")).unwrap_err().message.contains("safely edited"));
         assert_eq!(export(&d), bytes);
     }
+}
+#[test]
+fn locks_only_the_unsupported_part_of_a_file() {
+    use LockedContent::*;
+    for (markup, locked) in [
+        (r#"<w:p><w:r><w:t>A</w:t><w:drawing/></w:r></w:p>"#, vec![Picture]),
+        (r#"<w:p><w:r><w:t>A</w:t><w:unknown/></w:r></w:p>"#, vec![Other]),
+        (r#"<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>A</w:t></w:r></w:p>"#, vec![HiddenText]),
+        (r#"<w:p w:unknown="true"><w:r><w:t>A</w:t></w:r></w:p>"#, vec![Other]),
+        (r#"<w:tbl><w:tblGrid/><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#, vec![Table]),
+    ] {
+        let d = open_with_lock(&fixture(|e| body(e, &format!("{markup}<w:p><w:r><w:t>Free</w:t></w:r></w:p>"))), "Free");
+        assert!(!d.paragraphs[0].runs[0].can_edit, "{markup}");
+        assert_eq!(d.locked, locked, "{markup}");
+    }
+    // A bookmark with no other end shows nothing, so nothing is said about it, and its paragraph's text can change.
+    let d = open_with_lock(&fixture(|e| body(e, r#"<w:p><w:bookmarkStart w:id="1" w:name="x"/><w:r><w:t>A</w:t></w:r></w:p>"#)), "A");
+    assert!(d.locked.is_empty());
 }
 #[test]
 fn keeps_a_multi_text_node_run_read_only_while_the_rest_stays_editable() {
@@ -100,8 +118,17 @@ fn preserves_an_unreferenced_external_hyperlink_relationship() {
     assert!(part(&output, "word/_rels/document.xml.rels").unwrap().contains(r#"Target="https://example.invalid/private" TargetMode="External""#));
 }
 #[test]
+fn keeps_the_link_to_an_external_picture() {
+    let bytes = fixture(|e| add_relationship(e, "image", "https://example.invalid/logo.png", r#" TargetMode="External""#));
+    let d = open(&bytes);
+    assert!(d.can_edit, "{:?}", d.diagnostics);
+    assert!(d.images.is_empty());
+    let output = export(&replace(&d, &d.paragraphs[0].runs[0].id, "Changed"));
+    assert_eq!(part(&output, "word/_rels/document.xml.rels"), part(&bytes, "word/_rels/document.xml.rels"));
+}
+#[test]
 fn keeps_external_loaded_targets_read_only() {
-    for kind in ["attachedTemplate", "image", "oleObject", "frame", "subDocument"] {
+    for kind in ["attachedTemplate", "oleObject", "frame", "subDocument"] {
         let bytes = fixture(|e| add_relationship(e, kind, "https://example.invalid/remote", r#" TargetMode="External""#));
         let d = open(&bytes);
         assert!(!d.can_edit, "{kind}");

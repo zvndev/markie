@@ -470,11 +470,11 @@ fn word_find_replaces_literal_matches_across_runs_in_one_undo_step() {
     assert_eq!(ranges.len(), 2);
     assert_eq!((ranges[0].anchor.offset, ranges[0].focus.offset), (3, 9));
     assert_eq!(editor.replace_found_text("native", "bad\ttext", None).unwrap_err(), "Find and replace cannot insert tabs or paragraph breaks.");
-    assert_eq!(editor.replace_found_text("native", "local", None).unwrap(), 2);
+    assert_eq!(editor.replace_found_text("native", "local", None).unwrap(), (2, 0));
     assert_eq!(texts(&reopen(&editor)), ["Hi local. hi Native.", "Hi local."]);
     editor.undo();
     assert_eq!(texts(editor.rich()), ["Hi native. hi Native.", "Hi native."]);
-    assert_eq!(editor.replace_found_text("native", "again", Some(1)).unwrap(), 1);
+    assert_eq!(editor.replace_found_text("native", "again", Some(1)).unwrap(), (1, 0));
     assert_eq!(texts(&reopen(&editor)), ["Hi native. hi Native.", "Hi again."]);
 }
 
@@ -893,7 +893,7 @@ fn undo_rule_5_structural_and_command_edits_are_standalone_steps() {
     assert!(editor.toggle_bold());
     assert_eq!(editor.undo_len(), 7);
     // Find and replace is its own step.
-    assert_eq!(editor.replace_found_text("pasted", "found", None).unwrap(), 1);
+    assert_eq!(editor.replace_found_text("pasted", "found", None).unwrap(), (1, 0));
     assert_eq!(editor.undo_len(), 8);
     // Table insert + delete are each a step of their own, restoring caret cleanly.
     caret(&mut editor, 1, 0);
@@ -1438,4 +1438,147 @@ fn undo_and_redo_mixed_in_place_deltas_and_structural_edits_in_one_group() {
     fwd.redo();
     assert_eq!(texts(fwd.rich()), ["Beta", "Gamma"]);
     assert_eq!(fwd.focus, fwd_start);
+}
+
+// ---- files with a part Markie only shows (ENG-9625) ----
+
+fn corpus(name: &str) -> WordEditor {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../markie-office/tests/fixtures/word-fidelity").join(name);
+    let editor = WordEditor::new(open_rich_document(Format::Docx, &std::fs::read(path).unwrap()).unwrap());
+    assert!(editor.can_mutate(), "{name}");
+    editor
+}
+
+fn put_caret(editor: &mut WordEditor, paragraph_id: &str, offset: usize) {
+    editor.set_caret(TextPosition { paragraph_id: paragraph_id.into(), offset }, false);
+}
+
+#[test]
+fn typing_enter_and_backspace_work_beside_a_footnote_mark() {
+    let mut editor = corpus("19-footnotes.docx");
+    let untouched = editor.export().unwrap();
+    let mark = editor.rich().notes[0].reference.clone().unwrap();
+    let id = mark.paragraph_id.clone();
+    let text = editor.paragraph(&id).unwrap().text.clone();
+
+    // After the mark: in the run after it, or in a run of its own at the end.
+    put_caret(&mut editor, &id, mark.offset);
+    type_chars(&mut editor, " New words");
+    assert_eq!(editor.paragraph(&id).unwrap().text, format!("{} New words{}", &text[..mark.offset], &text[mark.offset..]));
+    assert_eq!(editor.rich().notes[0].reference.as_ref().unwrap().offset, mark.offset, "the mark stays before them");
+    assert_eq!(editor.error, None);
+    let runs = editor.paragraph(&id).unwrap().runs.len();
+    type_chars(&mut editor, "more");
+    assert_eq!(editor.paragraph(&id).unwrap().runs.len(), runs, "the next keys go in the same run");
+
+    let paragraphs = editor.rich().paragraphs.len();
+    assert!(editor.split());
+    assert_eq!(editor.rich().paragraphs.len(), paragraphs + 1);
+    assert!(editor.backspace());
+    assert_eq!(editor.rich().paragraphs.len(), paragraphs);
+    assert_eq!(editor.error, None);
+    assert_eq!(reopen(&editor).text, editor.rich().text);
+    while editor.can_undo() {
+        editor.undo();
+    }
+    assert_eq!(editor.export().unwrap(), untouched);
+}
+
+#[test]
+fn the_caret_and_selections_keep_to_the_body_around_a_text_box() {
+    use crate::editor::Story;
+    let mut editor = corpus("20-text-box.docx");
+    let boxed: Vec<usize> = (0..editor.rich().paragraphs.len()).filter(|&i| matches!(editor.story(&editor.rich().paragraphs[i].id), Story::TextBox(_))).collect();
+    let (first, last) = (boxed[0], boxed[boxed.len() - 1]);
+    let before = editor.rich().paragraphs[first - 1].clone();
+    let after = editor.rich().paragraphs[last + 1].clone();
+    assert_eq!((editor.story(&before.id), editor.story(&after.id)), (Story::Body, Story::Body));
+
+    // Right at the end of the paragraph before, Left at the start of the one after.
+    put_caret(&mut editor, &before.id, before.text.len());
+    editor.move_horizontal(true, false);
+    assert_eq!((editor.focus.paragraph_id.as_str(), editor.focus.offset), (after.id.as_str(), 0));
+    editor.move_horizontal(false, false);
+    assert_eq!(editor.focus.paragraph_id, before.id);
+
+    // Select All copies the body without the box's words.
+    let words = editor.rich().paragraphs[first].text.clone();
+    assert!(!words.is_empty());
+    editor.select_all();
+    let copied = editor.copy_text().unwrap();
+    assert!(copied.contains(&before.text) && copied.contains(&after.text) && !copied.contains(&words), "{copied}");
+    assert_eq!(editor.selection_in(&editor.rich().paragraphs[first].id), None);
+
+    // Backspace joins the body's two paragraphs; the box goes with its own.
+    put_caret(&mut editor, &after.id, 0);
+    assert!(editor.backspace(), "{:?}", editor.error);
+    assert!(editor.rich().paragraphs.iter().any(|p| p.text == format!("{}{}", before.text, after.text)));
+    let saved = reopen(&editor);
+    assert!(saved.can_edit && saved.paragraphs.iter().any(|p| p.text == words));
+
+    // In the box itself: shown, not edited, and the person is told.
+    let id = editor.rich().paragraphs.iter().find(|p| p.text == words).unwrap().id.clone();
+    put_caret(&mut editor, &id, 0);
+    assert!(!editor.replace_selection("x"));
+    assert!(editor.error.as_deref().unwrap().starts_with("Markie can\u{2019}t edit this part of the file yet."), "{:?}", editor.error);
+    assert!(!editor.can_format_paragraph());
+}
+
+#[test]
+fn replace_all_and_formatting_change_what_they_can() {
+    let mut editor = corpus("20-text-box.docx");
+    let boxed = editor.rich().paragraphs.iter().find(|p| p.locked && !p.text.is_empty()).unwrap().text.clone();
+    assert_eq!(editor.find_text("e").len(), editor.rich().text.matches('e').count());
+    let inside: usize = editor.rich().paragraphs.iter().filter(|p| p.locked).map(|p| p.text.matches('e').count()).sum();
+    let all = editor.find_text("e").len();
+    assert!(inside > 0 && inside < all);
+    assert_eq!(editor.replace_found_text("e", "E", None).unwrap(), (all - inside, inside));
+    assert!(editor.rich().paragraphs.iter().any(|p| p.text == boxed));
+    let only = editor.replace_found_text(&boxed, "x", None).unwrap_err();
+    assert!(only.contains("can\u{2019}t edit this part"), "{only}");
+    editor.undo();
+    assert!(!editor.is_dirty());
+
+    // Bold over a sentence that ends in a footnote mark.
+    let mut editor = corpus("19-footnotes.docx");
+    let mark = editor.rich().notes[0].reference.clone().unwrap();
+    let id = mark.paragraph_id.clone();
+    let end = editor.paragraph(&id).unwrap().text.len();
+    let at = |offset| TextPosition { paragraph_id: id.clone(), offset };
+    editor.select(at(0), at(end));
+    assert!(editor.can_format_runs());
+    assert!(editor.toggle_bold(), "{:?}", editor.error);
+    assert!(editor.paragraph(&id).unwrap().runs.iter().filter(|r| r.can_edit).all(|r| r.style.bold == Some(true)));
+    assert_eq!(reopen(&editor).notes.len(), editor.rich().notes.len());
+}
+
+#[test]
+fn text_typed_next_to_a_link_goes_in_the_run_beside_it() {
+    let mut editor = word("Visit Markie");
+    select(&mut editor, (0, 6), (0, 12));
+    editor.set_link("https://example.com/");
+    caret(&mut editor, 0, 6);
+    type_chars(&mut editor, "our ");
+    assert_eq!(editor.rich().paragraphs[0].text, "Visit our Markie");
+    assert_eq!(editor.rich().paragraphs[0].runs.len(), 2);
+    // After it there is no run yet: the first key makes one.
+    caret(&mut editor, 0, 16);
+    type_chars(&mut editor, " now");
+    assert_eq!(editor.rich().paragraphs[0].text, "Visit our Markie now");
+    assert_eq!(editor.rich().paragraphs[0].runs.len(), 3);
+    assert_eq!(reopen(&editor).hyperlinks[0].text, "Markie");
+}
+
+#[test]
+fn the_note_names_what_stays_as_it_is() {
+    use crate::editor::locked_note;
+    let note = |name: &str| locked_note(corpus(name).rich());
+    assert_eq!(note("10-tables-basic.docx"), None);
+    assert_eq!(note("19-footnotes.docx").unwrap(), "Footnotes can\u{2019}t be edited in Markie yet and will be saved unchanged. You can edit everything else.");
+    assert!(note("34-footnotes-endnotes.docx").unwrap().starts_with("Footnotes and endnotes can\u{2019}t"));
+    assert!(note("27-cover-page.docx").unwrap().starts_with("The cover page and text boxes can\u{2019}t"));
+    let mut doc = corpus("21-table-of-contents.docx").rich().clone();
+    assert!(locked_note(&doc).unwrap().starts_with("The table of contents can\u{2019}t"));
+    doc.locked = vec![markie_office::model::LockedContent::TextBox, markie_office::model::LockedContent::Chart, markie_office::model::LockedContent::Equation];
+    assert!(locked_note(&doc).unwrap().starts_with("Text boxes, charts, and equations can\u{2019}t"));
 }

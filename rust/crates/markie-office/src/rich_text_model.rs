@@ -287,6 +287,7 @@ pub fn create_rich_snapshot(format: Format, inputs: &[ParagraphInput], options: 
             notes: vec![],
             metadata: options.metadata,
             diagnostics: options.diagnostics,
+            locked: vec![],
             can_edit,
             revision: options.revision,
             modified: options.modified,

@@ -59,10 +59,12 @@ fn valid_paragraph(p: &Paragraph) -> bool {
         })
 }
 
-/// `canPrintDocx`: the cheap capability gate.
+/// `canPrintDocx`: the cheap capability gate. A locked part (a text box, a
+/// footnote) has no place in the print template, so a file with one is not
+/// printed without it.
 pub fn can_print(doc: &RichDocument) -> bool {
     use markie_office::model::{Block, Format, Severity};
-    if !doc.can_edit || !doc.revisions.is_empty() || doc.diagnostics.iter().any(|d| d.severity == Severity::Warning) {
+    if !doc.can_edit || !doc.locked.is_empty() || !doc.revisions.is_empty() || doc.diagnostics.iter().any(|d| d.severity == Severity::Warning) {
         return false;
     }
     if doc.format != Format::Docx && (!doc.images.is_empty() || !doc.tables.is_empty() || !doc.hyperlinks.is_empty() || !doc.page_breaks.is_empty()) {

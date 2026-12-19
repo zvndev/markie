@@ -104,6 +104,33 @@ jobs:
           node-version: 22
       - run: node --test mcp/lib.test.mjs
 
+  # The Mac app's MCP adapter runs on the user's own Node, so prove it there:
+  # the last Node it refuses (with a plain reason, not a crash), its floor, the
+  # last Node without registerHooks, and current Node. A real call through a
+  # stand-in bridge shows the adapter's edits took effect.
+  mcp-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - node: "20.5.1"
+            expect: --expect-refusal
+          - node: "20.6.0"
+          - node: "22.14.0"
+          - node: "24"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # stage-mcp.sh reads Electron's server at the pinned main commit.
+          fetch-depth: 0
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: rust/scripts/stage-mcp.sh "$RUNNER_TEMP/Resources"
+      - run: node rust/scripts/mcp/smoke.mjs "$RUNNER_TEMP/Resources" ${{ matrix.expect }}
+
   # Every file carrying the release version must agree. Catches the drift that
   # left the MCP handshake and plugin manifest advertising a stale version.
   version-consistency:

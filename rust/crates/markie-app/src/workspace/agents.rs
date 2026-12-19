@@ -1026,9 +1026,9 @@ impl AgentsPanel {
                     .line_height(relative(1.625))
                     .text_color(cx.theme().muted_foreground)
                     .child(if self.available {
-                        "Needs node 22.15 or newer on your PATH, and Markie RS open. After adding it, ask your agent to “list my Markie skills” or “search my documents for X.”"
+                        "Needs Node 20.6 or newer on your PATH, and Markie RS open. After adding it, ask your agent to “list my Markie skills” or “search my documents for X.”"
                     } else {
-                        "Needs node 22.15 or newer on your PATH, and Markie RS open. This Markie RS window could not start its local agent connection, so agents cannot reach it until Markie RS is opened again."
+                        "Needs Node 20.6 or newer on your PATH, and Markie RS open. This Markie RS window could not start its local agent connection, so agents cannot reach it until Markie RS is opened again."
                     }),
             )
             .children(self.error.as_ref().map(|error| red(error.clone())))

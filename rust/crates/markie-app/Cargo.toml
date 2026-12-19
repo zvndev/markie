@@ -36,7 +36,6 @@ anyhow.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 pulldown-cmark.workspace = true
-trash = "5"
 futures = "0.3"
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -76,6 +75,10 @@ tempfile.workspace = true
 # Headless GPUI windows for tests that dispatch actions (logs.rs): the
 # same GPUI the `scene` feature turns test-support on for.
 gpui-scene = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["test-support"] }
+
+# The iPad spike (docs/rust-port/IPAD-SPIKE.md): GPUI's UIKit platform.
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui-ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -325,7 +325,7 @@ impl SkillsPanel {
             let result = cx
                 .background_spawn(async move {
                     let target = skills::trash_target(&folder, &roots).map_err(str::to_owned)?;
-                    trash::delete(target).map_err(|_| "Couldn't move that skill to the Trash.".to_string())
+                    markie_core::trash::delete(target).map_err(|_| "Couldn't move that skill to the Trash.".to_string())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

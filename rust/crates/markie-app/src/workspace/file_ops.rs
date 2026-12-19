@@ -520,7 +520,7 @@ impl Workspace {
     }
 
     fn trash(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        match trash::delete(path) {
+        match markie_core::trash::delete(path) {
             Ok(()) => {
                 self.disk.forget(path);
                 self.doc = None;
@@ -574,7 +574,7 @@ impl Workspace {
         }
         // A rename within one volume; across volumes, copy then trash, so
         // the original is recoverable if anything goes wrong.
-        let moved = std::fs::rename(from, to).or_else(|_| std::fs::copy(from, to).and_then(|_| trash::delete(from).map_err(std::io::Error::other)));
+        let moved = std::fs::rename(from, to).or_else(|_| std::fs::copy(from, to).and_then(|_| markie_core::trash::delete(from).map_err(std::io::Error::other)));
         match moved {
             Ok(()) => {
                 self.file_grants.move_document(from, to);

@@ -224,6 +224,19 @@ fn set_menus(cx: &mut App) {
 }
 
 
+/// GPUI's application for this platform. gpui-kit only builds it for the
+/// desktop; on iOS the app brings GPUI's UIKit platform itself
+/// (docs/rust-port/IPAD-SPIKE.md).
+#[cfg(not(target_os = "ios"))]
+fn platform_application() -> Application {
+    gpui_kit::application()
+}
+
+#[cfg(target_os = "ios")]
+fn platform_application() -> Application {
+    Application::with_platform(gpui_ios::current_platform(false))
+}
+
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(doc_worker::ARG)) {
         std::process::exit(if doc_worker::serve() { 0 } else { 1 });
@@ -271,7 +284,7 @@ fn main() {
     let in_scene = scene.is_some();
     #[cfg(not(feature = "scene"))]
     let in_scene = false;
-    let app = gpui_kit::application().with_assets(icons::MarkieAssets);
+    let app = platform_application().with_assets(icons::MarkieAssets);
     let instance_tx = open_tx.clone();
     app.on_open_urls(move |urls| {
         let _ = open_tx.unbounded_send(urls);

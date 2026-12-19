@@ -1,0 +1,31 @@
+# iPad spike (docs/rust-port/IPAD-SPIKE.md): an XCUITest runner that drives
+# the installed Markie RS simulator app by bundle ID. Generate with
+# `xcodegen generate`; run with ../../scripts/ios-uitest.sh.
+name: MarkieSpikeUITests
+options:
+  bundleIdPrefix: com.zvn.markie.spike
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  SpikeHost:
+    type: application
+    platform: iOS
+    sources: [Host]
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      TARGETED_DEVICE_FAMILY: "2"
+      CODE_SIGN_IDENTITY: "-"
+      CODE_SIGN_STYLE: Manual
+  SpikeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: SpikeHost
+    settings:
+      TEST_TARGET_NAME: SpikeHost
+      GENERATE_INFOPLIST_FILE: YES
+      TARGETED_DEVICE_FAMILY: "2"
+      CODE_SIGN_IDENTITY: "-"
+      CODE_SIGN_STYLE: Manual

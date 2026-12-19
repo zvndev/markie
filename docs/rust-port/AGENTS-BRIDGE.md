@@ -5,7 +5,7 @@ Scope: PARITY.md sections 15 and 16. Reference: Electron Markie 0.9.7 and its so
 ## Connect a local MCP client
 
 1. Build the local macOS bundle with `rust/scripts/bundle-mac.sh` and open **Markie RS**.
-2. In its activity rail, open **Connect an agent (MCP)** and copy the setup for your client. It points to the RS bootstrap, not the Electron app. Node 22.15 or newer must be on the client's PATH.
+2. In its activity rail, open **Connect an agent (MCP)** and copy the setup for your client. It points to the RS bootstrap, not the Electron app. Node 20.6 or newer must be on the client's PATH. On an older Node the server stops with that reason instead of starting. `rust/scripts/mcp/smoke.mjs` proves this on several Node versions, in CI and before every release.
 3. Apply the setup yourself if you want the connection. Keep Markie RS running. A stopped RS instance is never replaced by Electron, and this setup does not auto-launch RS.
 
 Example for Claude Code, using the absolute path of a bundle you built:

@@ -173,6 +173,9 @@ verify_shape() {
   reported="$("$APP/Contents/MacOS/$APP_NAME" --version)"
   [[ "$reported" == "$expected" ]] || die "the binary reports '$reported', expected '$expected' (rebuild from this commit)"
   [[ "$(cat "$APP/Contents/Resources/app-identity.json")" == "{\"appName\":\"$APP_NAME\",\"profileName\":\"Markie Nightly\"}" ]] || die "app-identity.json does not name $APP_NAME and its profile"
+  # Agents run the MCP on their own Node. It must start, and reach the app, on
+  # this Mac's Node and on one without registerHooks (before 22.15).
+  node "$RUST_DIR/scripts/mcp/smoke.mjs" "$APP/Contents/Resources" --with-old-node || die "the bundled MCP does not start on every Node it supports (scripts/mcp/smoke.mjs)"
   [[ -z "$(find "$APP" -type l)" ]] || die "the bundle holds a symlink"
   say "shape ok: $expected"
 }

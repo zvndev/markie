@@ -185,6 +185,9 @@ verify_shape() {
   cmp -s "$res/markie-rs-mcp.mjs" "$RUST_DIR/crates/markie-agent/mcp/markie-rs-mcp.mjs" || die "the MCP adapter is not this commit's"
   [[ "$(cat "$res/mcp-server/COMMIT")" == "$(tr -d '[:space:]' < "$RUST_DIR/scripts/mcp/PIN")" ]] || die "the MCP server is not from the pinned commit"
   [[ -f "$res/mcp-server/markie-mcp.mjs" ]] || die "the MCP server is missing"
+  # Agents run the MCP on their own Node. It must start, and reach the app, on
+  # this Mac's Node and on one without registerHooks (before 22.15).
+  node "$RUST_DIR/scripts/mcp/smoke.mjs" "$APP/Contents/Resources" --with-old-node || die "the bundled MCP does not start on every Node it supports (scripts/mcp/smoke.mjs)"
   [[ -z "$(find "$APP" -type l)" ]] || die "the bundle holds a symlink"
   say "shape ok: $expected"
 }

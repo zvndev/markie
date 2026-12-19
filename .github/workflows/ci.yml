@@ -110,6 +110,20 @@ jobs:
           node-version: 22
       - run: node --test mcp/lib.test.mjs
 
+  # The plugin's MCP server runs on the user's own Node, not ours. The same
+  # tests on Node 20 stop an API from a newer Node shipping unnoticed: the Mac
+  # app's MCP adapter once needed Node 22.15 without saying so, and agents on
+  # older Node lost Markie with only "Connection closed" to go on.
+  mcp-node-20:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 20
+      - run: node --test mcp/lib.test.mjs
+
   # Every file carrying the release version must agree. Catches the drift that
   # left the MCP handshake and plugin manifest advertising a stale version.
   version-consistency:

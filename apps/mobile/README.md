@@ -348,13 +348,17 @@ What a grant is:
 
 How a save stays safe:
 
-- Only text is saved in place, in the encoding (UTF-8 with or without a mark, UTF-16) and line
-  endings the file came in. A file that is not valid text is refused, never repaired. Word, RTF,
-  OpenDocument and HTML open as a converted copy and are never written back over the original.
+- Text is saved in its original encoding (UTF-8 with or without a mark, UTF-16) and line
+  endings. A file that is not valid text is refused, never repaired.
+- DOCX, RTF and ODT originals open in the shared Word editor. Saving requires a writable grant
+  and a supported document. Markie reopens the exported bytes before writing. Import Markdown
+  copy (Word) or Import text copy (RTF/ODT) leaves the original untouched. Readable conversions
+  of unsupported files and HTML are also copies, never written back over the original.
 - Every save carries the SHA-256 of the bytes it started from. The native side reads the file again
   inside the write and compares. If another app or iCloud changed it, nothing is written and the
-  sheet asks: Keep both (a second file beside it, in a folder), Keep mine, or Take the file's
-  version. Nothing is merged.
+  text editor asks: Keep both (a second file beside it, in a folder), Keep mine, or Take the file's
+  version. For Office originals, Save a copy exports the edited file instead of forcing an
+  overwrite. This also works when Cloud refuses a newer-version conflict. Nothing is merged.
 - iOS: every read and write goes through `NSFileCoordinator`. The new bytes are written whole to a
   scratch file and swapped in with `replaceItemAt`, so the original is never cut short or half
   written. What is on disk is read back and compared before the save counts.
@@ -387,7 +391,7 @@ your phone" on the New document screen does the same through the system file pic
   and opens a `file://` URL; Android sends a read-only `content://` URI. The page reads either
   through `Capacitor.convertFileSrc` (`src/lib/incoming-file.ts`). Copies older than a day are
   removed at launch (`AppDelegate.swift`).
-- Text arrives as it is. Word becomes Markdown; RTF, ODT and HTML become plain text with the desktop's
+- For copies, text arrives as it is. Word becomes Markdown; RTF, ODT and HTML become plain text with the desktop's
   importers. The original file is never changed.
 - A copy shows first, with Save (to Markie Cloud) and Edit. Signed out, a copy opens to read at once
   and waits in memory to be saved after sign-in.

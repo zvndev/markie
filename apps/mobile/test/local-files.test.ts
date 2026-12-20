@@ -8,6 +8,7 @@ import { createElement, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDocx, exportDocx } from "@/lib/office/docx";
+import { createRichDocument, exportRichDocument, openRichDocument, replaceRichText } from "@/lib/office/rich-document";
 import {
   base64ToBytes, besideName, bytesToBase64, createLocalFiles, encodeLocalText, isOpenableName, LocalFileError,
   type LocalEntry, type LocalFilesPlugin, type LocalGrant,
@@ -19,6 +20,44 @@ import { sha256Bytes } from "../src/lib/sha256";
 vi.mock("@/components/rich-view", () => ({ RichView: () => null }));
 vi.mock("@/components/text-collab-editor", () => ({ TextCollabEditor: () => null }));
 vi.mock("../src/components/darkmown-view", () => ({ DarkmownView: () => null }));
+const phone = vi.hoisted(() => ({
+  events: new Map<string, (event: { url: string }) => void>(),
+  plugin: {},
+  unauthorized: () => {},
+  openCloud: vi.fn<(platform: () => unknown) => void>(),
+}));
+vi.mock("@capacitor/app", () => ({ App: {
+  getLaunchUrl: async () => undefined,
+  addListener: async (event: string, listener: (event: { url: string }) => void) => {
+    phone.events.set(event, listener);
+    return { remove: () => phone.events.delete(event) };
+  },
+} }));
+vi.mock("../src/lib/local-files", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/lib/local-files")>(), NativeLocalFiles: phone.plugin,
+}));
+vi.mock("../src/screens/sign-in", () => ({ SignInScreen: () => "Signed out" }));
+vi.mock("../src/screens/recent", () => ({
+  clearRecentCache: () => {},
+  RecentScreen: ({ api, onOpen, onUnauthorized }: { api: { platform: () => unknown }; onOpen: (doc: object) => void; onUnauthorized: () => void }) => {
+    phone.unauthorized = onUnauthorized;
+    phone.openCloud.mockImplementation((platform) => {
+      api.platform = platform;
+      onOpen({ store: "platform", name: "Report.rtf", id: "report" });
+    });
+    return "Recent";
+  },
+}));
+vi.mock("@/components/documents/word-document-editor", () => ({
+  WordDocumentEditor: ({ document, readOnly, onChange }: {
+    document: Awaited<ReturnType<typeof openRichDocument>>;
+    readOnly: boolean;
+    onChange: (next: typeof document) => void;
+  }) => createElement("button", {
+    disabled: readOnly,
+    onClick: () => onChange(replaceRichText(document, [{ runId: document.paragraphs[0].runs[0].id, text: "Edited" }])),
+  }, document.text.trim()),
+}));
 
 const utf8 = (text: string) => new TextEncoder().encode(text);
 const hex = (bytes: Uint8Array) => Array.from(sha256Bytes(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -54,7 +93,7 @@ function fakeDevice() {
   const plugin: LocalFilesPlugin = {
     async pickDocument() { return nextPick ? { grant: grant("file", nextPick) } : {}; },
     async pickFolder() { return nextPick ? { grant: grant("folder", nextPick) } : {}; },
-    async grants() { return { grants: [...grants.values()].map(({ path: _path, ...rest }) => ({ ...rest, reachable: !revoked.has(rest.id) })) }; },
+    async grants() { return { grants: [...grants.values()].map(({ id, kind, name, persisted, usedAt }) => ({ id, kind, name, persisted, usedAt, reachable: !revoked.has(id) })) }; },
     async forget({ grantId }) { grants.delete(grantId); },
     async list({ grantId, entry }) {
       const folder = pathOf(grantId, entry);
@@ -107,6 +146,72 @@ function fakeDevice() {
     text: (path: string) => new TextDecoder().decode(disk.get(path)),
   };
 }
+
+describe("Office originals on this phone", () => {
+  it("never writes a different DOCX over a granted original", async () => {
+    const device = fakeDevice();
+    const open = async (name: string) => {
+      const path = "/notes/" + name;
+      device.disk.set(path, await exportDocx(await createDocx(name)));
+      const doc = await device.files.openOriginal({ grantId: device.grant("file", path).id, entry: null });
+      if (!("office" in doc)) throw new Error("Expected an original");
+      return doc;
+    };
+    const first = await open("A.docx");
+    const other = await open("B.docx");
+    await expect(device.files.saveOffice(first, other.office)).rejects.toMatchObject({ code: "read-only" });
+    expect(device.calls.write).toBe(0);
+    expect(device.disk.get("/notes/A.docx")).toEqual(first.bytes);
+  });
+
+  it.each(["docx", "rtf", "odt"] as const)("saves %s in place twice, then refuses an external change", async (format) => {
+    const device = fakeDevice();
+    const name = "Report." + format;
+    const path = "/notes/" + name;
+    const original = await exportRichDocument(await createRichDocument(format, "Before"));
+    device.disk.set(path, original);
+    const ref = { grantId: device.grant("folder", "/notes").id, entry: name, parent: null };
+    const doc = await device.files.openOriginal(ref);
+    if (!("office" in doc)) throw new Error("Expected an original");
+    expect(doc.bytes).toEqual(original);
+    const edit = (source: typeof doc.office, text: string) => replaceRichText(source, [{ runId: source.paragraphs[0].runs[0].id, text }]);
+    const first = await device.files.saveOffice(doc, edit(doc.office, "After"));
+    const second = await device.files.saveOffice(first, edit(first.office, "Again"));
+    expect((await openRichDocument(format, device.disk.get(path)!)).text).toContain("Again");
+    expect(second.hash).toBe(hex(device.disk.get(path)!));
+    device.disk.set(path, original);
+    await expect(device.files.saveOffice(second, edit(second.office, "Rejected"))).rejects.toMatchObject({ code: "changed" });
+    expect(device.disk.get(path)).toBe(original);
+  });
+
+  it("refuses read-only grants, unsupported content and mismatched formats before writing", async () => {
+    const device = fakeDevice();
+    const path = "/phone/Test.rtf";
+    const ref = { grantId: device.grant("file", path).id, entry: null };
+    device.disk.set(path, utf8(String.raw`{\rtf1\ansi Plain\par}`));
+    const read = device.plugin.read;
+    device.plugin.read = async (options) => ({ ...await read(options), writable: false });
+    const locked = await device.files.openOriginal(ref);
+    if (!("office" in locked)) throw new Error("Expected an original");
+    await expect(device.files.saveOffice(locked, locked.office)).rejects.toMatchObject({ code: "read-only" });
+    device.plugin.read = read;
+    const writable = await device.files.openOriginal(ref);
+    if (!("office" in writable)) throw new Error("Expected an original");
+    await expect(device.files.saveOffice(writable, await createDocx("Wrong format"))).rejects.toMatchObject({ code: "read-only" });
+    device.disk.set(path, utf8(String.raw`{\rtf1\ansi Before\par \trowd\cellx2000 A\cell\row \pard After\par}`));
+    const table = await device.files.openOriginal(ref);
+    expect(table).toMatchObject({ hash: null, office: { canEdit: false } });
+    expect(device.calls.write).toBe(0);
+  });
+
+  it.each(["docx", "odt", "doc"])("never offers an invalid %s as writable text", async (extension) => {
+    const device = fakeDevice();
+    const path = "/phone/Broken." + extension;
+    device.disk.set(path, utf8("not an Office document"));
+    await expect(device.files.openOriginal({ grantId: device.grant("file", path).id, entry: null })).rejects.toMatchObject({ code: "not-text" });
+    expect(device.calls.write).toBe(0);
+  });
+});
 
 describe("opening one file and saving it in place", () => {
   it("writes the edited text back to the same file, and a second save starts from the first", async () => {
@@ -377,6 +482,138 @@ function type(box: HTMLTextAreaElement, value: string) {
   act(() => { setter.call(box, value); box.dispatchEvent(new Event("input", { bubbles: true })); });
 }
 const button = (host: ParentNode, label: string) => [...host.querySelectorAll("button")].find((item) => item.textContent?.trim() === label) as HTMLButtonElement | undefined;
+
+describe("Office reader and conflict recovery", () => {
+  const props = {
+    id: "report", backLabel: "Back", tone: "light" as const, me: { email: "", name: "" },
+    onBack: vi.fn(), onUnauthorized: vi.fn(), onChanged: vi.fn(),
+  };
+  const click = async (host: HTMLElement, label: string) => {
+    for (let i = 0; i < 80 && !button(host, label); i++) await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    await act(async () => { button(host, label)!.click(); });
+    await settle();
+  };
+
+  it.each([false, true])("keeps a local edit through incoming files, delayed opens and links (signed in: %s)", async (signedIn) => {
+    const { MarkieMobileApp } = await import("../src/app");
+    const { createSessionStore, memoryKeyValue } = await import("../src/lib/session");
+    const secure = memoryKeyValue();
+    if (signedIn) await createSessionStore(secure).save({
+      origin: "https://api.markiedocs.com", token: "test-session-only", email: "test@example.com", userId: "test", name: "Test",
+    });
+    const device = fakeDevice();
+    const first = "/in-place/First.rtf";
+    device.disk.set(first, await exportRichDocument(await createRichDocument("rtf", "Before")));
+    device.disk.set("/in-place/Later.rtf", await exportRichDocument(await createRichDocument("rtf", "Other")));
+    let resume!: () => void;
+    const wait = new Promise<void>((resolve) => { resume = resolve; });
+    Object.assign(phone.plugin, device.plugin, {
+      adopt: async (options: { url: string }) => {
+        if (options.url.endsWith("Later.rtf")) await wait;
+        return device.plugin.adopt(options);
+      },
+    });
+    const host = await mount(createElement(MarkieMobileApp, { secure, native: true, transport: vi.fn() as never }));
+    const open = (url: string) => act(async () => { phone.events.get("appUrlOpen")!({ url }); });
+    await open("file://" + first);
+    for (let i = 0; i < 80 && !button(host, "Before"); i++) await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    await open("file:///in-place/Later.rtf");
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Edit"]')!.click());
+    await click(host, "Before");
+    await act(async () => { resume(); });
+    await open("file:///in-place/Later.rtf");
+    await open("markie-mobile://s/other");
+    expect(button(host, "Edited")).toBeDefined();
+    if (signedIn) {
+      act(() => phone.unauthorized());
+      expect(host.textContent).toContain("You can still save locally");
+    }
+    await click(host, "Save");
+    expect((await openRichDocument("rtf", device.disk.get(first)!)).text).toContain("Edited");
+    expect(device.calls.write).toBe(1);
+    if (signedIn) expect(host.textContent).toContain("Signed out");
+  });
+
+  it("opens the original without an account, saves and imports only on request", async () => {
+    const { OfficeScreen } = await import("../src/screens/office");
+    const device = fakeDevice();
+    const path = "/phone/Report.rtf";
+    device.disk.set(path, await exportRichDocument(await createRichDocument("rtf", "Before")));
+    const local = await device.files.openOriginal({ grantId: device.grant("file", path).id, entry: null });
+    if (!("office" in local)) throw new Error("Expected an original");
+    const platform = vi.fn();
+    const onImport = vi.fn();
+    const host = await mount(createElement(OfficeScreen, { ...props, api: { platform } as never, files: device.files, local, onImport }));
+    for (let i = 0; i < 80 && !button(host, "Before"); i++) await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Edit"]')!.click());
+    await click(host, "Before");
+    await click(host, "Save");
+    expect((await openRichDocument("rtf", device.disk.get(path)!)).text).toContain("Edited");
+    expect(onImport).not.toHaveBeenCalled();
+    await click(host, "Import text copy");
+    expect(onImport).toHaveBeenCalledWith(expect.objectContaining({ name: "Report.txt", content: expect.stringContaining("Edited") }));
+    expect(platform).not.toHaveBeenCalled();
+    expect(device.calls.write).toBe(1);
+  });
+
+  it("keeps a 401 draft for local export and signs out after confirmed discard", async () => {
+    const { MarkieMobileApp } = await import("../src/app");
+    const { createSessionStore, memoryKeyValue } = await import("../src/lib/session");
+    const { exportDevice } = await import("../src/lib/native");
+    const download = vi.spyOn(exportDevice, "download").mockImplementation(() => {});
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const secure = memoryKeyValue();
+    const store = createSessionStore(secure);
+    await store.save({ origin: "https://api.markiedocs.com", token: "test-session-only", email: "test@example.com", userId: "test", name: "Test" });
+    const host = await mount(createElement(MarkieMobileApp, { secure, native: true, transport: vi.fn() as never }));
+    const bytes = await exportRichDocument(await createRichDocument("rtf", "Before"));
+    const upload = vi.fn().mockRejectedValue({ status: 401 });
+    await act(async () => phone.openCloud(() => ({
+      call: async () => ({ document: {} }),
+      decode: async () => ({ snapshot: { id: "report", name: "Report.rtf", role: "editor", version: 5 }, bytes }),
+      upload,
+    })));
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Edit"]')!.click());
+    await click(host, "Before");
+    await click(host, "Save");
+    expect(button(host, "Save")!.disabled).toBe(true);
+    await click(host, "Cancel");
+    await click(host, "Save a copy");
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect((await openRichDocument("rtf", download.mock.calls[0][1] as Uint8Array)).text).toContain("Edited");
+    await click(host, "Cancel");
+    expect(host.textContent).toContain("Signed out");
+    expect(await store.load()).toBeNull();
+    confirm.mockRestore();
+    download.mockRestore();
+  });
+
+  it.each(["conflict", "wrong id", "stale version"])("exports the edited version after a %s without retrying or dismissing the draft", async (failure) => {
+    const { OfficeScreen } = await import("../src/screens/office");
+    const { exportDevice } = await import("../src/lib/native");
+    const download = vi.spyOn(exportDevice, "download").mockImplementation(() => {});
+    const bytes = await exportRichDocument(await createRichDocument("rtf", "Before"));
+    const upload = failure === "conflict" ? vi.fn().mockRejectedValue({ status: 409 }) : vi.fn().mockResolvedValue({
+      id: failure === "wrong id" ? "other" : "report", name: "Report.rtf", version: failure === "stale version" ? 5 : 6,
+    });
+    const api = { platform: () => ({
+      call: async () => ({ document: {} }),
+      decode: async () => ({ snapshot: { id: "report", name: "Report.rtf", role: "editor", version: 5 }, bytes }),
+      upload,
+    }) };
+    const host = await mount(createElement(OfficeScreen, { ...props, api: api as never, startEditing: true }));
+    await settle();
+    await click(host, "Before");
+    await click(host, "Save");
+    await click(host, "Save a copy");
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(upload.mock.calls[0][1]).toEqual({ id: "report", version: 5 });
+    expect(download.mock.calls[0][0]).toBe("Report (my version).rtf");
+    expect((await openRichDocument("rtf", download.mock.calls[0][1] as Uint8Array)).text).toContain("Edited");
+    expect(button(host, "Edited")).toBeDefined();
+    download.mockRestore();
+  });
+});
 
 /** The editor on a text file from the pretend device, with a client that fails the test if anything calls it. */
 async function openEditor(device: ReturnType<typeof fakeDevice>, ref: { grantId: string; entry: string | null; parent?: string | null }) {

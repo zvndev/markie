@@ -13,7 +13,7 @@ import { haptics } from "../lib/native";
 import { ApiError, type ApiClient } from "../lib/api";
 import { Screen } from "../components/screen";
 import { ChevronRight, FolderIcon, InboxIcon } from "../components/icons";
-import { LocalFileError, type LocalDocument, type LocalFiles } from "../lib/local-files";
+import { LocalFileError, type LocalOriginal, type LocalFiles } from "../lib/local-files";
 
 // What the Files picker offers: the text kinds, and the documents Markie turns into text.
 const OPENABLE = ".md,.markdown,.mdx,.wd,.txt,.text,.log,.csv,.tsv,.json,.yaml,.yml,.xml,.toml,.ini,.docx,.rtf,.odt,.html,.htm,text/*";
@@ -24,7 +24,7 @@ export function NewDocChooser({ onChoose, onClose, onOpenFile, local }: {
   onClose: () => void;
   onOpenFile: (file: IncomingFile) => void;
   /** On a device: the file is opened where it is and saved back there, not copied. */
-  local?: { files: LocalFiles; onOpened: (doc: LocalDocument) => void; onBrowse: () => void };
+  local?: { files: LocalFiles; onOpened: (doc: LocalOriginal) => void; onBrowse: () => void };
 }) {
   const picker = useRef<HTMLInputElement>(null);
   const [opening, setOpening] = useState(false);
@@ -53,8 +53,8 @@ export function NewDocChooser({ onChoose, onClose, onOpenFile, local }: {
       const grant = await local.files.pickDocument();
       if (!grant) { setOpening(false); return; }
       try {
-        const doc = await local.files.open({ grantId: grant.id, entry: null });
-        if (doc.readOnly === "converted") await local.files.forget(grant.id).catch(() => undefined);
+        const doc = await local.files.openOriginal({ grantId: grant.id, entry: null });
+        if (!("office" in doc) && doc.readOnly === "converted") await local.files.forget(grant.id).catch(() => undefined);
         local.onOpened(doc);
       } catch (error) {
         if (error instanceof LocalFileError && error.code === "not-text") await local.files.forget(grant.id).catch(() => undefined);

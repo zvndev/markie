@@ -131,6 +131,9 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
   const [guestStack, setGuestStack] = useState<LocalRoute[]>([]);
   const guestStackRef = useRef(guestStack);
   guestStackRef.current = guestStack;
+  const backGuard = useRef<(() => void) | null>(null);
+  const [expiredEditor, setExpiredEditor] = useState<string | null>(null);
+  const incomingRun = useRef(0);
 
   // Theme: the desktop's Markie tokens, light or dark, and the status bar to match.
   useEffect(() => {
@@ -146,6 +149,11 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
   }, []);
 
   const showToast = useCallback((message: string) => setToast(message), []);
+  const canOpenIncoming = useCallback(() => {
+    if (!backGuard.current) return true;
+    showToast("Finish editing, then open the file or link again.");
+    return false;
+  }, [showToast]);
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(null), 4200);
@@ -250,20 +258,24 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
     setSignedOutRoute(null);
     setGuestStack((stack) => (fromOutside || stack.length === 0 ? [LOCAL_HOME, route] : [...stack, route]));
   }, []);
-  const receiveFile = useCallback(async (url: string) => {
+  const receiveFile = useCallback(async (url: string, run: number) => {
+    const current = () => run === incomingRun.current && canOpenIncoming();
     try {
       // A file the other app lets Markie change opens where it is and saves
       // back there, account or not. Anything else is a copy, as before.
       const adopted = localFiles ? await localFiles.adopt(url) : { grant: null, name: null };
+      if (!current()) return;
       let file: IncomingFile;
       if (adopted.grant && localFiles) {
-        const doc = await localFiles.open({ grantId: adopted.grant.id, entry: null });
-        if (doc.shape) { pushLocal({ key: nextKey("local-doc"), kind: "local-doc", doc }, { fromOutside: true }); return; }
+        const doc = await localFiles.openOriginal({ grantId: adopted.grant.id, entry: null });
+        if (!current()) return;
+        if ("office" in doc || doc.shape) { pushLocal({ key: nextKey("local-doc"), kind: "local-doc", doc }, { fromOutside: true }); return; }
         // A converted or read-only file has nothing to save back to.
         void localFiles.forget(adopted.grant.id).catch(() => undefined);
         file = { name: doc.cloudName, format: doc.format, content: doc.content, convertedFrom: doc.convertedFrom };
       } else {
         file = await readIncomingFile(url, fetchFileBytes, adopted.name);
+        if (!current()) return;
       }
       if (sessionRef.current) { openFile(file); return; }
       // Signed out: it opens to read now, and waits in memory (never on
@@ -272,9 +284,9 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
       setSignInNotice(`Sign in to save "${file.name}" to Markie Cloud.`);
       pushLocal({ key: nextKey("local-copy"), kind: "local-copy", file }, { fromOutside: true });
     } catch (error) {
-      showToast(error instanceof IncomingFileError || error instanceof LocalFileError ? error.message : "Markie couldn't open that file.");
+      if (current()) showToast(error instanceof IncomingFileError || error instanceof LocalFileError ? error.message : "Markie couldn't open that file.");
     }
-  }, [localFiles, openFile, pushLocal, showToast]);
+  }, [localFiles, openFile, pushLocal, showToast, canOpenIncoming]);
 
   // A markie-mobile://auth link that came in, until it is dealt with below.
   const [authReturn, setAuthReturn] = useState<string | null>(null);
@@ -282,11 +294,13 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
   // Links from outside: universal links, app links and markie-mobile://.
   const lastUrl = useRef<{ url: string; at: number } | null>(null);
   const handleIncomingUrl = useCallback((url: string) => {
+    if (!canOpenIncoming()) return;
     const now = Date.now();
     // A cold start can report the same URL as both the launch URL and an open event.
     if (lastUrl.current && lastUrl.current.url === url && now - lastUrl.current.at < 3000) return;
     lastUrl.current = { url, at: now };
-    if (isIncomingFileUrl(url)) { void receiveFile(url); return; }
+    const run = ++incomingRun.current;
+    if (isIncomingFileUrl(url)) { void receiveFile(url, run); return; }
     // The way back from Google or Apple. Finished further down, by signedIn.
     if (isAuthReturnLink(url)) { setAuthReturn(url); return; }
     const target = parseMarkieLink(url, sessionRef.current?.origin ?? null);
@@ -302,7 +316,7 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
     }
     if (!sessionRef.current) { openSignedOut(target); return; }
     openTarget(target, { replaceStack: true });
-  }, [openSignedOut, openTarget, receiveFile, showToast]);
+  }, [openSignedOut, openTarget, receiveFile, showToast, canOpenIncoming]);
 
   // A tapped push notification carries a Markie link. This is the one place
   // it enters the app, and it takes the same road as a link from outside, so
@@ -340,8 +354,6 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
   }, [native, sessionKnown, handleIncomingUrl]);
 
   const pop = useCallback(() => setRoutes((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack)), []);
-  // The editor answers Android's back button itself, so unsaved text is asked about first.
-  const backGuard = useRef<(() => void) | null>(null);
 
   /** After a save: every open copy of that document reads it again, and so does the list. */
   const reloadDoc = useCallback((stack: Route[], id: string | null): Route[] => stack.map((route) =>
@@ -389,12 +401,12 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
     void CapApp.addListener("backButton", () => {
       const top = routesRef.current[routesRef.current.length - 1];
       if (chooserRef.current) { setChooser(false); return; }
-      if ((top.kind === "edit" || top.kind === "local-edit") && sessionRef.current && backGuard.current) { backGuard.current(); return; }
+      if ((top.kind === "edit" || top.kind === "local-edit" || top.kind === "office" || top.kind === "local-doc") && sessionRef.current && backGuard.current) { backGuard.current(); return; }
       // Signed out with files from this phone open: back walks that stack,
       // asking the editor first, and ends at the sign-in screen.
       if (!sessionRef.current && guestStackRef.current.length > 0) {
         const guestTop = guestStackRef.current[guestStackRef.current.length - 1];
-        if (guestTop.kind === "local-edit" && backGuard.current) { backGuard.current(); return; }
+        if ((guestTop.kind === "local-edit" || guestTop.kind === "local-doc") && backGuard.current) { backGuard.current(); return; }
         setGuestStack((stack) => stack.slice(0, -1));
         return;
       }
@@ -407,6 +419,8 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
   }, [native, pop]);
 
   const endSession = useCallback(async (notice: string | null, { hold = false }: { hold?: boolean } = {}) => {
+    incomingRun.current++;
+    setExpiredEditor(null);
     // Everything kept on the phone goes with the session, before anything
     // else and before the server hears of it. A session the server ended
     // keeps only edits that were never sent, for the same account.
@@ -429,6 +443,13 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
   // Any 401: the session is gone. Keep the open document so it reopens after sign-in.
   const onUnauthorized = useCallback(() => {
     const top = routesRef.current[routesRef.current.length - 1];
+    // Office drafts are in memory, not in the offline queue. Keep only this
+    // editor accessible until the person saves locally or confirms discard.
+    if (backGuard.current && (top.kind === "office" || (top.kind === "local-doc" && "office" in top.doc))) {
+      setRoutes([top]);
+      setExpiredEditor(top.key);
+      return;
+    }
     if (top.kind === "doc") {
       const storage = pendingStorage();
       if (storage) rememberPendingLink(top.target, storage);
@@ -457,6 +478,7 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
   // another sign-in succeeded, or after the server was changed, is dropped.
   const signInAttempts = useRef(createSignInAttempts()).current;
   const signedIn = useCallback(async ({ origin, token, user }: { origin: string; token: string; user: ApiUser }) => {
+    incomingRun.current++;
     // Whatever was waiting on the browser is over: this sign-in is the one.
     signInAttempts.supersede();
     void cancelProviderSignIn(secure);
@@ -524,6 +546,11 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
         pop: popGuest,
         update: (change) => setGuestStack((stack) => stack.flatMap((route) => change(route) ?? [])),
         onSignIn: () => setGuestStack([]),
+        onImport: (file) => {
+          pendingFile.current = file;
+          setSignInNotice(`Sign in to save "${file.name}" to Markie Cloud.`);
+          pushLocal({ key: nextKey("local-copy"), kind: "local-copy", file });
+        },
         onCloudCopy: null,
         onUnauthorized: () => undefined,
       };
@@ -590,6 +617,8 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
     pop,
     update: (change) => setRoutes((stack) => stack.flatMap((route) => (isLocalRoute(route) ? change(route) ?? [] : route))),
     onSignIn: null,
+    expiredEditor,
+    onImport: (file) => pushLocal({ key: nextKey("local-copy"), kind: "local-copy", file }),
     onCloudCopy: ({ id, name }) => {
       setRefreshKey((value) => value + 1);
       setRoutes((stack) => [...stack, { key: nextKey("doc"), kind: "doc", target: { kind: "doc", id, origin: api.origin }, name }]);
@@ -655,8 +684,11 @@ export function MarkieMobileApp({ transport, secure, native }: AppProps) {
     if (route.kind === "office") {
       return {
         key: route.key,
+        locked: true,
         node: (
           <OfficeScreen
+            sessionExpired={expiredEditor === route.key}
+            backGuard={index === routes.length - 1 ? backGuard : undefined}
             api={api}
             id={route.id}
             initialName={route.name}

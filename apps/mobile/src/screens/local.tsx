@@ -8,7 +8,8 @@ import type { MutableRefObject } from "react";
 import { ApiError, type ApiClient } from "../lib/api";
 import type { IncomingFile } from "../lib/incoming-file";
 import { localEditing, type LocalEditing } from "../lib/local-editing";
-import { LocalFileError, type LocalDocument, type LocalFiles, type LocalGrant, type LocalRef } from "../lib/local-files";
+import { LocalFileError, type LocalDocument, type LocalOriginal, type LocalFiles, type LocalGrant, type LocalRef } from "../lib/local-files";
+import { OfficeScreen } from "./office";
 import { isMarkieCloud } from "../lib/server-origin";
 import type { Tone } from "../lib/theme-mode";
 import type { StackEntry } from "../components/navigator";
@@ -20,7 +21,7 @@ import { LocalHomeScreen } from "./local-home";
 export type LocalRoute =
   | { key: string; kind: "local-home" }
   | { key: string; kind: "local-folder"; grant: LocalGrant; entry: string | null; name: string }
-  | { key: string; kind: "local-doc"; doc: LocalDocument }
+  | { key: string; kind: "local-doc"; doc: LocalOriginal }
   | { key: string; kind: "local-edit"; doc: LocalDocument }
   /** A copy another app handed over, read with nobody signed in. There is no file to save back to. */
   | { key: string; kind: "local-copy"; file: IncomingFile };
@@ -46,25 +47,27 @@ export interface LocalHost {
   update: (change: (route: LocalRoute) => LocalRoute | null) => void;
   /** Signed out: leave local mode for the sign-in screen. */
   onSignIn: (() => void) | null;
+  onImport: (file: IncomingFile) => void;
   /** Signed in: a copy was saved to the cloud; open it. */
   onCloudCopy: ((saved: { id: string; name: string }) => void) | null;
   onUnauthorized: () => void;
+  expiredEditor?: string | null;
 }
 
 const sameRef = (a: LocalRef, b: LocalRef) => a.grantId === b.grantId && a.entry === b.entry;
 
 /** Opens a file and puts it on the stack. Throws LocalFileError for the screen that asked to show. */
 export async function openLocalFile(host: Pick<LocalHost, "files" | "push" | "nextKey">, ref: LocalRef, { fresh = false }: { fresh?: boolean } = {}): Promise<void> {
-  let doc: LocalDocument;
+  let doc: LocalOriginal;
   try {
-    doc = await host.files.open(ref);
+    doc = await host.files.openOriginal(ref);
   } catch (error) {
     // A file just picked that turns out not to be a document is not kept.
     if (fresh && ref.entry === null && error instanceof LocalFileError && error.code === "not-text") await host.files.forget(ref.grantId).catch(() => undefined);
     throw error;
   }
   // A converted copy has nothing to save back to, so its permission isn't kept either.
-  if (doc.readOnly === "converted" && ref.entry === null) await host.files.forget(ref.grantId).catch(() => undefined);
+  if (!("office" in doc) && doc.readOnly === "converted" && ref.entry === null) await host.files.forget(ref.grantId).catch(() => undefined);
   host.push({ key: host.nextKey("local-doc"), kind: "local-doc", doc });
 }
 
@@ -158,8 +161,32 @@ export function localEntry(route: LocalRoute, { host, backLabel, active }: { hos
     };
   }
 
-  const { doc } = route;
   if (route.kind === "local-doc") {
+    const { doc } = route;
+    if ("office" in doc) return {
+      key: route.key,
+      locked: true,
+      node: (
+        <OfficeScreen
+          sessionExpired={host.expiredEditor === route.key}
+          api={host.editorApi}
+          id={route.key}
+          initialName={doc.name}
+          local={doc}
+          files={host.files}
+          onImport={host.onImport}
+          backLabel={backLabel}
+          backGuard={active ? host.backGuard : undefined}
+          tone={host.tone}
+          me={host.me}
+          onBack={host.pop}
+          onUnauthorized={host.onUnauthorized}
+          onChanged={(saved) => {
+            if (saved) host.update((item) => item.key === route.key ? { ...route, doc: saved } : item);
+          }}
+        />
+      ),
+    };
     return {
       key: route.key,
       node: (
@@ -179,6 +206,7 @@ export function localEntry(route: LocalRoute, { host, backLabel, active }: { hos
     };
   }
 
+  const { doc } = route;
   let local = editing.get(route);
   if (!local) {
     local = localEditing(host.files, doc, {

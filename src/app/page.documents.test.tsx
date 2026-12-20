@@ -53,6 +53,34 @@ async function openWord() {
 }
 
 describe("document capabilities inside the existing Markie app", () => {
+  it("routes Ctrl+N, Cmd+N and native New to one chooser while Word is active", async () => {
+    await boot(); await openWord();
+    const create = vi.mocked(state.shell!.create);
+    create.mockClear();
+    for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+      fireEvent.keyDown(window, { key: "n", ...modifier });
+      await act(async () => { emit("onMenuNewFile"); });
+      const chooser = screen.getByRole("dialog", { name: "New document" });
+      expect(chooser.querySelectorAll("[data-new-document-format]")).toHaveLength(10);
+      await userEvent.keyboard("{Escape}");
+      expect(create).not.toHaveBeenCalled();
+    }
+    await act(async () => { emit("onMenuNewFile"); });
+    await userEvent.click(screen.getByRole("button", { name: "New CSV document" }));
+    expect(create).toHaveBeenCalledExactlyOnceWith("csv");
+  });
+
+  it("keeps New out of private documents and open editor dialogs", async () => {
+    await boot(); await openWord();
+    for (const guard of [{ private: true }, { busy: true }, { commands: { ...state.shell!.commands!, modalOpen: true } }]) {
+      await act(async () => state.publish!({ ...state.shell!, ...guard }));
+      fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+      await act(async () => { emit("onMenuNewFile"); });
+      expect(screen.queryByRole("dialog", { name: "New document" })).toBeNull();
+    }
+    expect(state.shell!.create).toHaveBeenCalledOnce();
+  });
+
   it("never falls back to a Markdown picker while browser document tools are cold", async () => {
     installBridge();
     vi.stubGlobal("electronAPI", undefined);

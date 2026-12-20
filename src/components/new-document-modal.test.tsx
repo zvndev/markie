@@ -5,6 +5,23 @@ import { NewDocumentModal, NEW_DOCUMENT_TYPES } from "./new-document-modal";
 import { createDocumentSession } from "@/lib/document-session";
 
 describe("NewDocumentModal", () => {
+  it("wraps focus through the footer in both directions and restores the opener", async () => {
+    const trigger = render(<button>Open chooser</button>);
+    const opener = trigger.getByText("Open chooser");
+    opener.focus();
+    const modal = render(<NewDocumentModal onCreate={vi.fn()} onClose={() => modal.unmount()}
+      footer={<><button>Open a file</button><button disabled>Unavailable</button></>} />);
+    const cancel = screen.getByRole("button", { name: "Cancel new document" });
+    await userEvent.tab({ shift: true });
+    expect(cancel).toHaveFocus();
+    await userEvent.tab({ shift: true });
+    expect(screen.getByRole("button", { name: "Open a file" })).toHaveFocus();
+    await userEvent.tab();
+    expect(cancel).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    expect(opener).toHaveFocus();
+  });
+
   it("offers every creatable type in one centered dialog and reports the choice", async () => {
     const onCreate = vi.fn(), onClose = vi.fn();
     render(<NewDocumentModal onCreate={onCreate} onClose={onClose} />);

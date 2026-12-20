@@ -909,7 +909,7 @@ export default function Home({ documentsEnabled = false }: { documentsEnabled?: 
   // Start a fresh, unsaved markdown doc.
   const handleNewFile = useCallback(async () => {
     if (document.querySelector(".markie-shell[inert], [role=dialog][aria-modal=true]")) return;
-    if (documentsOpenRef.current) { documentShellRef.current?.create("docx"); return; }
+    if (documentsOpenRef.current) return;
     await settleDocument();
     dismissDocumentUI();
     resetDocAccess();
@@ -923,7 +923,9 @@ export default function Home({ documentsEnabled = false }: { documentsEnabled?: 
   // the workspace). Without it, New keeps its original blank-Markdown meaning.
   const requestNewFile = useCallback(async () => {
     if (!documentsEnabled) { await handleNewFile(); return; }
-    if (document.querySelector(".markie-shell[inert], [role=dialog][aria-modal=true]")) return;
+    if (document.querySelector(".markie-shell[inert], [aria-modal=true]")) return;
+    const shell = documentShellRef.current;
+    if (documentsOpenRef.current && (!shell?.ready || shell.private || shell.busy || shell.commands?.modalOpen)) return;
     setShowNewDocument(true);
   }, [documentsEnabled, handleNewFile]);
 
@@ -1755,6 +1757,13 @@ export default function Home({ documentsEnabled = false }: { documentsEnabled?: 
         if (!document.querySelector(".markie-shell[inert], [role=dialog][aria-modal=true]")) setShowSearch(true);
         return;
       }
+      // The shell owns New even while an embedded editor owns Save and Open.
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "n") {
+        if (e.defaultPrevented || e.isComposing) return;
+        e.preventDefault();
+        if (!e.repeat) void requestNewFile();
+        return;
+      }
       // The Live Docs area takes Save for its open file. Every other key
       // below acts on a pane that is not on screen.
       if (liveDocsOpenRef.current) {
@@ -1816,10 +1825,6 @@ export default function Home({ documentsEnabled = false }: { documentsEnabled?: 
           case "l":
             e.preventDefault();
             selectView("library");
-            break;
-          case "n":
-            e.preventDefault();
-            requestNewFile();
             break;
           case "/":
             e.preventDefault();

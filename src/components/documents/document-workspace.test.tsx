@@ -163,6 +163,25 @@ describe("actual shared document workspace", () => {
     view.unmount(); expect(shell).toBeNull();
   });
 
+  it("leaves New to the shell when embedded and asks for a format when standalone", async () => {
+    const library = createMemoryDocumentLibrary();
+    let shell: DocumentShellState | null = null;
+    const onShellChange = (value: DocumentShellState | null) => { shell = value; };
+    const view = render(<DocumentWorkspace embedded library={library} onShellChange={onShellChange} />);
+    await waitFor(() => expect(shell?.ready).toBe(true));
+    expect(fireEvent.keyDown(window, { key: "n", ctrlKey: true })).toBe(true);
+    expect(screen.queryByRole("dialog", { name: "New document" })).toBeNull();
+    let listener: (command: DocumentWorkspaceCommand) => void;
+    view.rerender(<DocumentWorkspace library={library} subscribeCommands={(next) => { listener = next; return () => {}; }} />);
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(screen.getByRole("dialog", { name: "New document" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel new document" }));
+    expect(await library.list()).toMatchObject({ value: [] });
+    act(() => listener("new"));
+    fireEvent.click(screen.getByRole("button", { name: "New text document" }));
+    expect(await screen.findByRole("textbox", { name: "Document text" })).toBeInTheDocument();
+  });
+
   it("retains its document while inactive without handling global shortcuts", async () => {
     const library = createMemoryDocumentLibrary(), saveDocument = vi.fn(); let shell: DocumentShellState | null = null;
     const onShellChange = (value: DocumentShellState | null) => { shell = value; };
@@ -592,6 +611,71 @@ describe("actual shared document workspace", () => {
 });
 
 describe("workspace asynchronous safety", () => {
+  it("keeps the latest Save As target across late, denied, cancelled and download-only saves", async () => {
+    const library = createMemoryDocumentLibrary();
+    const earlier = deferred<WebSaveReceipt | null>();
+    const b = { name: "B.txt", getFile: vi.fn() };
+    const c = { name: "C.txt", getFile: vi.fn() };
+    const saveDocument = vi.fn().mockReturnValueOnce(earlier.promise)
+      .mockResolvedValueOnce({ method: "file-system", name: c.name, handle: c })
+      .mockRejectedValueOnce(new Error("Permission denied"))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ method: "download", name: "D.txt" });
+    const { result } = renderHook(() => useDocumentWorkspace({ library, saveDocument }));
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    await act(() => result.current.create("text"));
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.saveFile(true); });
+    await waitFor(() => expect(saveDocument).toHaveBeenCalledOnce());
+    await act(() => result.current.saveFile(true));
+    await act(async () => { earlier.resolve({ method: "file-system", name: b.name, handle: b }); await pending; });
+    expect(result.current.session?.handle).toBe(c);
+    act(() => result.current.changeText("dirty"));
+    await act(() => result.current.saveFile(true));
+    expect(result.current.error).toContain("Permission denied");
+    await act(() => result.current.saveFile(true));
+    await act(() => result.current.saveFile(true));
+    expect(result.current.session).toMatchObject({ name: c.name, handle: c, text: "dirty", record: { name: c.name } });
+    expect(result.current.session?.generation).not.toBe(result.current.session?.externalGeneration);
+  });
+
+  it("exports a detached copy without changing the next Save target", async () => {
+    const library = createMemoryDocumentLibrary();
+    const a = { name: "A.txt", getFile: async () => ({ name: "A.txt", size: 3, arrayBuffer: async () => textBytes("one").buffer }) };
+    const b = { name: "B.txt", getFile: vi.fn() };
+    const saveDocument = vi.fn().mockResolvedValueOnce({ method: "file-system", name: b.name, handle: b })
+      .mockResolvedValueOnce({ method: "file-system", name: a.name, handle: a });
+    render(<DocumentWorkspace library={library} pickDocument={async () => ({ ...payload(a.name, textBytes("one")), handle: a })} saveDocument={saveDocument} />);
+    fireEvent.click(screen.getByRole("button", { name: "Import a file" }));
+    const editor = await screen.findByLabelText("Document text");
+    await waitFor(() => expect(editor).not.toHaveAttribute("readonly"));
+    fireEvent.change(editor, { target: { value: "two" } });
+    fireEvent.click(screen.getByRole("button", { name: "Export copy" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save file" })).toBeEnabled());
+    expect(saveDocument.mock.calls[0][0].handle).toBeUndefined();
+    expect(screen.queryByText("Saved", { exact: true })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    await waitFor(() => expect(saveDocument).toHaveBeenLastCalledWith({ name: a.name, handle: a, bytes: textBytes("two") }));
+  });
+
+  it.each(["B.txt", "A.txt"])("retargets Save As to %s, including recovery and the next Save", async (name) => {
+    const library = createMemoryDocumentLibrary();
+    const a = { name: "A.txt", getFile: vi.fn() };
+    const b = { name, getFile: async () => ({ name, size: 3, arrayBuffer: async () => textBytes("one").buffer }) };
+    const saveDocument = vi.fn().mockResolvedValue({ method: "file-system", name, handle: b });
+    const { result } = renderHook(() => useDocumentWorkspace({ library, saveDocument }));
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    await act(() => result.current.importPayload({ ...payload(a.name, textBytes("one")), handle: a }));
+    await act(() => result.current.saveFile(true));
+    expect(result.current.session?.name).toBe(name);
+    expect(result.current.session?.record?.name).toBe(name);
+    act(() => result.current.changeText("two"));
+    await act(() => result.current.saveFile());
+    expect(saveDocument).toHaveBeenLastCalledWith({ name, handle: b, bytes: textBytes("two") });
+    await act(() => result.current.open(result.current.session!.record!));
+    expect(result.current.session).toMatchObject({ name, text: "two" });
+  });
+
   it("does not let an old file export overwrite a newer recovered document", async () => {
     const library = createMemoryDocumentLibrary();
     const saved = deferred<WebSaveReceipt | null>();

@@ -5,6 +5,7 @@ import type { DocumentCommandTarget } from "@/lib/document-commands";
 import { documentNeedsRecoverySave, type EditableDocumentFormat } from "@/lib/document-session";
 import type { WebDocumentPayload } from "@/lib/web-files";
 import { DocumentLibrary } from "./document-library";
+import { NewDocumentModal } from "../new-document-modal";
 import { TextDocumentEditor } from "./text-document-editor";
 import { DarkmownDocumentEditor, type DarkmownLiveDocs } from "./darkmown-document-editor";
 import { WordDocumentEditor } from "./word-document-editor";
@@ -39,6 +40,7 @@ const NEW_FORMATS: { format: EditableDocumentFormat; label: string; detail: stri
 export function DocumentWorkspace({ embedded = false, active = true, onShellChange, externalModalOpen = false, incomingDocument, onIncomingDocumentHandled, onPrepareClose, darkmownLiveDocs = null, ...services }: DocumentWorkspaceProps) {
   const [vault, setVault] = useState(false);
   const [newMenu, setNewMenu] = useState(false);
+  const [showNewDocument, setShowNewDocument] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
   const [showLibrary, setShowLibrary] = useState(() => typeof window === "undefined" || window.innerWidth > 650);
   const [pendingDelete, setPendingDelete] = useState<LibraryRecord | null>(null);
@@ -51,7 +53,15 @@ export function DocumentWorkspace({ embedded = false, active = true, onShellChan
   const newMenuRoot = useRef<HTMLDivElement>(null), newMenuTrigger = useRef<HTMLButtonElement>(null);
   const setVaultGuard = useCallback((guard: (() => boolean) | null) => { vaultGuard.current = guard; }, []);
   const canLeaveVault = () => !vault || vaultGuard.current?.() === true;
-  const workspace = useDocumentWorkspace(services, active && !vault && !externalModalOpen && !pendingDelete && !editorCommands?.modalOpen && !outputInFlight.current?.());
+  const workspace = useDocumentWorkspace(
+    services,
+    active && !vault && !externalModalOpen && !pendingDelete && !editorCommands?.modalOpen && !outputInFlight.current?.() && !showNewDocument,
+    embedded ? undefined : () => {
+      if (workspace.isBusy() || document.querySelector("[aria-modal=true]")) return;
+      setNewMenu(false);
+      setShowNewDocument(true);
+    },
+  );
   const { prepareClose: prepareOrdinaryClose, importPayload: importRequestedPayload, hasPendingConversion, showRecovery } = workspace;
   const showDocumentHistory = useCallback(() => { void showRecovery(); }, [showRecovery]);
   const navigation = useRef({ vault, externalModalOpen, pendingDelete, toolModal: !!editorCommands?.modalOpen }); navigation.current = { vault, externalModalOpen, pendingDelete, toolModal: !!editorCommands?.modalOpen };
@@ -159,7 +169,7 @@ export function DocumentWorkspace({ embedded = false, active = true, onShellChan
         <button type="button" className="docs-mobile-library-toggle" aria-label="Toggle document library" aria-expanded={showLibrary} onClick={() => setShowLibrary(!showLibrary)}>☰</button>
         <div className="docs-header-breadcrumb"><span>{vault ? "Locked vault" : "Your documents"}</span><strong>{vault ? "Private writing" : session?.name ?? "A place for all your writing"}</strong></div>
         <div className="docs-header-actions"><AppearanceMenu /><div ref={newMenuRoot} className="docs-new-wrap"><button ref={newMenuTrigger} type="button" className="docs-primary" onClick={() => setNewMenu(!newMenu)} aria-expanded={newMenu}>＋ New</button>{newMenu ? <div className="docs-new-menu" role="group" aria-label="New document type">{NEW_FORMATS.map((item) => <button type="button" key={item.format} onClick={() => create(item.format)}><span>{item.label}</span><small>{item.detail}</small></button>)}</div> : null}</div>
-          {!vault && session ? <><button type="button" disabled={!!workspace.busy} onClick={() => void workspace.saveFile()}>Save file</button><button type="button" disabled={!!workspace.busy} onClick={() => void workspace.saveFile(true)}>Export copy</button><button type="button" disabled={!!workspace.busy} onClick={() => void workspace.share()}>Share</button><button type="button" aria-label="Document details" aria-pressed={showDetails} onClick={() => setShowDetails(!showDetails)}>ⓘ</button></> : null}
+          {!vault && session ? <><button type="button" disabled={!!workspace.busy} onClick={() => void workspace.saveFile()}>Save file</button><button type="button" disabled={!!workspace.busy} onClick={() => void workspace.saveFile("export-copy")}>Export copy</button><button type="button" disabled={!!workspace.busy} onClick={() => void workspace.share()}>Share</button><button type="button" aria-label="Document details" aria-pressed={showDetails} onClick={() => setShowDetails(!showDetails)}>ⓘ</button></> : null}
         </div>
       </header> : null}
       {closeFailure ? <div className="docs-error" role="alert"><span>{closeFailure}</span><button type="button" aria-label="Dismiss close notice" onClick={() => setCloseFailure(null)}>×</button></div> : null}
@@ -186,6 +196,7 @@ export function DocumentWorkspace({ embedded = false, active = true, onShellChan
         </> : embedded ? <section className="docs-empty-editor" aria-label="Document editor"><p>Open a document or create one from Markie’s toolbar.</p></section> : <section className="docs-welcome"><span className="docs-welcome-glyph" aria-hidden="true">M</span><p className="docs-eyebrow">YOUR WORDS, IN ONE PLACE</p><h1>Make room for your next idea.</h1><p>Documents, notes and working copy.<br />Local first. Ready when you are.</p><div><button type="button" className="docs-primary" onClick={() => create("docx")}>New Word document</button><button type="button" onClick={importFile}>Import a file</button></div><small>DOCX · RTF · ODT · Markdown · Text · CSV · JSON · YAML · XML<br />Legacy DOC and HTML import as text-only copies.</small></section>}
       </>}
     </Content>
+    {showNewDocument && <NewDocumentModal onClose={() => setShowNewDocument(false)} onCreate={(format) => { setShowNewDocument(false); create(format); }} />}
     {pendingDelete ? <ConfirmDocumentRemoval name={pendingDelete.name} onCancel={() => setPendingDelete(null)} onRemove={() => { const record = pendingDelete; setPendingDelete(null); void workspace.remove(record); }} /> : null}
     {workspace.conversion ? <ConfirmDocumentConversion name={workspace.conversion.name} format={workspace.conversion.format.kind} onCancel={workspace.cancelConversion} onConvert={() => void workspace.confirmConversion()} /> : null}
   </div>;

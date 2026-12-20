@@ -57,8 +57,7 @@ function wrap(state: DocxEditState, node: XmlElement, content: string): string {
   return `${opening}${content}</${node.name}>`;
 }
 
-export function indexDocxIdentities(state: DocxEditState): void {
-  const root = parseXml(state.source);
+export function indexDocxIdentities(state: DocxEditState, root = parseXml(state.source)): void {
   let paragraphIndex = 0;
   let tableIndex = 0;
   for (const node of xmlDescendants(root)) {
@@ -96,6 +95,11 @@ export function docxInlineText(node: XmlElement, original = false): string {
 }
 
 export function patchDocxSource(state: DocxEditState, patches: readonly DocxPatch[]): DocxEditState {
+  return patchAndIndexDocxSource(state, patches).next;
+}
+
+/** Return the validated tree as well when a caller needs updated source offsets. */
+export function patchAndIndexDocxSource(state: DocxEditState, patches: readonly DocxPatch[]) {
   const sorted = [...patches].sort((a, b) => a.start - b.start);
   for (let i = 0; i < sorted.length; i++) {
     if (sorted[i].start < 0 || sorted[i].end < sorted[i].start || sorted[i].end > state.source.length
@@ -117,8 +121,9 @@ export function patchDocxSource(state: DocxEditState, patches: readonly DocxPatc
   let source = state.source;
   for (const patch of [...sorted].reverse()) source = source.slice(0, patch.start) + patch.text + source.slice(patch.end);
   const next = { source, identities, nextId: state.nextId };
-  indexDocxIdentities(next);
-  return next;
+  const root = parseXml(source);
+  indexDocxIdentities(next, root);
+  return { next, root };
 }
 
 function findNode(state: DocxEditState, root: XmlElement, id: string, kind: string): XmlElement {

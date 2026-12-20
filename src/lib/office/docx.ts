@@ -11,7 +11,7 @@
 import { DEFAULT_ZIP_LIMITS, readZip, resolveZipLimits, writeZip, type ZipEntry, type ZipLimits } from "./zip";
 import { escapeXmlText, parseXml, xmlAttribute, xmlDescendants, XML_NAMESPACE, type XmlElement } from "./xml";
 import { DocxError, type DocxDiagnostic, type DocxRun, type DocxParagraph, type DocxDocument, type DocxTextEdit, type DocxOperation } from "./docx-types";
-import { applyDocxXmlOperation, docxInlineText, docxPageLayout, indexDocxIdentities, patchDocxSource, type DocxPatch } from "./docx-edit";
+import { applyDocxXmlOperation, docxInlineText, docxPageLayout, indexDocxIdentities, patchAndIndexDocxSource, type DocxPatch } from "./docx-edit";
 import { docxEntries, docxPart, ensureDocxNamedStyle, readDocxStyles, readDocxRunStyle, docxStyleResolver } from "./docx-parts";
 import { decodeDocxXml, encodeDocxXml, type DocxXmlEncoding } from "./docx-encoding";
 import { applyDocxCommentOperation, inspectDocxComments } from "./docx-comments";
@@ -49,6 +49,7 @@ interface State extends DocxMediaState, DocxRevisionState {
   originalSource: string;
   runNodes: Map<string, XmlElement>;
   originalRunNodes: Map<string, { text: string; xml: string }>;
+  plainTextOnly?: boolean;
   limits: ZipLimits;
   /** Original byte encodings of XML parts that were not plain UTF-8. */
   encodings: ReadonlyMap<string, DocxXmlEncoding>;
@@ -368,9 +369,15 @@ function unsupportedMarkup(root: XmlElement, safeDrawings: readonly XmlElement[]
   return undefined;
 }
 
+function plainParagraph(node: XmlElement): boolean {
+  const run = node.children[0], text = run?.children[0];
+  return node.children.length === 1 && word(run, "r")
+    && run.children.length === 1 && word(text, "t") && !text.children.length;
+}
+
 function snapshot(state: State, diagnostics: readonly DocxDiagnostic[], metadata: Readonly<Record<string, string>>, revision: number): DocxDocument {
   const root = parseXml(state.source);
-  indexDocxIdentities(state);
+  indexDocxIdentities(state, root);
   const editable = !diagnostics.some((d) => d.severity === "warning");
   const revisionInspection = inspectDocxRevisions(state);
   const hyperlinks = inspectDocxHyperlinks(state);
@@ -447,6 +454,12 @@ function snapshot(state: State, diagnostics: readonly DocxDiagnostic[], metadata
     return paragraph;
   });
   const body = child(root, "body")!;
+  // No nested stories, properties, ranges, fields or derived markers can
+  // depend on the edited text in this shape. All other shapes rebuild.
+  const direct = body.children.filter((node) => word(node, "p"));
+  state.plainTextOnly = editable && direct.length === paragraphs.length
+    && body.children.every((node) => word(node, "p") || word(node, "sectPr"))
+    && direct.every((p, i) => plainParagraph(p) && paragraphs[i].runs[0]?.canEdit);
   const tables = body.children.filter((n) => word(n, "tbl")).map((table) => Object.freeze({
     id: state.identities.get(table.start)!, rows: Object.freeze(table.children.filter((n) => word(n, "tr")).map((row) => Object.freeze({
       cells: Object.freeze(row.children.filter((n) => word(n, "tc")).map((cell) => Object.freeze({
@@ -618,24 +631,59 @@ export async function openDocx(input: Uint8Array, options: Partial<ZipLimits> = 
   return document;
 }
 
+function plainTextSnapshot(document: DocxDocument, state: State, root: XmlElement, edit: DocxTextEdit): DocxDocument | undefined {
+  const paragraphs = [...document.paragraphs];
+  const nodes = child(root, "body")!.children.filter((node) => word(node, "p"));
+  if (nodes.length !== paragraphs.length) return;
+  let changed = false;
+  for (const [i, node] of nodes.entries()) {
+    const paragraph = paragraphs[i], run = paragraph.runs[0];
+    if (!plainParagraph(node) || state.identities.get(node.start) !== paragraph.id) return;
+    const r = node.children[0], t = r.children[0];
+    if (state.identities.get(r.start) !== run.id || !paragraph.originalRuns) return;
+    state.runNodes.set(run.id, t);
+    if (run.id !== edit.runId) continue;
+    const text = t.text;
+    if (text !== edit.text) return;
+    // Script changes can select a different font even with no direct formatting.
+    const resolvedStyle = docxStyleResolver(state).run(undefined, undefined, run.style, undefined, text);
+    paragraphs[i] = Object.freeze({ ...paragraph, text, originalText: text,
+      runs: Object.freeze([Object.freeze({ ...run, text, resolvedStyle })]),
+      originalRuns: Object.freeze([Object.freeze({ ...paragraph.originalRuns[0], text, resolvedStyle })]),
+    });
+    changed = true;
+  }
+  if (!changed) return;
+  const text = paragraphs.map((p) => p.text).join("\n");
+  const result = Object.freeze({ ...document, paragraphs: Object.freeze(paragraphs), text, originalText: text,
+    revision: document.revision + 1, modified: state.source !== state.originalSource || state.partOverrides.size > 0 || state.deletedParts.size > 0,
+  });
+  states.set(result, state);
+  return result;
+}
+
 /** Edits are atomic, snapshot-local and only target supported run IDs. */
 export function replaceDocxText(document: DocxDocument, edits: readonly DocxTextEdit[]): DocxDocument {
   let state = states.get(document);
   if (!state) throw new DocxError("invalid-session", "DOCX snapshot did not originate from this engine.");
   if (!document.canEdit) throw new DocxError("read-only", "This package cannot be safely edited by the current engine.");
   // Validate identities before treating an identical-text edit as a no-op.
-  const currentRuns = new Map(document.paragraphs.flatMap((paragraph) => paragraph.runs.map((run) => [run.id, run] as const)));
+  const currentRuns = state.plainTextOnly ? state.runNodes
+    : new Map(document.paragraphs.flatMap((paragraph) => paragraph.runs.map((run) => [run.id, run] as const)));
   if (new Set(edits.map((edit) => edit.runId)).size !== edits.length || edits.some((edit) => !state!.runNodes.has(edit.runId))) throw new DocxError("invalid-edit", "Unknown or duplicate run ID.");
   if (edits.every((edit) => edit.text === currentRuns.get(edit.runId)?.text)) return document;
   // Only the edited paragraphs' proofing/page caches are invalidated; every
   // other byte of the part is left exactly as it was.
-  const editedParagraphs = xmlDescendants(parseXml(state.source)).filter((p) => word(p, "p")
-    && edits.some((edit) => { const node = state!.runNodes.get(edit.runId)!; return node.start > p.start && node.end < p.end; }));
-  state = invalidateDocxDerived(state, true, editedParagraphs.map(({ start, end }) => ({ start, end })));
-  // Derived page markers may have split one logical run into several t nodes.
-  // Re-index text targets after coalescing, retaining the original run IDs.
-  const refreshed = snapshot({ ...state, runNodes: new Map() }, document.diagnostics, document.metadata, document.revision);
-  state = states.get(refreshed)!;
+  if (!state.plainTextOnly) {
+    const editedParagraphs = xmlDescendants(parseXml(state.source)).filter((p) => word(p, "p")
+      && edits.some((edit) => { const node = state!.runNodes.get(edit.runId)!; return node.start > p.start && node.end < p.end; }));
+    const invalidated = invalidateDocxDerived(state, true, editedParagraphs.map(({ start, end }) => ({ start, end })));
+    // Only coalesced/removed markers can change the indexed text offsets.
+    if (invalidated !== state) {
+      const refreshed = snapshot({ ...invalidated, runNodes: new Map() }, document.diagnostics, document.metadata, document.revision);
+      state = states.get(refreshed)!;
+    }
+  }
   const seen = new Set<string>();
   const patches: DocxPatch[] = [];
   for (const edit of edits) {
@@ -656,9 +704,13 @@ export function replaceDocxText(document: DocxDocument, edits: readonly DocxText
     const text = original?.text === edit.text ? original.xml : `${opening}${escapeXmlText(edit.text)}</${node.name}>`;
     patches.push({ start: node.start, end: node.end, text });
   }
-  const next = patchDocxSource(state, patches);
+  const { next, root } = patchAndIndexDocxSource(state, patches);
   if (encoder.encode(next.source).length > state.limits.maxEntryBytes) {
     throw new DocxError("edit-limit", "Text edits exceed the document-part size limit.");
+  }
+  if (state.plainTextOnly && edits.length === 1) {
+    const updated = plainTextSnapshot(document, { ...state, ...next, runNodes: new Map() }, root, edits[0]);
+    if (updated) return updated;
   }
   return snapshot({ ...state, ...next, runNodes: new Map() }, document.diagnostics, document.metadata, document.revision + 1);
 }

@@ -26,6 +26,33 @@ function addRelationship(entries: ZipEntry[], kind: string, target: string, extr
 }
 
 describe("original DOCX package text foundation", () => {
+  it("shares unchanged paragraphs while matching full rebuilds across edits, undo and revert", async () => {
+    const bytes = await fixture((entries) => {
+      entries.push({ name: "custom/preserve.bin", data: new Uint8Array([0, 255, 2]) });
+      changeXml(entries, "[Content_Types].xml", (xml) => xml.replace("</Types>", '<Default Extension="bin" ContentType="application/octet-stream"/></Types>'));
+    });
+    const original = await openDocx(bytes);
+    let current = original, oracle = original;
+    const versions = [original];
+    for (const [index, text] of [[0, " 新<&> 😀 "], [1, ""], [0, "x\ry"], [1, "World"], [0, "Hello"]] as const) {
+      const edit = { runId: current.paragraphs[index].runs[0].id, text };
+      const sibling = current.paragraphs[1 - index];
+      const other = sibling.runs[0];
+      current = replaceDocxText(current, [edit]);
+      // A multi-run transaction always takes the full snapshot path.
+      oracle = replaceDocxText(oracle, [edit, { runId: other.id, text: other.text }]);
+      expect(current.paragraphs[1 - index]).toBe(sibling);
+      expect(current).toEqual(oracle);
+      expect(await exportDocx(current)).toEqual(await exportDocx(oracle));
+      versions.push(current);
+    }
+    expect(await exportDocx(current)).toEqual(bytes);
+    for (const version of versions.reverse()) {
+      const reopened = await openDocx(await exportDocx(version));
+      expect(reopened.paragraphs).toEqual(version.paragraphs);
+    }
+  });
+
   it("creates minimal packages and exposes immutable text snapshots", async () => {
     const doc = await createDocx("Hello 😀\r\nSecond line\n");
     expect(doc.format).toBe("docx");

@@ -47,26 +47,29 @@ impl Workspace {
 
     /// Before another document replaces this one. A file saves as before; an
     /// untitled buffer goes to the journal, the only copy there will be.
-    pub(super) fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.document_failure.is_some() { return; }
+    pub(super) fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if matches!(self.doc.as_ref().map(|d| &d.kind), Some(DocKind::Office(_))) {
-            self.office_flush_recovery(cx);
-            return;
+            return self.office_can_leave(window, cx);
         }
+        if self.document_failure.is_some() { return true; }
         // An edit still inside its settle delay: make `dirty` exact first.
         self.settle_edit_now(cx);
         if self.is_untitled() {
             if self.dirty {
                 let text = self.current_text(cx);
-                let _ = self.drafts.save(None, &text);
+                if let Err(error) = self.drafts.save(None, &text) {
+                    window.push_notification(format!("Draft kept open. Use Save As or try again: {error}"), cx);
+                    return false;
+                }
             }
-            return;
+            return true;
         }
         if self.dirty {
             self.save(window, cx);
         }
         // The next document must not open while this one is still writing.
         self.wait_for_save(cx);
+        !self.dirty
     }
 
     /// Open `text` as an unsaved document called `name`.
@@ -81,7 +84,7 @@ impl Workspace {
     fn open_untitled_with_baseline(&mut self, name: String, text: String, clean: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.nav_capture(cx);
         self.invalidate_import();
-        self.settle(window, cx);
+        if !self.settle(window, cx) { return; }
         self.leave_page_for_document();
         self.document_failure = None;
         self.doc_notes.clear();
@@ -160,10 +163,8 @@ impl Workspace {
     pub(super) fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = &self.doc else { return };
         let untitled = doc.untitled;
-        // An unsaved Word, RTF or ODT document has no file yet: its engine
-        // writes the first one (office.rs).
-        if let (true, DocKind::Office(office)) = (untitled, &doc.kind) {
-            return self.save_untitled_office(doc.path.clone(), doc.format, office.view.clone(), window, cx);
+        if let DocKind::Office(office) = &doc.kind {
+            return self.save_as_office(doc.path.clone(), doc.format, office.view.clone(), window, cx);
         }
         let name = if untitled {
             doc.path.to_string_lossy().into_owned()
@@ -171,68 +172,55 @@ impl Workspace {
             doc.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "untitled.md".into())
         };
         let dir = self.default_dir();
-        if let DocKind::Office(_) = &doc.kind {
-            let rx = cx.prompt_for_new_path(&dir, Some(&name));
-            cx.spawn_in(window, async move |this, cx| {
-                let Ok(Ok(Some(target))) = rx.await else { return };
-                this.update_in(cx, |this, window, cx| {
-                    let Some(OpenDoc { path, kind: DocKind::Office(office), .. }) = &this.doc else { return };
-                    let source = path.clone();
-                    match super::office::write_to(office, &source, &target, cx) {
-                        Ok(()) => {
-                            this.open_path(&target, window, cx);
-                            this.rescan(cx);
-                        }
-                        Err(e) => window.push_notification(format!("Markie could not save: {e:#}"), cx),
-                    }
-                })
-                .ok();
-            })
-            .detach();
-            return;
-        }
-        if !matches!(doc.kind, DocKind::Text { .. }) {
+        let Some(origin) = TextSaveOrigin::capture(doc, self.import_epoch, self.edit_generation) else {
             return self.save_a_copy(window, cx);
-        }
-        let text = self.current_text(cx);
-        let from_csv = self.is_csv_doc();
-        let (encoding, bom) = match &doc.kind {
-            DocKind::Text { encoding, bom, .. } if from_csv => (*encoding, *bom),
-            _ => (TextEncoding::Utf8, false),
         };
+        let text = self.current_text(cx);
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(target))) = rx.await else { return };
-            let as_csv = kind_for_extension(&target.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()) == FormatKind::Csv;
-            let bytes = super::csv_doc::save_as_text(&text, from_csv, as_csv);
-            // An open CSV saved as CSV is the same file again, encoding and BOM included.
-            let (encoding, bom) = if as_csv { (encoding, bom) } else { (TextEncoding::Utf8, false) };
-            let written = document::save_text(&target, &bytes, encoding, bom);
-            this.update_in(cx, |this, window, cx| match written {
-                Ok(()) => {
-                    // Save As commits the untitled buffer, so its journal
-                    // entry is spent too.
-                    if untitled {
-                        let _ = this.drafts.discard(&Drafts::key_for(None));
-                        // Back returns to the file it became, not an empty buffer.
-                        this.nav_saved_untitled(&target);
-                    }
-                    // The open document is the new file now: nothing left to
-                    // settle on the old one.
-                    this.autosave.cancel();
-                    this.dirty = false;
-                    this.open_path(&target, window, cx);
-                    // CSV keeps the first table and nothing else (handleSaveAs).
-                    if as_csv && !from_csv {
-                        if let Some(note) = super::csv_doc::csv_save_note(&text) {
-                            window.push_notification(note, cx);
-                        }
-                    }
-                    this.rescan(cx);
+            let current = |workspace: &Workspace| {
+                !workspace.workspace_page_open() && workspace.document_failure.is_none()
+                    && workspace.doc.as_ref().is_some_and(|doc| origin.is_current(doc, workspace.import_epoch, workspace.edit_generation))
+            };
+            let prepared = super::csv_doc::prepare_save_as(&text, origin.format, &name, &target.to_string_lossy());
+            let (output, warning) = match prepared {
+                Ok(result) => result,
+                Err(message) => {
+                    let _ = this.update_in(cx, |_, window, cx| window.push_notification(message, cx));
+                    return;
                 }
-                Err(e) => window.push_notification(format!("Markie could not save: {e:#}"), cx),
-            })
-            .ok();
+            };
+            if let Some(warning) = warning {
+                let Ok(Some(answer)) = this.update_in(cx, |this, window, cx| {
+                    current(this).then(|| window.prompt(PromptLevel::Warning, "Convert this document?", Some(&warning), &["Convert and Save", "Cancel"], cx))
+                }) else { return };
+                if !matches!(answer.await, Ok(0)) { return; }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Recheck after both the picker and any conversion confirmation.
+                if !current(this) || this.current_text(cx) != text {
+                    window.push_notification("The document changed. Choose Save As again to save the current version.", cx);
+                    return;
+                }
+                if !untitled && (target == origin.path || std::fs::canonicalize(&target).is_ok_and(|path| std::fs::canonicalize(&origin.path).as_ref().ok() == Some(&path))) {
+                    return this.save(window, cx);
+                }
+                this.settle_edit_now(cx);
+                this.wait_for_save(cx);
+                if let Err(error) = origin.write(&target, &output) {
+                    window.push_notification(format!("Markie could not save: {error:#}"), cx);
+                    return;
+                }
+                if untitled {
+                    let _ = this.drafts.discard(&Drafts::key_for(None));
+                    this.nav_saved_untitled(&target);
+                }
+                this.autosave.cancel();
+                this.dirty = false;
+                this.open_path(&target, window, cx);
+                this.rescan(cx);
+            });
         })
         .detach();
     }
@@ -256,10 +244,62 @@ impl Workspace {
     }
 }
 
+/// The text editor entity is reused on navigation, including when an
+/// untitled document is replaced with another of the same name.
+#[derive(PartialEq)]
+struct TextSaveOrigin {
+    path: PathBuf,
+    format: FormatKind,
+    untitled: bool,
+    epoch: u64,
+    generation: u64,
+    encoding: TextEncoding,
+    bom: bool,
+}
+
+impl TextSaveOrigin {
+    fn capture(doc: &OpenDoc, epoch: u64, generation: u64) -> Option<Self> {
+        let DocKind::Text { encoding, bom, .. } = doc.kind else { return None };
+        Some(Self { path: doc.path.clone(), format: doc.format, untitled: doc.untitled, epoch, generation, encoding, bom })
+    }
+
+    fn is_current(&self, doc: &OpenDoc, epoch: u64, generation: u64) -> bool {
+        Self::capture(doc, epoch, generation).as_ref() == Some(self)
+    }
+
+    fn write(&self, target: &Path, output: &str) -> anyhow::Result<()> {
+        document::save_text(target, output, self.encoding, self.bom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{can_make_interactive, interactive_copy_name, untitled_name};
     use markie_core::formats::FormatKind;
+
+    #[test]
+    fn save_as_binds_the_document_revision_and_preserves_utf16() {
+        use super::{DocKind, OpenDoc, TextEncoding, TextSaveOrigin};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new.txt");
+        let text = "猫😺\r\nsecond\r\n";
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let mut doc = OpenDoc {
+                path: dir.path().join("source.txt"), format: FormatKind::Text, large: false, untitled: false,
+                kind: DocKind::Text { encoding, bom: true, saved: text.into() },
+            };
+            let origin = TextSaveOrigin::capture(&doc, 1, 2).unwrap();
+            assert!(origin.is_current(&doc, 1, 2));
+            assert!(!origin.is_current(&doc, 2, 2));
+            assert!(!origin.is_current(&doc, 1, 3));
+            origin.write(&target, text).unwrap();
+            let bytes = std::fs::read(&target).unwrap();
+            assert_eq!(bytes, markie_core::formats::encode_text(text, encoding, true).unwrap());
+            assert_eq!(markie_core::formats::decode_text(&bytes).unwrap().text, text);
+            doc.path = target.clone();
+            assert!(!origin.is_current(&doc, 1, 2));
+        }
+    }
 
     #[test]
     fn interactive_copy_takes_the_markdown_name() {

@@ -25,6 +25,7 @@ impl Workspace {
     }
 
     fn reload_failed_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.office_can_leave(window, cx) { return; }
         let path = self.file_path();
         self.doc = None;
         self.dirty = false;

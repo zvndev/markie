@@ -16,7 +16,11 @@ impl Workspace {
             .on_action(cx.listener(|_, _: &MinimizeWindow, w, _| w.minimize_window()))
             .on_action(cx.listener(|_, _: &ZoomWindow, w, _| w.zoom_window()))
             .on_action(cx.listener(|_, _: &ToggleFullScreen, w, _| w.toggle_fullscreen()))
-            .on_action(cx.listener(|_, _: &CloseWindow, w, _| w.remove_window()))
+            .on_action(cx.listener(|this, _: &CloseWindow, w, cx| {
+                if this.prepare_close(w, cx) {
+                    w.remove_window();
+                }
+            }))
     }
 
     /// View > Theme… (`menu-theme`): Settings on Appearance, toggled.

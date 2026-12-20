@@ -164,21 +164,41 @@ impl PlatformClient<'_> {
     }
 
     pub async fn list(&self) -> Result<Vec<SnapshotMeta>> {
-        let rows: Vec<SnapshotMeta> = field(
-            self.call(Method::Get, "/documents", None).await?,
-            "documents",
-        )?;
-        if rows.len() > 1000 {
-            return Err(CloudError::Unreadable);
-        }
+        // Older servers ignore limit and return one unpaged list. Bound the
+        // new multi-request operation too; never pass off a partial list as complete.
+        let mut result = Vec::new();
         let mut ids = HashSet::new();
-        for row in &rows {
-            validate_meta(row)?;
-            if !ids.insert(&row.id) {
+        let mut cursors = HashSet::new();
+        let mut path = "/documents?limit=100".to_owned();
+        for page in 0..100 {
+            let mut response = self.call(Method::Get, &path, None).await?;
+            let next = response.get_mut("nextCursor").map(Value::take);
+            let rows: Vec<SnapshotMeta> = field(response, "documents")?;
+            let legacy = page == 0 && next.is_none();
+            if rows.len() > if legacy { 1000 } else { 100 } {
                 return Err(CloudError::Unreadable);
             }
+            let empty = rows.is_empty();
+            for row in rows {
+                validate_meta(&row)?;
+                if !ids.insert(row.id.clone()) {
+                    return Err(CloudError::Unreadable);
+                }
+                result.push(row);
+            }
+            if legacy || next == Some(Value::Null) {
+                return Ok(result);
+            }
+            let Some(Value::String(cursor)) = next else { return Err(CloudError::Unreadable) };
+            if empty || cursor.is_empty() || cursor.len() > 512
+                || !cursor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                || !cursors.insert(cursor.clone())
+            {
+                return Err(CloudError::Unreadable);
+            }
+            path = format!("/documents?limit=100&cursor={cursor}");
         }
-        Ok(rows)
+        Err(CloudError::Unreadable)
     }
 
     pub async fn upload(

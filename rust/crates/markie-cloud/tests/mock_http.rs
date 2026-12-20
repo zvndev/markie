@@ -316,6 +316,60 @@ async fn live_doc_addresses_say_who_can_open_them() {
 }
 
 #[tokio::test]
+async fn snapshot_listing_follows_cursors_and_accepts_the_legacy_response() {
+    use markie_cloud::platform::PlatformClient;
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let tokens = Arc::new(MemoryTokenStore::new());
+    let c = client(&server, tokens);
+    c.set_token(Some("test")).unwrap();
+    let row = |id: &str| json!({
+        "schemaVersion": 2, "id": id, "name": "Plan.docx", "format": "docx", "version": 1,
+        "sha256": "a".repeat(64), "role": "owner", "createdAt": 2, "updatedAt": 7, "byteLength": 40
+    });
+    let route = "/api/document-platform/documents";
+    Mock::given(path(route)).and(query_param("cursor", "tie_123")).and(query_param("limit", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"documents": [row("b")], "nextCursor": null})))
+        .expect(1).mount(&server).await;
+    Mock::given(path(route)).and(query_param("limit", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"documents": [row("a")], "nextCursor": "tie_123"})))
+        .expect(1).mount(&server).await;
+    let docs = PlatformClient(&c).list().await.unwrap();
+    assert_eq!(docs.iter().map(|doc| doc.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    server.verify().await;
+    server.reset().await;
+    Mock::given(path(route)).respond_with(ResponseTemplate::new(200).set_body_json(json!({"documents": [row("legacy")]})))
+        .expect(1).mount(&server).await;
+    assert_eq!(PlatformClient(&c).list().await.unwrap()[0].id, "legacy");
+}
+
+#[tokio::test]
+async fn snapshot_listing_stops_on_invalid_or_repeated_cursors() {
+    use markie_cloud::platform::PlatformClient;
+    for cursor in ["", "a&extra=b", "empty-page"] {
+        let server = MockServer::start().await;
+        let c = client(&server, Arc::new(MemoryTokenStore::new()));
+        c.set_token(Some("test")).unwrap();
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "documents": [], "nextCursor": cursor
+        }))).expect(1).mount(&server).await;
+        assert_eq!(PlatformClient(&c).list().await.unwrap_err(), CloudError::Unreadable);
+    }
+    let server = MockServer::start().await;
+    let c = client(&server, Arc::new(MemoryTokenStore::new()));
+    c.set_token(Some("test")).unwrap();
+    Mock::given(method("GET")).respond_with(|request: &wiremock::Request| {
+        let id = if request.url.query().unwrap_or_default().contains("cursor=") { "second" } else { "first" };
+        ResponseTemplate::new(200).set_body_json(json!({
+            "documents": [{"schemaVersion": 2, "id": id, "name": "Review.rtf", "format": "rtf", "version": 1,
+                "sha256": "a".repeat(64), "role": "viewer", "createdAt": 2, "updatedAt": 7, "byteLength": 10}],
+            "nextCursor": "repeated"
+        }))
+    }).expect(2).mount(&server).await;
+    assert_eq!(PlatformClient(&c).list().await.unwrap_err(), CloudError::Unreadable);
+}
+
+#[tokio::test]
 async fn a_cloud_area_is_created_with_its_trimmed_label() {
     use markie_cloud::platform::{AREA_LABEL_REFUSAL, PlatformClient};
     let server = MockServer::start().await;

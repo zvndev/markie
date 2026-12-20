@@ -2,13 +2,14 @@
 //!
 //! A port of `mcp/doc-text.cjs`, the one module Electron's Shift-Command-F
 //! search and the MCP `markie_search_documents` tool share. Same formats, same
-//! byte ceilings, same extraction rules, same ranking:
+//! byte ceilings, same ranking. Native apps can also supply their bounded
+//! Word 97 reader; without it, legacy DOC remains name/path only.
 //!
 //! - rows are searched newest first, so a time-capped search spends its budget
 //!   where hits are likeliest;
 //! - a row matches when every term is in its name, or every term is in its
 //!   path, or every term is in its body (or name);
-//! - score is name 4 + body 2 + path 1, ties broken by recency;
+//! - score is exact name/stem 8 + name 4 + body 2 + path 1, ties broken by recency;
 //! - an empty query lists the newest rows.
 //!
 //! Extraction is lossy and read-only. It only has to be honest about the
@@ -494,7 +495,15 @@ fn stat_stamp(meta: &std::fs::Metadata) -> String {
 
 /// A file's search text, extracted once per (mtime, size).
 pub fn extract_search_text(path: &Path, format: FormatKind, cache: &Mutex<TextCache>) -> Option<std::sync::Arc<str>> {
-    let limit = byte_limit(format);
+    cached_text(path, byte_limit(format), cache, |bytes| text_from_bytes(bytes, format))
+}
+
+fn cached_text(
+    path: &Path,
+    limit: u64,
+    cache: &Mutex<TextCache>,
+    extract: impl FnOnce(&[u8]) -> Option<String>,
+) -> Option<std::sync::Arc<str>> {
     if limit == 0 {
         return None;
     }
@@ -507,11 +516,10 @@ pub fn extract_search_text(path: &Path, format: FormatKind, cache: &Mutex<TextCa
         return hit;
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    let text = std::fs::File::open(path)
-        .and_then(|mut f| f.read_to_end(&mut bytes))
-        .ok()
-        .and_then(|_| text_from_bytes(&bytes, format))
-        .map(std::sync::Arc::<str>::from);
+    std::fs::File::open(path).ok()?.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit { return None; }
+    // A reader that ran out of time on one query may succeed on the next.
+    let text = Some(std::sync::Arc::<str>::from(extract(&bytes)?));
     if let Ok(mut c) = cache.lock() {
         c.set(path, stamp, text.clone());
     }
@@ -729,6 +737,17 @@ pub fn search_pool(index: &[crate::index::IndexedDoc], recent: &[PathBuf]) -> Ve
 
 /// Search rows by name, path and extracted body text. See the module docs.
 pub fn search_documents(rows: &[SearchRow], query: &str, opts: &SearchOptions, cache: &Mutex<TextCache>) -> SearchResponse {
+    search_with_doc_reader(rows, query, opts, cache, None)
+}
+
+/// The app, not the shared index, owns the optional binary Word reader.
+pub fn search_with_doc_reader(
+    rows: &[SearchRow],
+    query: &str,
+    opts: &SearchOptions,
+    cache: &Mutex<TextCache>,
+    reader: Option<fn(&[u8], Duration) -> Option<String>>,
+) -> SearchResponse {
     let mine = if opts.supersede { Some(GENERATION.fetch_add(1, Ordering::SeqCst) + 1) } else { None };
     let needles = terms(query);
     let mut pool: Vec<&SearchRow> = rows
@@ -750,11 +769,16 @@ pub fn search_documents(rows: &[SearchRow], query: &str, opts: &SearchOptions, c
     if needles.is_empty() {
         return SearchResponse {
             results: pool.iter().take(opts.limit).map(|r| hit(r, false, None, 0)).collect(),
+            partial: total > opts.limit,
             total,
             ..Default::default()
         };
     }
     let started = Instant::now();
+    let exact = query.trim().to_lowercase();
+    let rank = |a: &SearchHit, b: &SearchHit| {
+        b.score.cmp(&a.score).then(b.mtime_ms.partial_cmp(&a.mtime_ms).unwrap_or(std::cmp::Ordering::Equal))
+    };
     let mut results = Vec::new();
     let (mut scanned, mut partial) = (0, false);
     for row in pool {
@@ -769,11 +793,21 @@ pub fn search_documents(rows: &[SearchRow], query: &str, opts: &SearchOptions, c
         let path_hit = needles.iter().all(|n| path.contains(n.as_str()));
         let mut body = None;
         let mut body_hit = false;
-        if !partial && byte_limit(row.format) > 0 {
+        let legacy = reader.filter(|_| row.format == FormatKind::Doc);
+        if !partial && (byte_limit(row.format) > 0 || legacy.is_some()) {
             if started.elapsed() > opts.max_time {
                 partial = true;
             } else {
-                body = extract_search_text(&row.path, row.format, cache);
+                body = if let Some(read) = legacy {
+                    cached_text(&row.path, MAX_PACKAGE_BYTES, cache, |bytes| {
+                        let remaining = opts.max_time.saturating_sub(started.elapsed());
+                        if remaining < Duration::from_millis(1) { return None; }
+                        read(bytes, remaining).map(|text| tidy(&text))
+                    })
+                } else {
+                    extract_search_text(&row.path, row.format, cache)
+                };
+                partial |= started.elapsed() > opts.max_time;
                 scanned += 1;
                 if let Some(b) = &body {
                     let lower = b.to_lowercase();
@@ -785,18 +819,21 @@ pub fn search_documents(rows: &[SearchRow], query: &str, opts: &SearchOptions, c
             continue;
         }
         let ex = if body_hit { body.as_deref().and_then(|b| excerpt(b, &needles, 70)) } else { None };
-        let score = if name_hit { 4 } else { 0 } + if body_hit { 2 } else { 0 } + u8::from(path_hit);
+        let exact_hit = name_hit && (name == exact || name.rsplit_once('.').is_some_and(|(stem, _)| stem == exact));
+        let score = 8 * u8::from(exact_hit) + 4 * u8::from(name_hit) + 2 * u8::from(body_hit) + u8::from(path_hit);
         results.push(hit(row, name_hit, ex, score));
-        if results.len() >= opts.limit * 3 {
+        // Keep checking metadata after the body budget is spent.
+        if results.len() >= opts.limit.saturating_mul(3) {
             partial = true;
-            break;
+            results.sort_by(rank);
+            results.truncate(opts.limit);
         }
     }
-    results.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then(b.mtime_ms.partial_cmp(&a.mtime_ms).unwrap_or(std::cmp::Ordering::Equal))
-    });
+    if mine.is_some_and(|g| g != GENERATION.load(Ordering::SeqCst)) {
+        return SearchResponse { superseded: true, scanned, total, partial: true, results: Vec::new() };
+    }
+    results.sort_by(rank);
+    partial |= results.len() > opts.limit;
     results.truncate(opts.limit);
     SearchResponse { results, scanned, total, partial, superseded: false }
 }
@@ -906,6 +943,27 @@ mod tests {
         assert!(c.get(Path::new("/a"), "1").is_none());
         assert!(c.get(Path::new("/b"), "2").is_none(), "stale stamp misses");
         assert_eq!(c.get(Path::new("/b"), "1").unwrap().as_deref(), Some("123456"));
+    }
+
+    #[test]
+    fn exact_name_survives_the_body_cap_and_clipping_is_partial() {
+        let rows: Vec<_> = (0..500).map(|i| {
+            let name = match i {
+                0 => "Budget.doc".to_string(),
+                1 => "Budgets.doc".to_string(),
+                _ => format!("file{i}.doc"),
+            };
+            SearchRow { path: Path::new("/budget").join(&name), dir: "/budget".into(), name, format: FormatKind::Doc, mtime_ms: i as f64 }
+        }).collect();
+        let opts = SearchOptions { limit: 80, supersede: false, ..Default::default() };
+        let cache = Mutex::new(TextCache::default());
+        for count in [79, 80, 81, 240, 241, 500] {
+            let res = search_documents(&rows[..count], "budget", &opts, &cache);
+            assert_eq!(res.results[0].name, "Budget.doc");
+            assert_eq!(res.results.len(), count.min(80));
+            assert_eq!(res.partial, count > 80);
+            assert_eq!(search_documents(&rows[..count], "", &opts, &cache).partial, count > 80);
+        }
     }
 
     #[test]

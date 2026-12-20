@@ -20,7 +20,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
-use markie_core::doc_text::{SHARED_CACHE, SearchOptions, search_documents};
+use markie_core::doc_text::{SHARED_CACHE, SearchOptions, search_with_doc_reader};
 use markie_core::paths;
 use markie_core::projects::folders::{self, FolderNode, History, Item, Target};
 use markie_core::projects::{ProjectsState, filter_taxonomy};
@@ -33,6 +33,43 @@ use crate::themes::Palette;
 const OPEN_KEY: &str = "projects_open_folders_v1";
 /// How many recent files Unsorted offers at most.
 const UNSORTED_RECENT: usize = 60;
+
+/// Only the local native search uses this reader. The remaining search time
+/// bounds the import; a refused file is still discoverable by name and path.
+fn legacy_search_body(bytes: &[u8], remaining: Duration) -> Option<String> {
+    use markie_office::legacy_doc::{DocImportOptions, extract_legacy_doc_text_off_thread};
+    let options = DocImportOptions { timeout: remaining.min(Duration::from_secs(5)), cancel: None };
+    let story = extract_legacy_doc_text_off_thread(bytes, options).ok()?;
+    Some(super::office::doc_text(&story.text))
+}
+
+#[cfg(test)]
+mod legacy_search_tests {
+    use markie_core::doc_text::{SearchOptions, SearchRow, TextCache, search_with_doc_reader};
+    use markie_office::cfb::{DEFAULT_CFB_LIMITS, write_compound_file};
+    use markie_office::legacy_doc::serialize_legacy_doc_plain_story_streams;
+    use std::sync::Mutex;
+
+    #[test]
+    fn legacy_word_search_reads_an_invented_story_without_changing_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meeting.doc");
+        let story = serialize_legacy_doc_plain_story_streams("Agenda\nOrchard allocation", Default::default()).unwrap();
+        let bytes = write_compound_file(&story.streams, DEFAULT_CFB_LIMITS).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let rows = [SearchRow::from_path(&path).unwrap()];
+        let opts = SearchOptions { supersede: false, ..Default::default() };
+        let cache = Mutex::new(TextCache::default());
+        let query = |word: &str| search_with_doc_reader(&rows, word, &opts, &cache, Some(super::legacy_search_body));
+        let result = query("Orchard");
+        assert_eq!(result.results.len(), 1);
+        assert!(result.results[0].excerpt.as_ref().unwrap().text.contains("Orchard"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, b"unreadable").unwrap();
+        assert!(query("Orchard").results.is_empty());
+        assert_eq!(query("meeting").results.len(), 1);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SectionKind {
@@ -1154,7 +1191,7 @@ impl Workspace {
             let resp = cx
                 .background_spawn(async move {
                     let opts = SearchOptions { formats: req.formats, ..Default::default() };
-                    search_documents(&req.pool, &req.text, &opts, &SHARED_CACHE)
+                    search_with_doc_reader(&req.pool, &req.text, &opts, &SHARED_CACHE, Some(legacy_search_body))
                 })
                 .await;
             this.update(cx, |this, cx| {

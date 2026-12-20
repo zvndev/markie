@@ -68,23 +68,22 @@ const FORMATS = new Set<DocFormat>(["markdown", "darkmown", "text"]);
 // Data files the desktop opens as text. The server files them under
 // "markdown" (anything it doesn't recognise is), so the phone reads the name
 // itself rather than render a CSV as a paragraph.
-const PLAIN_TEXT_NAME = /\.(txt|text|log|csv|tsv|json|ya?ml|xml|toml|ini)$/;
+function isLiteralText(name: string): boolean {
+  const type = classifyDocumentFormat(name);
+  return type.representation === "text" && type.kind !== "markdown" && type.kind !== "darkmown";
+}
 
 /** The contract's rule: `.wd` is Darkmown; `.txt`, `.text`, `.log` (and data files) are text; the rest is markdown. */
 export function formatFromName(name: string): DocFormat {
   const lower = String(name ?? "").toLowerCase();
   if (lower.endsWith(".wd")) return "darkmown";
-  if (PLAIN_TEXT_NAME.test(lower)) return "text";
+  if (isLiteralText(lower)) return "text";
   return "markdown";
 }
 
 /** The glyph a document's icon draws: its format, or the data file kind its name says. */
 export function markFormat(doc: { name: string; format: DocFormat }): string {
-  const ext = /\.([a-z0-9]+)$/i.exec(doc.name)?.[1]?.toLowerCase() ?? "";
-  if (ext === "csv" || ext === "tsv") return "csv";
-  if (ext === "json") return "json";
-  if (ext === "xml") return "xml";
-  return doc.format;
+  return isLiteralText(doc.name) ? classifyDocumentFormat(doc.name).kind : doc.format;
 }
 
 /** Whether a save from this account would be taken: owners and editors, or a role the server didn't name. */
@@ -179,7 +178,7 @@ export function privateLinkFor(origin: string, id: string): string {
 }
 
 function parseFormat(value: unknown, name: string): DocFormat {
-  if (PLAIN_TEXT_NAME.test(name.toLowerCase())) return "text";
+  if (isLiteralText(name)) return "text";
   return typeof value === "string" && FORMATS.has(value as DocFormat) ? (value as DocFormat) : formatFromName(name);
 }
 
@@ -313,18 +312,25 @@ export function parsePlatformList(value: unknown): RecentDoc[] {
   return list.slice(0, 1000).map(parsePlatformItem).filter((item): item is RecentDoc => item !== null);
 }
 
-/** The kinds Recent filters by. Each document is in exactly one. */
-export type DocTypeFilter = "all" | "markdown" | "text" | "darkmown" | "word" | "rtf" | "odt" | "data";
+/** Recent offers both broad groups and exact kinds within Word and Data. */
+export type DocTypeFilter = "all" | "markdown" | "text" | "darkmown" | "word" | "rtf" | "odt" | "data"
+  | "doc" | "docx" | "csv" | "json" | "yaml" | "xml";
 
 export const DOC_TYPE_FILTERS: readonly { id: DocTypeFilter; label: string }[] = [
   { id: "all", label: "All types" },
   { id: "markdown", label: "Markdown" },
   { id: "word", label: "Word" },
+  { id: "docx", label: "DOCX" },
+  { id: "doc", label: "DOC" },
   { id: "text", label: "Text" },
   { id: "darkmown", label: "Darkmown" },
   { id: "rtf", label: "Rich Text" },
   { id: "odt", label: "OpenDocument" },
   { id: "data", label: "Data" },
+  { id: "csv", label: "CSV" },
+  { id: "json", label: "JSON" },
+  { id: "yaml", label: "YAML" },
+  { id: "xml", label: "XML" },
 ];
 
 /** Which filter a document falls under, from its own kind. */

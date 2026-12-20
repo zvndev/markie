@@ -54,6 +54,12 @@ describe("new documents", () => {
   });
 
   it("shows data files as text, with their own glyph", () => {
+    for (const name of ["README", "LICENSE", "settings.CFG", "project.ini", "config.toml", "plan.yml"]) {
+      expect(formatFromName(name)).toBe("text");
+      expect(parseCloudDoc({ doc: { id: "d1", name, content: "# literal", version: 1, format: "markdown" } }, ORIGIN).format).toBe("text");
+    }
+    expect(formatFromName("README.md")).toBe("markdown");
+    expect(markFormat({ name: "plan.yml", format: "text" })).toBe("yaml");
     expect(formatFromName("budget.csv")).toBe("text");
     expect(formatFromName("config.yaml")).toBe("text");
     expect(formatFromName("Plan.wd")).toBe("darkmown");

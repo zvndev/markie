@@ -183,6 +183,19 @@ describe("the document platform", () => {
     const { api } = fake(() => ({ status: 404, json: { error: "not found" } }));
     expect(await api.platformRecent()).toEqual([]);
   });
+
+  it.each([401, 403, 413, 429, 500])("doesn't treat a %i as an empty platform", async (status) => {
+    const { api } = fake(() => ({ status, json: { error: "failed" } }));
+    await expect(api.platformRecent()).rejects.toMatchObject({ status });
+  });
+
+  it("rejects an unreadable list and accepts a retry returning no documents", async () => {
+    let failed = true;
+    const { api } = fake(() => ({ json: failed ? {} : { documents: [] } }));
+    await expect(api.platformRecent()).rejects.toMatchObject({ status: 502 });
+    failed = false;
+    expect(await api.platformRecent()).toEqual([]);
+  });
 });
 
 describe("new documents", () => {
@@ -214,6 +227,14 @@ describe("Recent by type", () => {
 
   it("files each document under one type", () => {
     expect(docs.map(docTypeGroup)).toEqual(["markdown", "text", "data", "word", "darkmown"]);
+  });
+
+  it("matches exact kinds as well as their Word and Data groups", () => {
+    const kinds = ["doc", "docx", "csv", "json", "yaml", "xml"] as const;
+    const rows = kinds.map((kind) => row(kind, `Plan.${kind}`, { kind, format: "text" }));
+    for (const kind of kinds) expect(filterRecent(rows, "plan", "all", kind).map((d) => d.kind)).toEqual([kind]);
+    expect(filterRecent(rows, "", "all", "word")).toHaveLength(2);
+    expect(filterRecent(rows, "", "all", "data")).toHaveLength(4);
   });
 
   it("filters by type together with search and the shared filter", () => {

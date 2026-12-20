@@ -126,7 +126,7 @@ export function filterRecent(docs: readonly RecentDoc[], query: string, scope: R
   const words = fold(query).split(/\s+/).filter(Boolean);
   return docs.filter((doc) => {
     if (scope === "shared" && !doc.shared) return false;
-    if (type !== "all" && docTypeGroup(doc) !== type) return false;
+    if (type !== "all" && docTypeGroup(doc) !== type && doc.kind !== type) return false;
     if (!words.length) return true;
     const fields = [fold(doc.name), fold(doc.sharedBy ?? "")];
     return words.every((word) => fields.some((field) => field.includes(word)));

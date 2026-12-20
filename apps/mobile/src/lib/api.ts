@@ -588,19 +588,14 @@ export function createApiClient(options: ApiClientOptions) {
 
     /** Every document-platform file this account can open. Empty on a server without the platform. */
     async platformRecent(): Promise<RecentDoc[]> {
-      let response: HttpResponse;
+      const response = await send("GET", "/api/document-platform/documents", { timeoutMs: 20_000 });
+      if (response.status === 404) return [];
+      const data = parseJson(response.text);
+      if (response.status !== 200) throw errorFor(response.status, data, response.headers);
       try {
-        response = await send("GET", "/api/document-platform/documents", { timeoutMs: 20_000 });
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 0) throw error;
-        return [];
-      }
-      if (response.status === 401) throw new ApiError(401, "Your session has ended. Sign in again.");
-      if (response.status !== 200) return [];
-      try {
-        return parsePlatformList(parseJson(response.text));
+        return parsePlatformList(data);
       } catch {
-        return [];
+        throw new ApiError(502, "The server returned an unreadable document list.");
       }
     },
 

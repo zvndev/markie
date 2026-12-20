@@ -9,8 +9,47 @@ describe("explicit multi-format cloud client", () => {
     const controller = new AbortController();
     const list = await new DocumentCloudClient({ baseUrl: "https://markie.test", token: "session" }, request).list(controller.signal);
     expect(list).toEqual([row]);
-    expect(request).toHaveBeenCalledWith("https://markie.test/api/document-platform/documents", expect.objectContaining({ method: "GET", signal: controller.signal, cache: "no-store" }));
+    expect(request).toHaveBeenCalledWith("https://markie.test/api/document-platform/documents?limit=100", expect.objectContaining({ method: "GET", signal: controller.signal, cache: "no-store" }));
     expect(request.mock.calls[0][1]?.body).toBeUndefined();
+  });
+  it("follows opaque pages, preserving timestamp ties, without accepting queries on arbitrary routes", async () => {
+    const request = vi.fn<typeof fetch>(async (url) => Response.json(String(url).endsWith("&cursor=aA_-")
+      ? { documents: [{ ...row, id: "z" }], nextCursor: null }
+      : { documents: [row], nextCursor: "aA_-" }));
+    const client = new DocumentCloudClient({ baseUrl: "https://markie.test", token: "session" }, request);
+    const controller = new AbortController();
+    expect(await client.list(controller.signal)).toEqual([row, { ...row, id: "z" }]);
+    expect(request.mock.calls[1]).toEqual(["https://markie.test/api/document-platform/documents?limit=100&cursor=aA_-", expect.objectContaining({ signal: controller.signal, method: "GET" })]);
+    await expect(client.call("/documents/one?limit=100")).rejects.toThrow(/route/);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+  it("rejects broken continuation contracts instead of returning incomplete or duplicate rows", async () => {
+    for (const second of [
+      { documents: [row], nextCursor: null },
+      { documents: [{ ...row, id: "z" }] },
+      { documents: [{ ...row, id: "z" }], nextCursor: "same" },
+      { documents: [{ ...row, id: "z" }], nextCursor: "&evil" },
+      { documents: [{ ...row, id: "z" }], nextCursor: "x".repeat(513) },
+      { documents: Array.from({ length: 101 }, (_, i) => ({ ...row, id: String(i) })), nextCursor: null },
+    ]) {
+      const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ documents: [row], nextCursor: "same" })).mockResolvedValueOnce(Response.json(second));
+      await expect(new DocumentCloudClient({ baseUrl: "https://markie.test", token: "session" }, request).list()).rejects.toThrow(/list|identities/);
+      expect(request).toHaveBeenCalledTimes(2);
+    }
+  });
+  it("stops on cancellation and enforces a finite page budget", async () => {
+    const controller = new AbortController();
+    let count = 0;
+    const request = vi.fn<typeof fetch>(async () => {
+      const id = String(++count);
+      if (count === 1) controller.abort();
+      return Response.json({ documents: [{ ...row, id }], nextCursor: id });
+    });
+    const client = new DocumentCloudClient({ baseUrl: "https://markie.test", token: "session" }, request);
+    await expect(client.list(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(count).toBe(1);
+    await expect(client.list()).rejects.toThrow(/100-page/);
+    expect(count).toBe(101);
   });
   it("refuses malformed, oversized, duplicate, private and permissionless metadata", async () => {
     for (const documents of [null, [row, row], Array(1001).fill(row), [{ ...row, role: "admin" }], [{ ...row, role: undefined }], [{ ...row, name: "copy.txt" }], [{ ...row, name: "secret.vault" }], [{ ...row, byteLength: 16777217 }], [{ ...row, updatedAt: -1 }], [{ ...row, format: "html" }], [{ ...row, version: 0 }]]) {

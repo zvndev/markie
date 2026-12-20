@@ -48,7 +48,7 @@ async function importSession(payload: WebDocumentPayload, signal?: AbortSignal):
   };
 }
 
-export function useDocumentWorkspace(services: DocumentWorkspaceServices, keyboardEnabled = true) {
+export function useDocumentWorkspace(services: DocumentWorkspaceServices, keyboardEnabled = true, requestNew?: () => void) {
   const { subscribeCommands } = services;
   const [records, setRecords] = useState<LibraryRecord[]>([]);
   const [session, setSessionState] = useState<DocumentSession | null>(null);
@@ -316,14 +316,16 @@ export function useDocumentWorkspace(services: DocumentWorkspaceServices, keyboa
     });
   }, [capture, persist, run, setConversion, setSession]);
 
-  const saveFile = useCallback(async (saveAs = false) => {
+  const saveRequest = useRef(0);
+  const saveFile = useCallback(async (saveAs: boolean | "export-copy" = false) => {
     const snapshot = capture();
     if (!snapshot) return;
+    const token = ++saveRequest.current;
     const usedHandle = saveAs ? undefined : snapshot.handle;
     if (usedHandle) handleUsers.current.set(usedHandle, (handleUsers.current.get(usedHandle) ?? 0) + 1);
     try { await run("Saving file", async () => {
       const bytes = await serializeDocumentSession(snapshot);
-      const handle = saveAs ? undefined : snapshot.handle;
+      const handle = usedHandle;
       if (handle && snapshot.externalBaseline) {
         const external = await handle.getFile();
         if (external.size !== snapshot.externalBaseline.length) throw new Error("The original file changed outside Markie. Export a new copy to avoid overwriting those changes.");
@@ -336,22 +338,38 @@ export function useDocumentWorkspace(services: DocumentWorkspaceServices, keyboa
       if (!receipt) return;
       if (receipt.method === "download") { setNotice("Download started. Check your Downloads folder. The original file was not marked saved."); return; }
       const current = sessionRef.current;
-      if (current?.id === snapshot.id && current.epoch === snapshot.epoch) setSession({
-        ...current, handle: receipt.handle, externalBaseline: new Uint8Array(bytes), externalGeneration: snapshot.generation,
-      });
-      else releaseHandle(receipt.handle);
+      if (!mounted.current || token !== saveRequest.current || current?.id !== snapshot.id || current.epoch !== snapshot.epoch) {
+        releaseHandle(receipt.handle);
+        if (mounted.current && token === saveRequest.current) setNotice("Saved an earlier document session to file. The current document was not marked saved.");
+        return;
+      }
+      if (saveAs === "export-copy") {
+        releaseHandle(receipt.handle);
+        setNotice(`Exported a copy to ${receipt.name}. The original file was not marked saved.`);
+        return;
+      }
+      // A new recovery generation makes a rename durable even on a clean
+      // document. Keep edits made while the picker was open dirty.
+      const renamed = !handle && receipt.name !== current.name ? 1 : 0;
+      const target = {
+        ...current, name: handle ? current.name : receipt.name, handle: receipt.handle,
+        generation: current.generation + renamed, externalGeneration: snapshot.generation + renamed,
+        externalBaseline: new Uint8Array(bytes),
+      };
+      setSession(target);
       let saved: LibraryRecord | undefined;
-      try { saved = await persist(snapshot); }
+      try { saved = await persist(target); }
       catch (failure) { setError(`The file was saved, but local recovery failed. ${messageOf(failure)}`); }
       if (saved && repositoryRef.current && sessionRef.current?.id === snapshot.id
-        && sessionRef.current.epoch === snapshot.epoch && sessionRef.current.generation === snapshot.generation) {
+        && sessionRef.current.epoch === snapshot.epoch && sessionRef.current.generation === target.externalGeneration
+        && saved.exportedRevision !== saved.revision) {
         const marked = await repositoryRef.current.markExported(saved.id, saved.revision);
         if (marked.ok) { revisions.current.set(saved.id, marked.value); await refresh(); }
       }
       const active = sessionRef.current;
       setNotice(active?.id !== snapshot.id || active.epoch !== snapshot.epoch
         ? "Saved an earlier document session to file. The current document was not marked saved."
-        : active.generation === snapshot.generation ? null : "Saved that file revision. Newer edits still need saving.");
+        : active.generation === target.externalGeneration ? null : "Saved that file revision. Newer edits still need saving.");
     }); } finally {
       if (usedHandle) {
         const remaining = (handleUsers.current.get(usedHandle) ?? 1) - 1;
@@ -456,14 +474,14 @@ export function useDocumentWorkspace(services: DocumentWorkspaceServices, keyboa
     finally { closing.current = false; if (mounted.current) setBusy(null); }
   }, [capture, persist]);
 
-  const commands = useRef({ create, importFile, saveFile });
-  commands.current = { create, importFile, saveFile };
+  const commands = useRef({ requestNew, importFile, saveFile });
+  commands.current = { requestNew, importFile, saveFile };
   useEffect(() => subscribeCommands?.((command) => {
     if (!keyboardEnabledRef.current || conversionRef.current || closing.current) return;
     if (command === "open") void commands.current.importFile();
     else if (command === "save") void commands.current.saveFile();
     else if (command === "save-as") void commands.current.saveFile(true);
-    else if (command === "new") void commands.current.create("docx");
+    else if (command === "new") commands.current.requestNew?.();
   }), [subscribeCommands]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -472,7 +490,10 @@ export function useDocumentWorkspace(services: DocumentWorkspaceServices, keyboa
       const key = event.key.toLowerCase();
       if (key === "s") { event.preventDefault(); void commands.current.saveFile(event.shiftKey); }
       else if (key === "o") { event.preventDefault(); void commands.current.importFile(); }
-      else if (key === "n") { event.preventDefault(); void commands.current.create("docx"); }
+      else if (key === "n" && commands.current.requestNew && !event.shiftKey && !event.defaultPrevented && !event.isComposing) {
+        event.preventDefault();
+        if (!event.repeat) commands.current.requestNew();
+      }
     };
     const onUnload = (event: BeforeUnloadEvent) => {
       capture();

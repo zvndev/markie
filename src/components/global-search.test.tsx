@@ -80,6 +80,14 @@ describe("GlobalSearch", () => {
     expect(screen.queryByTitle("/Users/kirby/Docs/Plans/board.docx")).not.toBeInTheDocument();
   });
 
+  it("distinguishes a partial search from a definitive empty result", async () => {
+    installBridge({ searchDocuments: vi.fn(async () => ({ ...hits, partial: true, results: [] })) });
+    render(<GlobalSearch initialQuery="budget" onOpenPath={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByText("No matches in the files checked")).toBeInTheDocument();
+    expect(screen.getByText(/Partial results/)).toBeInTheDocument();
+    expect(screen.queryByText("Nothing matches")).not.toBeInTheDocument();
+  });
+
   it("explains that cross-file search needs the desktop app", () => {
     installBridge({ searchDocuments: undefined });
     render(<GlobalSearch onOpenPath={vi.fn()} onClose={vi.fn()} />);

@@ -21,6 +21,7 @@ import {
   sharedOutRows,
   timeLabel,
   withPlatform,
+  type RecentCursor,
   type RecentScope,
   type SharedOutDoc,
 } from "../lib/recent";
@@ -41,10 +42,10 @@ interface RecentProps {
   refreshKey: number;
 }
 
-type LoadState = { status: "loading" } | { status: "ready" } | { status: "error"; message: string };
+type LoadState = { status: "loading" } | { status: "ready"; warning?: string } | { status: "error"; message: string };
 
 // The last list this launch saw, so coming back from a document is instant.
-let cached: { origin: string; docs: RecentDoc[]; cursor: string | null; sharedOut: SharedOutDoc[] } | null = null;
+let cached: { origin: string; docs: RecentDoc[]; sharedOut: SharedOutDoc[]; warning?: string } | null = null;
 
 const SCOPES: { id: RecentScope; label: string }[] = [
   { id: "all", label: "All" },
@@ -55,14 +56,15 @@ const SCOPES: { id: RecentScope; label: string }[] = [
 export function RecentScreen({ api, onOpen, onSettings, onNew, onRequests, onUnauthorized, refreshKey }: RecentProps) {
   const warm = cached?.origin === api.origin ? cached : null;
   const [docs, setDocs] = useState<RecentDoc[]>(warm?.docs ?? []);
-  const [cursor, setCursor] = useState<string | null>(warm?.cursor ?? null);
-  const [state, setState] = useState<LoadState>(warm ? { status: "ready" } : { status: "loading" });
+  const [cursor, setCursor] = useState<RecentCursor | null>(null);
+  const pages = useRef(0);
+  const listing = useRef<AbortController | null>(null);
+  const [state, setState] = useState<LoadState>(warm ? { status: "ready", warning: warm.warning } : { status: "loading" });
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<RecentScope>("all");
   const [type, setType] = useState<DocTypeFilter>("all");
   const [loadingMore, setLoadingMore] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const generation = useRef(0);
   // How many shares wait for this account to accept their sender. A server
   // from before requests answers 404, which is simply none.
   const [requestCount, setRequestCount] = useState(0);
@@ -80,62 +82,92 @@ export function RecentScreen({ api, onOpen, onSettings, onNew, onRequests, onUna
   }, [onUnauthorized]);
 
   const load = useCallback(async () => {
-    const run = ++generation.current;
+    listing.current?.abort();
+    listing.current = new AbortController();
+    const { signal } = listing.current;
+    setCursor(null);
+    setLoadingMore(false);
     try {
-      // Word, RTF and OpenDocument files live in the document platform, which
-      // answers with everything at once; the Markdown list pages.
-      void api.shareRequests().then((listed) => { if (run === generation.current) setRequestCount(listed.count); }, () => undefined);
+      // The platform client follows opaque cursors; classic rows page on demand.
+      void api.shareRequests().then((listed) => { if (!signal.aborted) setRequestCount(listed.count); }, () => undefined);
       void api.sharedByMe().then((listed) => {
-        if (run !== generation.current) return;
+        if (signal.aborted) return;
         sharedOutRef.current = listed;
         setSharedOut(listed);
         if (cached?.origin === api.origin) cached = { ...cached, sharedOut: listed };
       }, () => undefined);
-      const [page, platform] = await Promise.all([api.recent({ limit: PAGE_SIZE }), api.platformRecent()]);
-      if (run !== generation.current) return;
-      const next = withPlatform(mergeRecent([], page), platform);
+      const [classic, snapshots] = await Promise.allSettled([api.recent({ limit: PAGE_SIZE }), api.platformRecent(signal)]);
+      if (signal.aborted) return;
+      for (const result of [classic, snapshots]) {
+        if (result.status === "rejected" && result.reason instanceof ApiError && result.reason.status === 401) throw result.reason;
+      }
+      if (classic.status === "rejected" && snapshots.status === "rejected") throw classic.reason;
+      const page = classic.status === "fulfilled" ? classic.value : [];
+      const next = withPlatform(page, snapshots.status === "fulfilled" ? snapshots.value : []);
+      const warning = classic.status === "rejected" ? "Couldn't load Markdown and text documents."
+        : snapshots.status === "rejected" ? "Couldn't load document snapshots, including Word files." : undefined;
       setDocs(next);
+      pages.current = 1;
       setCursor(nextCursor(page));
       setNow(Date.now());
-      setState({ status: "ready" });
-      cached = { origin: api.origin, docs: next, cursor: nextCursor(page), sharedOut: sharedOutRef.current };
+      setState({ status: "ready", warning });
+      cached = { origin: api.origin, docs: next, sharedOut: sharedOutRef.current, warning };
     } catch (error) {
-      if (run === generation.current) handleError(error);
+      if (!signal.aborted) handleError(error);
     }
   }, [api, handleError]);
 
   // Also when this phone made or changed a document behind the list: a
   // queued edit that went out, a second document from "Keep both".
   const changes = offline?.changes ?? 0;
-  useEffect(() => { void load(); }, [load, refreshKey, changes]);
+  useEffect(() => {
+    void load();
+    return () => listing.current?.abort();
+  }, [load, refreshKey, changes]);
 
   const loadMore = useCallback(async () => {
-    if (!cursor || loadingMore || state.status !== "ready") return;
+    const signal = listing.current?.signal;
+    if (!signal || signal.aborted || !cursor || loadingMore || state.status !== "ready") return;
     setLoadingMore(true);
-    const run = generation.current;
     try {
-      const page = await api.recent({ limit: PAGE_SIZE, before: cursor });
-      if (run !== generation.current) return;
+      const page = await api.recent({ limit: PAGE_SIZE, ...cursor });
+      if (signal.aborted) return;
+      const after = nextCursor(page);
+      pages.current++;
+      const stopped = after && (pages.current >= 100 || Date.parse(after.before) > Date.parse(cursor.before)
+        || (after.before === cursor.before && after.beforeId <= cursor.beforeId));
+      const warning = stopped ? "Only part of your document list could be loaded." : state.warning;
       setDocs((current) => {
         const next = mergeRecent(current, page);
-        cached = { origin: api.origin, docs: next, cursor: nextCursor(page), sharedOut: sharedOutRef.current };
+        cached = { origin: api.origin, docs: next, sharedOut: sharedOutRef.current, warning };
         return next;
       });
-      setCursor(nextCursor(page));
+      setCursor(stopped ? null : after);
+      if (stopped) setState({ status: "ready", warning });
     } catch (error) {
+      if (signal.aborted) return;
       if (error instanceof ApiError && error.status === 401) onUnauthorized();
-      // Otherwise the list stays as it is; scrolling to the end retries.
+      else {
+        setCursor(null);
+        setState({ status: "ready", warning: "Couldn't load older documents. The list is incomplete." });
+      }
     } finally {
-      setLoadingMore(false);
+      if (!signal.aborted) setLoadingMore(false);
     }
-  }, [api, cursor, loadingMore, state.status, onUnauthorized]);
+  }, [api, cursor, loadingMore, state, onUnauthorized]);
+
+  // Filtering can hide the last visible row, leaving no scroll event to request more.
+  const searching = scope !== "mine" && (!!query.trim() || type !== "all" || scope === "shared");
+  useEffect(() => {
+    if (searching && cursor && !loadingMore) void loadMore();
+  }, [searching, cursor, loadingMore, loadMore]);
 
   const sharedOutById = useMemo(() => sharedOutIndex(sharedOut), [sharedOut]);
   // "Shared by me" is the server's own list, so it is whole before Recent has paged to its oldest row.
   const mine = useMemo(() => sharedOutRows(sharedOut, docs, api.origin), [sharedOut, docs, api.origin]);
   const pool = scope === "mine" ? mine : docs;
   const visible = useMemo(() => filterRecent(pool, query, scope, type), [pool, query, scope, type]);
-  const typesPresent = useMemo(() => new Set(pool.map((doc) => filterGroup(doc))), [pool]);
+  const typesPresent = useMemo(() => new Set(pool.flatMap((doc) => [filterGroup(doc), doc.kind])), [pool]);
   const sections = useMemo(() => sectionRecent(visible, now), [visible, now]);
   const sharedCount = useMemo(() => docs.filter((doc) => doc.shared).length, [docs]);
 
@@ -202,7 +234,7 @@ export function RecentScreen({ api, onOpen, onSettings, onNew, onRequests, onUna
         </>
       }
       onRefresh={load}
-      onNearEnd={cursor && scope !== "mine" ? () => void loadMore() : undefined}
+      onNearEnd={cursor && !searching && scope !== "mine" ? () => void loadMore() : undefined}
     >
       {requestCount > 0 && onRequests ? (
         <button type="button" className="m-requests-entry" onClick={onRequests}>
@@ -217,13 +249,19 @@ export function RecentScreen({ api, onOpen, onSettings, onNew, onRequests, onUna
       {state.status === "error" && docs.length === 0 ? (
         <div className="m-empty" role="alert">
           <AlertIcon size={30} />
-          <h2>Couldn't load your documents</h2>
+          <h2>Couldn&apos;t load your documents</h2>
           <p>{state.message}</p>
           <button type="button" className="m-button m-button-secondary" onClick={() => { setState({ status: "loading" }); void load(); }}>Try again</button>
         </div>
       ) : null}
       {state.status === "error" && docs.length > 0 ? <p className="m-inline-error" role="status">{state.message} Pull down to try again.</p> : null}
-      {state.status !== "loading" && docs.length === 0 && state.status !== "error" ? (
+      {state.status === "ready" && state.warning ? (
+        <div className="m-inline-error" role="status">
+          <p>{state.warning}</p>
+          <button type="button" className="m-button m-button-secondary" onClick={() => void load()}>Retry</button>
+        </div>
+      ) : null}
+      {state.status === "ready" && !state.warning && docs.length === 0 ? (
         <div className="m-empty">
           <SparkleIcon size={30} />
           <h2>No documents yet</h2>
@@ -231,7 +269,7 @@ export function RecentScreen({ api, onOpen, onSettings, onNew, onRequests, onUna
           <button type="button" className="m-button m-button-primary" onClick={onNew}><PlusIcon size={20} />New document</button>
         </div>
       ) : null}
-      {docs.length > 0 && visible.length === 0 ? (
+      {state.status === "ready" && !state.warning && docs.length > 0 && visible.length === 0 && !(searching && cursor) ? (
         <div className="m-empty m-empty-compact">
           <h2>{query || type !== "all" ? "No matches" : scope === "mine" ? "Nothing shared by you yet" : "Nothing shared with you yet"}</h2>
           <p>{query ? `No document names match "${query}".` : type !== "all" ? "No documents of that type here." : scope === "mine" ? "When you share a document with someone, it appears here." : "When someone shares a document with this account, it appears here."}</p>

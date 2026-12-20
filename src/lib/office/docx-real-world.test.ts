@@ -2,6 +2,7 @@ import { deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { applyDocxOperations, createDocx, exportDocx, getDocxImageBytes, openDocx, replaceDocxRange, replaceDocxText, type DocxDocument } from "./docx";
 import { decodeDocxXml, encodeDocxXml } from "./docx-encoding";
+import { buildDocxPrintHTML, canPrintDocx } from "./docx-print";
 import { readZip, writeZip, zipCrc32, type ZipEntry } from "./zip";
 
 /* Synthetic, invented-text fixtures reproducing the structural shapes common in
@@ -124,6 +125,8 @@ describe("real-world Word packages: inert dependencies ride along verbatim", () 
     const doc = await openDocx(bytes);
     expect(doc.diagnostics.filter((d) => d.severity === "warning")).toEqual([]);
     expect(doc.diagnostics.some((d) => d.code === "unrendered-header-footer" && d.severity === "info")).toBe(true);
+    expect(canPrintDocx(doc)).toBe(false);
+    expect(() => buildDocxPrintHTML(doc)).toThrow(/print view/);
     expect(doc.canEdit).toBe(true);
     expect(await exportDocx(doc)).toEqual(bytes);
     const output = await exportDocx(replaceDocxText(doc, [{ runId: runOf(doc, "Alpha bravo").id, text: "Alpha charlie" }]));

@@ -57,8 +57,7 @@ function wrap(state: DocxEditState, node: XmlElement, content: string): string {
   return `${opening}${content}</${node.name}>`;
 }
 
-export function indexDocxIdentities(state: DocxEditState): void {
-  const root = parseXml(state.source);
+export function indexDocxIdentities(state: DocxEditState, root = parseXml(state.source)): void {
   let paragraphIndex = 0;
   let tableIndex = 0;
   for (const node of xmlDescendants(root)) {
@@ -96,6 +95,11 @@ export function docxInlineText(node: XmlElement, original = false): string {
 }
 
 export function patchDocxSource(state: DocxEditState, patches: readonly DocxPatch[]): DocxEditState {
+  return patchAndIndexDocxSource(state, patches).next;
+}
+
+/** Return the validated tree as well when a caller needs updated source offsets. */
+export function patchAndIndexDocxSource(state: DocxEditState, patches: readonly DocxPatch[]) {
   const sorted = [...patches].sort((a, b) => a.start - b.start);
   for (let i = 0; i < sorted.length; i++) {
     if (sorted[i].start < 0 || sorted[i].end < sorted[i].start || sorted[i].end > state.source.length
@@ -117,8 +121,9 @@ export function patchDocxSource(state: DocxEditState, patches: readonly DocxPatc
   let source = state.source;
   for (const patch of [...sorted].reverse()) source = source.slice(0, patch.start) + patch.text + source.slice(patch.end);
   const next = { source, identities, nextId: state.nextId };
-  indexDocxIdentities(next);
-  return next;
+  const root = parseXml(source);
+  indexDocxIdentities(next, root);
+  return { next, root };
 }
 
 function findNode(state: DocxEditState, root: XmlElement, id: string, kind: string): XmlElement {
@@ -285,6 +290,15 @@ function insertionOffset(state: DocxEditState, root: XmlElement, after: string |
   return paragraph.end;
 }
 
+// Word merges consecutive tables. Non-block markers such as bookmarks do
+// not separate them, but an ordinary editable paragraph does.
+function adjacentTables(body: XmlElement, start: number, end: number) {
+  const blocks = body.children.filter((node) => isWord(node, "p") || isWord(node, "tbl"));
+  const before = blocks.findLast((node) => node.end <= start);
+  const after = blocks.find((node) => node.start >= end);
+  return { before: !!before && isWord(before, "tbl"), after: !!after && isWord(after, "tbl") };
+}
+
 export function applyDocxXmlOperation(state: DocxEditState, operation: DocxOperation): DocxEditState {
   const fields: Record<string, readonly string[]> = {
     "format-run": ["type", "runId", "style"], "format-paragraph": ["type", "paragraphId", "format"],
@@ -330,6 +344,10 @@ export function applyDocxXmlOperation(state: DocxEditState, operation: DocxOpera
       if (parent.children.filter((n) => isWord(n, "p") || isWord(n, "tbl")).length <= 1) {
         throw new DocxError("invalid-edit", "Keep at least one paragraph in a document or table cell.");
       }
+      if (parent === body) {
+        const { before, after } = adjacentTables(body, paragraph.start, paragraph.end);
+        if (before && after) throw new DocxError("invalid-edit", "Keep one paragraph between tables so Word opens them separately.");
+      }
       patch = { start: paragraph.start, end: paragraph.end, text: "" };
       break;
     }
@@ -344,7 +362,10 @@ export function applyDocxXmlOperation(state: DocxEditState, operation: DocxOpera
       const tableRows = Array.from({ length: rows }, (_, r) => element(root.namespace, "tr", {}, Array.from({ length: columns }, (_, c) => element(root.namespace, "tc", {},
         element(root.namespace, "tcPr", {}, element(root.namespace, "tcW", { w: cellWidth, type: "dxa" })) + element(root.namespace, "p", {}, textRun(root.namespace, operation.cells?.[r]?.[c] ?? "")))).join(""))).join("");
       const start = insertionOffset(state, root, operation.afterParagraphId);
-      patch = { start, end: start, text: element(root.namespace, "tbl", {}, element(root.namespace, "tblPr", {}, element(root.namespace, "tblW", { w: cellWidth * columns, type: "dxa" })) + grid + tableRows) };
+      const table = element(root.namespace, "tbl", {}, element(root.namespace, "tblPr", {}, element(root.namespace, "tblW", { w: cellWidth * columns, type: "dxa" })) + grid + tableRows);
+      const { before, after } = adjacentTables(body, start, start);
+      const separator = before || after ? element(root.namespace, "p", {}, textRun(root.namespace, "")) : "";
+      patch = { start, end: start, text: (before ? separator : "") + table + (after ? separator : "") };
       break;
     }
     case "delete-table": {

@@ -70,7 +70,7 @@ export function createDocumentLibrary(storage: LibraryStorageAdapter, options: L
   });
   return {
     persistence: storage.persistence,
-    get(id) { return protect(() => { validateId(id); return storage.execute("readonly", limits, (snapshot) => ({ value: cloneNullable(readState(snapshot).byId.get(id)) })); }); },
+    get(id) { return protect(() => { validateId(id); return storage.execute("readonly", limits, (snapshot) => ({ value: cloneNullable(readState(snapshot).byId.get(id)) }), id); }); },
     list(query: LibraryQuery = {}) {
       return protect(() => {
         queryLibraryRecords([], query);
@@ -95,7 +95,7 @@ export function createDocumentLibrary(storage: LibraryStorageAdapter, options: L
       });
     },
     listRecovery(id) {
-      return protect(() => { validateId(id); return storage.execute("readonly", limits, (snapshot) => ({ value: readState(snapshot).recovery.filter((r) => r.documentId === id).sort((a, b) => b.revision - a.revision).map(cloneRecovery) })); });
+      return protect(() => { validateId(id); return storage.execute("readonly", limits, (snapshot) => ({ value: readState(snapshot).recovery.filter((r) => r.documentId === id).sort((a, b) => b.revision - a.revision).map(cloneRecovery) }), id); });
     },
     restoreRecovery(id, recoveryRevision, expectedRevision) {
       return protect(() => {

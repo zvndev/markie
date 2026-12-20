@@ -45,17 +45,19 @@ function WritingTypeButton({ type, first, onCreate }: {
       data-new-document-format={type.format}
       aria-label={ARIA_LABEL[type.format] ?? `New ${type.label} document`}
       onClick={() => onCreate(type.format)}
-      className={`group relative flex min-h-[138px] items-start gap-3.5 overflow-hidden rounded-[14px] border border-border/80 bg-surface-2/60 p-4 text-left shadow-[inset_0_1px_rgba(255,255,255,0.05),0_3px_12px_rgba(0,0,0,0.08)] transition hover:-translate-y-px hover:border-foreground/25 hover:bg-accent/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--status-blue)] ${type.featured ? "sm:col-span-2" : ""}`}
+      className={`group relative flex min-h-[76px] items-center gap-3 overflow-hidden rounded-[14px] border border-border/80 bg-surface-2/60 px-3 py-2.5 text-left shadow-[inset_0_1px_rgba(255,255,255,0.05),0_3px_12px_rgba(0,0,0,0.08)] transition motion-safe:hover:-translate-y-px hover:border-foreground/25 hover:bg-accent/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--status-blue)] sm:min-h-[138px] sm:items-start sm:gap-3.5 sm:p-4 ${type.featured ? "sm:col-span-2" : ""}`}
     >
-      <DocumentFormatMark format={type.format} size={type.featured ? "lg" : "md"} />
+      <span className="flex w-10 shrink-0 items-center justify-center sm:w-auto">
+        <DocumentFormatMark format={type.format} size={type.featured ? "lg" : "md"} />
+      </span>
       <span className="min-w-0 flex-1 pt-0.5">
-        <span className="flex flex-col items-start gap-1.5">
+        <span className="flex flex-wrap items-center gap-1.5 sm:flex-col sm:items-start">
           <span className="whitespace-nowrap text-[15px] font-semibold leading-none text-foreground">{type.label}</span>
           <span className="rounded-full border border-border/80 bg-background/45 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted">{type.extension}</span>
         </span>
-        <span className="mt-2 block max-w-[34ch] text-[12.5px] leading-snug text-muted">{type.description}</span>
+        <span className="mt-1.5 block max-w-[34ch] text-[12.5px] leading-snug text-muted sm:mt-2">{type.description}</span>
       </span>
-      <span aria-hidden="true" className="absolute bottom-3 right-3 flex h-6 w-6 items-center justify-center rounded-full border border-border/70 text-[13px] text-muted opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100">→</span>
+      <span aria-hidden="true" className="absolute bottom-3 right-3 hidden h-6 w-6 items-center justify-center rounded-full border border-border/70 text-[13px] text-muted opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100 sm:flex">→</span>
     </button>
   );
 }
@@ -78,7 +80,7 @@ function DataTypeButton({ type, onCreate }: {
           <span className="text-[13.5px] font-semibold leading-none text-foreground">{type.label}</span>
           <span className="font-mono text-[10px] text-muted">{type.extension}</span>
         </span>
-        <span className="mt-1.5 block truncate text-[11.5px] text-muted">{type.description}</span>
+        <span className="mt-1.5 block text-[11.5px] leading-snug text-muted sm:truncate">{type.description}</span>
       </span>
       <span aria-hidden="true" className="shrink-0 text-muted opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100">→</span>
     </button>
@@ -102,6 +104,17 @@ export function NewDocumentModal({ onCreate, onClose, footer }: {
   }, []);
 
   const moveFocus = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === "Tab") {
+      const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+        'button, a[href], input, select, textarea, [tabindex], [contenteditable="true"]',
+      )).filter((node) => node.tabIndex >= 0 && !node.matches(':disabled, input[type="hidden"]') && !node.closest("[hidden], [inert]"));
+      const first = controls[0], last = controls.at(-1);
+      if (document.activeElement === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+      return;
+    }
     if (event.key === "Escape") {
       event.stopPropagation();
       onClose();

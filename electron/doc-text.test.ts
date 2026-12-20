@@ -98,6 +98,18 @@ describe("excerpt", () => {
 });
 
 describe("searchDocuments", () => {
+  it.each([79, 80, 81, 240, 241, 500])("ranks the oldest exact name across %i matches and reports clipping", async (count) => {
+    const rows = Array.from({ length: count }, (_, i) => {
+      const name = i === 0 ? "Budget.doc" : i === 1 ? "Budgets.doc" : `file${i}.doc`;
+      return { path: `/budget/${name}`, name, dir: "/budget", format: "doc", mtimeMs: i };
+    });
+    const result = await searchDocuments(rows, "budget", { limit: 80 });
+    expect(result.results).toHaveLength(Math.min(80, count));
+    expect(result.results[0].name).toBe("Budget.doc");
+    expect(result.partial).toBe(count > 80);
+    expect((await searchDocuments(rows, "", { limit: 80 })).partial).toBe(count > 80);
+  });
+
   it("finds a phrase inside a DOCX, RTF and Markdown file and filters by type", async () => {
     const dir = tempDir();
     const docx = write(dir, "board.docx", await exportDocx(await createDocx("Northwind budget approved")), 3000);

@@ -10,11 +10,20 @@ afterEach(() => { document.documentElement.removeAttribute("style"); delete docu
 
 describe("display-only Word run colors", () => {
   it("keeps authored colors exactly when they already read on the page", () => {
-    expect(displayRunColor("CC0000", DARK)).toBe("#cc0000");
+    expect(displayRunColor("FF0000", DARK)).toBe("#ff0000");
     expect(displayRunColor("cc0000", LIGHT)).toBe("#cc0000");
-    expect(displayRunColor("336699", DARK)).toBe("#336699");
+    expect(displayRunColor("336699", LIGHT)).toBe("#336699");
     expect(displayRunColor("000000", LIGHT)).toBe("#000000");
     expect(displayRunColor("ffffff", DARK)).toBe("#ffffff");
+  });
+
+  it.each([["cc0000", "#f50000"], ["336699", "#407fbf"]])("nudges %s above body-text contrast without mirroring it", (authored, expected) => {
+    const before = contrastRatio(rgb(`#${authored}`), rgb(DARK));
+    expect(before).toBeGreaterThanOrEqual(3);
+    expect(before).toBeLessThan(4.5);
+    const painted = displayRunColor(authored, DARK);
+    expect(painted).toBe(expected);
+    expect(contrastRatio(rgb(painted), rgb(DARK))).toBeGreaterThanOrEqual(4.5);
   });
 
   it("hands near-black and near-white neutrals to the theme text color", () => {

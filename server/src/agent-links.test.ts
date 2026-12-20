@@ -840,7 +840,17 @@ test("recent lists owned and shared documents newest first, with origin, role an
   const page2 = await call("GET", `/api/docs/recent?limit=2&before=${encodeURIComponent(page1.data.docs[1].updatedAt)}`, { token: dave.token });
   assert.deepEqual(page2.data.docs.map((d: { id: string }) => d.id), [ownApp]);
 
-  for (const q of ["limit=0", "limit=101", "limit=x", "before=yesterday", "before=2026-13-45T99:99:99Z"]) {
+  const tiedAt = "2026-10-03T10:00:00.000Z";
+  at(ownAgent.data.id, tiedAt);
+  const tied = [fromBob, ownAgent.data.id].sort();
+  const start = await call("GET", "/api/docs/recent?limit=1", { token: dave.token });
+  assert.equal(start.data.docs[0].id, tied[0]);
+  const path = "/api/docs/recent?limit=2&before=" + encodeURIComponent(tiedAt);
+  const next = await call("GET", path + "&beforeId=" + tied[0], { token: dave.token });
+  assert.deepEqual(next.data.docs.map((d: { id: string }) => d.id), [tied[1], ownApp]);
+  const legacy = await call("GET", path, { token: dave.token });
+  assert.deepEqual(legacy.data.docs.map((d: { id: string }) => d.id), [ownApp]);
+  for (const q of ["limit=0", "limit=101", "limit=x", "before=yesterday", "before=2026-13-45T99:99:99Z", "beforeId=x", "before=" + tiedAt + "&beforeId="]) {
     assert.equal((await call("GET", `/api/docs/recent?${q}`, { token: dave.token })).status, 400, q);
   }
   assert.equal((await call("GET", "/api/docs/recent")).status, 401);

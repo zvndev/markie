@@ -58,6 +58,20 @@ describe("original DOCX immutable rich operations", () => {
     expect((await reopened(changed)).pageLayout).toMatchObject({ marginTopPoints: -36, marginBottomPoints: -18, orientation: "landscape" });
   });
 
+  it.each([true, false])("keeps neighboring tables separate in Word (append: %s)", async (append) => {
+    const original = await createDocx("Before");
+    const insert = (value: string) => ({
+      type: "insert-table" as const, rows: 1, columns: 1, cells: [[value]],
+      ...(append ? {} : { afterParagraphId: original.paragraphs[0].id }),
+    });
+    const saved = await reopened(applyDocxOperations(original, [insert("A"), insert("B")]));
+    expect(saved.blocks.map((b) => b.kind)).toEqual(["paragraph", "table", "paragraph", "table"]);
+    expect(saved.tables[0].rows[0].cells[0].paragraphs[0].text).toBe(append ? "A" : "B");
+    const separator = saved.blocks[2];
+    if (separator.kind !== "paragraph") throw new Error("Missing table separator");
+    expect(() => applyDocxOperations(saved, [{ type: "delete-paragraph", paragraphId: separator.paragraphId }])).toThrow(/between tables/);
+  });
+
   it("creates rectangular tables in body order, edits cells and deletes the table safely", async () => {
     const original = await createDocx("Before\nAfter");
     const doc = applyDocxOperations(original, [{ type: "insert-table", afterParagraphId: original.paragraphs[0].id, rows: 2, columns: 2, cells: [["A", "B"], ["C", "D"]] }]);

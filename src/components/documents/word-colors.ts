@@ -14,9 +14,9 @@ import { THEME_APPLIED_EVENT } from "@/lib/theme";
 type Rgb = readonly [number, number, number];
 
 /** Below this the authored color is treated as unreadable on the page. */
-export const MIN_RUN_CONTRAST = 3;
+export const MIN_RUN_CONTRAST = 4.5;
 /** An adapted color is pushed at least this far, so it reads as body text. */
-export const ADAPTED_RUN_CONTRAST = 4.5;
+export const ADAPTED_RUN_CONTRAST = MIN_RUN_CONTRAST;
 
 export function parseCssColor(value: string | null | undefined): Rgb | null {
   const raw = value?.trim().toLowerCase() ?? "";
@@ -70,7 +70,8 @@ function fromHsl(hue: number, saturation: number, lightness: number): Rgb {
  * editor relies on: it records the painted style and rejects any edit whose
  * span style no longer matches it.
  *
- * - Readable as authored (contrast >= 3:1): keep it exactly.
+ * - Readable as authored (contrast >= 4.5:1): keep it exactly.
+ * - Between 3:1 and 4.5:1: step from the authored lightness without mirroring.
  * - Near-black or near-white neutral: use the theme's own text color.
  * - Anything else: keep hue and saturation, mirror lightness to the page's
  *   readable side, then step further until it reaches 4.5:1.
@@ -80,12 +81,14 @@ export function displayRunColor(authored: string, background: string | null | un
   if (!color) return "";
   const literal = toHex(color);
   const page = parseCssColor(background);
-  if (!page || contrastRatio(color, page) >= MIN_RUN_CONTRAST) return literal;
+  if (!page) return literal;
+  const contrast = contrastRatio(color, page);
+  if (contrast >= MIN_RUN_CONTRAST) return literal;
   const [hue, saturation, lightness] = toHsl(color);
   const chroma = (Math.max(...color) - Math.min(...color)) / 255;
-  if (chroma < 0.1 && (lightness <= 0.25 || lightness >= 0.75)) return "var(--foreground)";
+  if (contrast < 3 && chroma < 0.1 && (lightness <= 0.25 || lightness >= 0.75)) return "var(--foreground)";
   const darkPage = contrastRatio([255, 255, 255], page) > contrastRatio([0, 0, 0], page);
-  let next = darkPage ? Math.max(lightness, 1 - lightness) : Math.min(lightness, 1 - lightness);
+  let next = contrast >= 3 ? lightness : darkPage ? Math.max(lightness, 1 - lightness) : Math.min(lightness, 1 - lightness);
   let candidate = fromHsl(hue, saturation, next);
   while (contrastRatio(candidate, page) < ADAPTED_RUN_CONTRAST && (darkPage ? next < 1 : next > 0)) {
     next = darkPage ? Math.min(1, next + 0.02) : Math.max(0, next - 0.02);

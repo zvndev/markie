@@ -33,7 +33,7 @@ export interface WebExportProps {
   read: () => string;
   /** The document rendered to HTML (Markdown and text), for PDF and HTML. */
   html?: () => string;
-  /** The original file's bytes, when they are not just the text (Word, RTF, ODT). */
+  /** Native Office bytes or text with the original encoding and line endings. */
   original?: () => Promise<Uint8Array>;
   /** The Markdown style the document is drawn in here, so the HTML and the PDF are drawn the same. */
   markdownStyle?: unknown;
@@ -178,11 +178,12 @@ export function WebExportMenu({ name, source, read, html, original, markdownStyl
         <svg {...ICON}><polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" /></svg>
         Web page (.html)
       </button> : null}
+      {source === "office" && formats.length ? <p className="max-w-[230px] px-3 py-1 text-[11px] text-muted">Conversions below use extracted text only. Choose Original to keep formatting and images.</p> : null}
       {formats.map((format) => <button key={format.id} type="button" role="menuitem" data-export={format.id} className={item} onClick={() => void downloadAs(format.id)}>
         <svg {...ICON}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="8" y1="13" x2="16" y2="13" /><line x1="8" y1="17" x2="13" y2="17" /></svg>
         {format.label}
       </button>)}
-      {formats.some((format) => format.id === "rtf" || format.id === "odt") ? <p role="note" className="mt-1 max-w-[230px] border-t border-border px-3 pt-2 text-[11px] leading-relaxed text-muted">{EXPORT_FORMAT_NOTE} PDF opens your browser&apos;s print sheet: choose Save as PDF.</p> : null}
+      {formats.some((format) => format.id === "rtf" || format.id === "odt") ? <p role="note" className="mt-1 max-w-[230px] border-t border-border px-3 pt-2 text-[11px] leading-relaxed text-muted">{EXPORT_FORMAT_NOTE}{html ? " PDF opens your browser’s print sheet: choose Save as PDF." : null}</p> : null}
     </div> : null}
     {error ? <p role="alert" className="markie-menu-panel absolute right-0 top-full z-50 mt-1.5 w-60 rounded-lg px-3 py-2 text-[11.5px] text-foreground">{error} <button type="button" className="underline" onClick={() => setError(null)}>Dismiss</button></p> : null}
     {layer}

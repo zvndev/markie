@@ -40,6 +40,30 @@ test("version-2 snapshots preserve exact bytes, metadata and opaque server IDs",
   const original = await (await f.request(`/documents/${first.id}/history/1`)).json(); assert.equal(original.document.data, first.data);
 });
 
+test("snapshot pages recheck permissions and accept only bounded, canonical cursors", async (t) => {
+  const f = fixture(); t.after(() => f.db.close());
+  const older = await created(f);
+  f.clock.value++;
+  const newer = await created(f);
+  for (const item of [older, newer]) f.store.addMember("owner", item.id, { userId: "viewer", role: "viewer" });
+  assert.deepEqual(Object.keys(await (await f.request("/documents")).json()), ["documents"]);
+  const page = async (user: string, cursor = "") => (await f.request("/documents?limit=1" + (cursor ? "&cursor=" + cursor : ""), user)).json();
+  const first = await page("viewer");
+  assert.equal(first.documents[0].id, newer.id);
+  assert.ok(first.nextCursor);
+  const second = await page("viewer", first.nextCursor);
+  assert.equal(second.documents[0].id, older.id);
+  assert.equal(second.nextCursor, null);
+  f.store.removeMember("owner", older.id, "viewer");
+  for (const user of ["viewer", "stranger"]) assert.deepEqual(await page(user, first.nextCursor), { documents: [], nextCursor: null });
+  assert.equal((await f.request("/documents?limit=1", null)).status, 401);
+  for (const q of ["limit=", "limit=0", "limit=101", "limit=1.5", "limit=1e1", "limit=1&limit=2", "cursor=" + first.nextCursor,
+    "limit=1&cursor=", "limit=1&cursor=bogus", "limit=1&cursor=" + "a".repeat(513), "limit=1&cursor=" + first.nextCursor + "=",
+    "limit=1&cursor=" + first.nextCursor + "&cursor=bad"]) {
+    assert.equal((await f.request("/documents?" + q)).status, 400, q);
+  }
+});
+
 test("RTF, ODT and Darkmown snapshots round-trip as ordinary byte documents", async (t) => {
   const f = fixture(); t.after(() => f.db.close());
   for (const [name, format, body] of [["memo.rtf", "rtf", "{\\rtf1 hello}"], ["report.odt", "odt", "PK fake odt"], ["counter.wd", "darkmown", "# wd"]] as const) {

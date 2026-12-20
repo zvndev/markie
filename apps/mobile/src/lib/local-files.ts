@@ -7,9 +7,7 @@
 // android/.../LocalFilesPlugin.java) holds the permissions and does the safe
 // writing. This side decides what a file is and what may be written back:
 //
-//   - Only text is saved in place. A Word, RTF, OpenDocument or HTML file
-//     opens as a converted copy, and that text is never written over the
-//     original.
+//   - Office originals use the rich codec. Converted text never replaces them.
 //   - A text file is written back in the encoding it came in (UTF-8, with or
 //     without a mark, or UTF-16) and with the line endings it had. A file
 //     that isn't valid text is refused, never repaired.
@@ -18,7 +16,8 @@
 import { registerPlugin } from "@capacitor/core";
 import { classifyDocumentFormat, decodeTextDocument, encodeTextDocument, type TextEncoding } from "@/lib/document-formats";
 import type { DocFormat } from "./docs";
-import { decodeIncomingFile, IncomingFileError, type IncomingFile } from "./incoming-file";
+import { decodeIncomingFile, IncomingFileError, MAX_INCOMING_BYTES, type IncomingFile } from "./incoming-file";
+import type { RichDocument } from "@/lib/office/rich-text-types";
 
 /** Something the person let Markie use: one file, or a folder and everything in it. */
 export interface LocalGrant {
@@ -85,7 +84,19 @@ interface TextShape {
   crlf: boolean;
 }
 
-/** A local file, open. `content` is what the reader and the editor show. */
+/** The opened rich document and the original bytes for exact sharing and explicit imports. */
+export interface LocalOffice {
+  ref: LocalRef;
+  name: string;
+  office: RichDocument;
+  bytes: Uint8Array;
+  /** No write baseline for a read-only grant or unsupported document. */
+  hash: string | null;
+}
+
+export type LocalOriginal = LocalOffice | LocalDocument;
+
+/** A text file or converted copy. */
 export interface LocalDocument {
   ref: LocalRef;
   /** The file's own name on the device. */
@@ -190,6 +201,8 @@ export interface LocalFiles {
   /** A granted folder's subfolders and documents: folders first, then by name. */
   list(grantId: string, entry: string | null): Promise<LocalEntry[]>;
   open(ref: LocalRef): Promise<LocalDocument>;
+  openOriginal(ref: LocalRef): Promise<LocalOriginal>;
+  saveOffice(doc: LocalOffice, draft: RichDocument): Promise<LocalOffice>;
   /**
    * Writes the text back to the file and returns the document as it now
    * stands. Throws "changed" when the file no longer holds what was opened,
@@ -204,6 +217,14 @@ export interface LocalFiles {
 
 export function createLocalFiles(plugin: LocalFilesPlugin): LocalFiles {
   const ref = (grantId: string, entry: string | null) => (entry === null ? { grantId } : { grantId, entry });
+  const readFile = async (where: LocalRef) => {
+    try {
+      const read = await plugin.read(ref(where.grantId, where.entry));
+      return { ...read, bytes: base64ToBytes(read.data) };
+    } catch (error) {
+      throw asLocalError(error, "Markie couldn't read that file.");
+    }
+  };
 
   const files: LocalFiles = {
     async pickDocument() {
@@ -242,13 +263,40 @@ export function createLocalFiles(plugin: LocalFilesPlugin): LocalFiles {
     },
 
     async open(where) {
-      let read: Awaited<ReturnType<LocalFilesPlugin["read"]>>;
+      const { name, bytes, hash, writable } = await readFile(where);
+      return decodeLocalFile(where, name, bytes, hash, writable);
+    },
+
+    async openOriginal(where) {
+      const { name, bytes, hash, writable } = await readFile(where);
+      const kind = classifyDocumentFormat(name).kind;
+      if (kind !== "docx" && kind !== "rtf" && kind !== "odt") return decodeLocalFile(where, name, bytes, hash, writable);
+      if (bytes.length > MAX_INCOMING_BYTES) throw new LocalFileError("too-large", MESSAGES["too-large"]);
       try {
-        read = await plugin.read(ref(where.grantId, where.entry));
-      } catch (error) {
-        throw asLocalError(error, "Markie couldn't read that file.");
+        const { openRichDocument } = await import("@/lib/office/rich-document");
+        const office = await openRichDocument(kind, bytes);
+        return { ref: where, name, bytes, office, hash: writable && office.canEdit && hash ? hash : null };
+      } catch {
+        // Some files outside the editor's subset still have a readable text preview.
+        return decodeLocalFile(where, name, bytes, hash, false);
       }
-      return decodeLocalFile(where, read.name, base64ToBytes(read.data), read.hash, read.writable);
+    },
+
+    async saveOffice(doc, draft) {
+      const { sameRichSource, exportRichDocument, openRichDocument } = await import("@/lib/office/rich-document");
+      if (!doc.hash || !doc.office.canEdit || !draft.canEdit || !sameRichSource(doc.office, draft) || classifyDocumentFormat(doc.name).kind !== draft.format) {
+        throw new LocalFileError("read-only", "This document can't be saved over the original.");
+      }
+      const bytes = await exportRichDocument(draft);
+      if (bytes.length > MAX_INCOMING_BYTES) throw new LocalFileError("too-large", MESSAGES["too-large"]);
+      const office = await openRichDocument(draft.format, bytes);
+      if (!office.canEdit || office.text !== draft.text) throw new LocalFileError("failed", "The edited file couldn't be reopened faithfully.");
+      try {
+        const written = await plugin.write({ ...ref(doc.ref.grantId, doc.ref.entry), data: bytesToBase64(bytes), baseHash: doc.hash });
+        return { ...doc, bytes, office, hash: written.hash };
+      } catch (error) {
+        throw asLocalError(error, "Couldn't save. Your changes are still here.");
+      }
     },
 
     async save(doc, text, { overwrite = false } = {}) {

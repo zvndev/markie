@@ -28,7 +28,7 @@ describe("ordinary Cloud sidebar snapshots", () => {
     view.rerender(<DocumentCloudLibrary query={{ ...query, search: "unfetched body" }} onOpen={onOpen} />);
     expect(screen.getByText("No snapshots match these filters")).toBeVisible();
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0]).toEqual(["https://markie.test/api/document-platform/documents", expect.objectContaining({ method: "GET" })]);
+    expect(request.mock.calls[0]).toEqual(["https://markie.test/api/document-platform/documents?limit=100", expect.objectContaining({ method: "GET" })]);
   });
   it("hides old rows immediately on account/server changes and rejects late results", async () => {
     const pending: { resolve: (response: Response) => void; signal?: AbortSignal | null }[] = [];

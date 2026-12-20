@@ -501,13 +501,15 @@ export function createOfflineApi(api: ApiClient, store: OfflineSession, { now = 
       }
     },
 
-    async platformRecent() {
+    async platformRecent(signal) {
       try {
-        const rows = await net(() => api.platformRecent());
+        const rows = await net(() => api.platformRecent(signal));
+        signal?.throwIfAborted();
         await store.putList({ platform: rows }).catch(() => undefined);
         return rows;
       } catch (error) {
-        if (!isUnavailable(error)) throw error;
+        signal?.throwIfAborted();
+        if (!isUnavailable(error) || (error instanceof ApiError && error.code === "invalid-document-list")) throw error;
         const list = await store.getList().catch(() => null);
         if (!list) throw error;
         return list.platform;

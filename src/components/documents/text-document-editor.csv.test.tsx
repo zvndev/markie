@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { createDocumentSession, restoreDocumentText } from "@/lib/document-session";
@@ -15,6 +16,31 @@ async function csvSession() {
 }
 
 describe("a CSV in the documents workspace", () => {
+  it.each([",", "\t"])("shares undo across grid, toolbar and text (%j)", async (delimiter) => {
+    const initial = await csvSession();
+    const original = ["color,id", "red,1", "green,2"].join("\r\n").replaceAll(",", delimiter);
+    function Host() {
+      const [text, setText] = useState(original);
+      return <TextDocumentEditor session={{ ...initial, text, name: delimiter === "," ? "a.csv" : "a.tsv" }}
+        onChange={setText} onRestoreText={setText} onFlushReady={vi.fn()} />;
+    }
+    render(<Host />);
+    const grid = screen.getByRole("grid");
+    const clear = (color: string) => {
+      fireEvent.mouseDown(within(grid).getByText(color));
+      fireEvent.keyDown(grid, { key: "Delete" });
+    };
+    clear("red");
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(within(grid).getByText("red")).toBeInTheDocument();
+    clear("green");
+    fireEvent.keyDown(grid, { key: "z", ctrlKey: true });
+    expect(screen.getByRole("button", { name: "Redo" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Redo" }));
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    expect(screen.getByLabelText("Document text")).toHaveValue(original.replace("green", "").replaceAll("\r", ""));
+  });
+
   it("opens as the table, with the text one switch away", async () => {
     render(<TextDocumentEditor session={await csvSession()} onChange={vi.fn()} onFlushReady={vi.fn()} />);
     const grid = screen.getByRole("grid");

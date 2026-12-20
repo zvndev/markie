@@ -82,6 +82,65 @@ test("shared placement requires ACL, is independent per user, never grants permi
   assert.throws(() => f.store.get("viewer", doc.id), /not found/);
 });
 
+test("placed snapshot lists and history have bounded query counts, including shared files", async (t) => {
+  const f = fixture({ maxDocumentsPerOwner: 1000 }); t.after(() => f.db.close());
+  const shared = f.store.create("owner", payload());
+  for (let version = 1; version < 20; version++) f.store.update("owner", shared.id, payload("data", version));
+  f.store.addMember("owner", shared.id, { userId: "viewer", role: "editor" });
+  const destination = f.areas.create("viewer", "Work");
+  f.areas.setPlacement("viewer", "markdown", shared.id, destination.id);
+  const personal = f.areas.ensureDefault("viewer");
+  assert.equal(f.store.list("viewer")[0].areaId, personal.id, "missing snapshot placement is lazily created");
+  assert.equal(f.areas.getPlacement("viewer", "snapshot", shared.id)?.areaId, personal.id);
+  f.db.prepare("UPDATE cloud_document_placements SET area_id = ? WHERE user_uid = 'viewer' AND kind = 'snapshot'").run(shared.areaId!);
+  assert.equal(f.store.list("viewer")[0].areaId, personal.id, "a stale foreign destination is repaired, not exposed");
+  f.areas.setPlacement("viewer", "snapshot", shared.id, destination.id);
+  const input = payload();
+  for (let i = 0; i < 999; i++) f.store.create("viewer", input);
+
+  const prepare = t.mock.method(f.db, "prepare");
+  const rows = f.store.list("viewer");
+  assert.equal(rows.length, 1000);
+  assert.equal(prepare.mock.callCount(), 1);
+  assert.equal(rows.find((row) => row.id === shared.id)?.areaId, destination.id);
+  assert.equal(rows.filter((row) => row.role === "owner" && row.areaId === personal.id).length, 999);
+  prepare.mock.resetCalls();
+  const history = f.store.history("viewer", shared.id);
+  assert.equal(history.length, 20);
+  assert.ok(history.every((row) => row.areaId === destination.id && row.role === "editor"));
+  assert.equal(prepare.mock.callCount(), 3);
+  prepare.mock.restore();
+
+  const last = f.store.create("viewer", input);
+  assert.throws(() => f.store.list("viewer"), { status: 413, code: "limit-exceeded" });
+  const path = "/api/document-platform/documents";
+  assert.equal((await f.request(path, "viewer")).status, 413);
+  const expected = [...rows.map((row) => row.id), last.id].sort();
+  f.store.create("stranger", input);
+  f.db.exec("UPDATE dp_documents SET updated_at=1000000");
+  const seen: string[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < 11; page++) {
+    const response = await f.request(path + "?limit=100" + (cursor ? "&cursor=" + cursor : ""), "viewer");
+    assert.equal(response.status, 200);
+    const { documents, nextCursor } = await response.json();
+    assert.equal(documents.length, page === 10 ? 1 : 100);
+    for (const row of documents) {
+      assert.equal(row.data, undefined);
+      assert.equal(row.areaId, row.id === shared.id ? destination.id : personal.id);
+      assert.equal(row.role, row.id === shared.id ? "editor" : "owner");
+      seen.push(row.id);
+    }
+    if (page === 10) assert.equal(nextCursor, null);
+    else assert.match(nextCursor, /^[A-Za-z0-9_-]{1,512}$/);
+    cursor = nextCursor;
+  }
+  assert.deepEqual(seen, expected);
+  f.store.removeMember("owner", shared.id, "viewer");
+  assert.equal(f.store.list("viewer").length, 1000);
+  assert.throws(() => f.store.history("viewer", shared.id), { status: 404 });
+});
+
 test("area separation never partitions account snapshot count/storage quotas", (t) => {
   const f = fixture({ maxDocumentsPerOwner: 1, maxStoredBytesPerOwner: 7 }); t.after(() => f.db.close());
   const one = f.areas.create("owner", "One"), two = f.areas.create("owner", "Two"), doc = f.store.create("owner", payload("abc", 0, one.id));

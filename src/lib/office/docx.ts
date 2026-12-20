@@ -11,7 +11,7 @@
 import { DEFAULT_ZIP_LIMITS, readZip, resolveZipLimits, writeZip, type ZipEntry, type ZipLimits } from "./zip";
 import { escapeXmlText, parseXml, xmlAttribute, xmlDescendants, XML_NAMESPACE, type XmlElement } from "./xml";
 import { DocxError, type DocxDiagnostic, type DocxRun, type DocxParagraph, type DocxDocument, type DocxTextEdit, type DocxOperation } from "./docx-types";
-import { applyDocxXmlOperation, docxInlineText, docxPageLayout, indexDocxIdentities, patchDocxSource, type DocxPatch } from "./docx-edit";
+import { applyDocxXmlOperation, docxInlineText, docxPageLayout, indexDocxIdentities, patchAndIndexDocxSource, type DocxPatch } from "./docx-edit";
 import { docxEntries, docxPart, ensureDocxNamedStyle, readDocxStyles, readDocxRunStyle, docxStyleResolver } from "./docx-parts";
 import { decodeDocxXml, encodeDocxXml, type DocxXmlEncoding } from "./docx-encoding";
 import { applyDocxCommentOperation, inspectDocxComments } from "./docx-comments";
@@ -49,11 +49,20 @@ interface State extends DocxMediaState, DocxRevisionState {
   originalSource: string;
   runNodes: Map<string, XmlElement>;
   originalRunNodes: Map<string, { text: string; xml: string }>;
+  plainTextOnly?: boolean;
+  noteParagraphs?: ReadonlyMap<string, string>;
   limits: ZipLimits;
   /** Original byte encodings of XML parts that were not plain UTF-8. */
   encodings: ReadonlyMap<string, DocxXmlEncoding>;
 }
 const states = new WeakMap<DocxDocument, State>();
+
+/** Derived snapshots share a private copy of the original package. Opening
+ * identical bytes a second time creates a different document session. */
+export function isSameDocxSource(a: DocxDocument, b: DocxDocument): boolean {
+  const source = states.get(a);
+  return !!source && source.original === states.get(b)?.original;
+}
 
 function word(node: XmlElement, name?: string): boolean {
   return (node.namespace === W || node.namespace === W_STRICT) && (!name || node.localName === name);
@@ -167,7 +176,7 @@ function contentTypes(root: XmlElement, parts: Map<string, ZipEntry>): Map<strin
 const allowedChildren: Record<string, readonly string[]> = {
   document: ["body"], body: ["p", "tbl", "sectPr", "bookmarkStart", "bookmarkEnd"],
   p: ["pPr", "commentRangeStart", "bookmarkStart", "bookmarkEnd", "r", "hyperlink", "ins", "del", "commentRangeEnd", "proofErr"],
-  r: ["rPr", "t", "delText", "br", "tab", "cr", "commentReference", "drawing", "pict", "lastRenderedPageBreak", "fldChar", "instrText"],
+  r: ["rPr", "t", "delText", "br", "tab", "cr", "commentReference", "footnoteReference", "endnoteReference", "drawing", "pict", "lastRenderedPageBreak", "fldChar", "instrText"],
   hyperlink: ["r"], ins: ["r"], del: ["r"],
   tbl: ["tblPr", "tblGrid", "tr"], tr: ["trPr", "tblPrEx", "tc"], tc: ["tcPr", "p"],
 };
@@ -177,6 +186,7 @@ const allowedAttributes: Record<string, readonly string[]> = {
   t: [], delText: [], instrText: [], tab: [], cr: [], lastRenderedPageBreak: [],
   br: ["type", "clear"], fldChar: ["fldCharType", "dirty", "fldLock"],
   commentRangeStart: ["id"], commentRangeEnd: ["id"], commentReference: ["id"],
+  footnoteReference: ["id"], endnoteReference: ["id"],
   bookmarkStart: ["id", "name", "colFirst", "colLast", "displacedByCustomXml"], bookmarkEnd: ["id", "displacedByCustomXml"],
   ins: ["id", "author", "date"], del: ["id", "author", "date"],
   hyperlink: ["history", "tooltip", "anchor", "docLocation", "tgtFrame"],
@@ -232,7 +242,7 @@ function safeHorizontalRules(root: XmlElement): XmlElement[] {
 
 /** Generator templates ship footnotes/endnotes parts holding only separator
  * stubs. Those carry no user content, so the part may ride along untouched;
- * a single real note entry makes the package read-only again. */
+ * real notes require a distinct reference and preservation check below. */
 function isSeparatorOnlyNotes(root: XmlElement, kind: "footnotes" | "endnotes"): boolean {
   const noteName = kind === "footnotes" ? "footnote" : "endnote";
   if (!word(root, kind) || root.children.length > 8) return false;
@@ -265,7 +275,58 @@ const BINARY_DEPENDENCIES = new Set(["image", "thumbnail", "font"]);
 /** A header/footer is preserved, not shown. Pending tracked changes or comment
  * anchors in it would be invisible review state, so those stay read-only. */
 function hasStoryReviewState(root: XmlElement): boolean {
-  return xmlDescendants(root).some((n) => word(n) && (["ins", "del", "moveFrom", "moveTo", "commentRangeStart", "commentReference"].includes(n.localName) || n.localName.endsWith("PrChange")));
+  return xmlDescendants(root).some((n) => word(n) && (["ins", "del", "moveFrom", "moveTo", "commentRangeStart", "commentRangeEnd", "commentReference"].includes(n.localName) || n.localName.endsWith("PrChange")));
+}
+
+// Only direct body paragraphs with dedicated reference runs qualify. Match
+// every reference to exactly one normal entry in its own story, not by order.
+function inspectNoteAnchors(root: XmlElement, story: XmlElement | undefined, name: "footnote" | "endnote", referenceCount: number): XmlElement[] | undefined {
+  const reference = name + "Reference";
+  if (!story || !word(story, name + "s") || story.namespace !== root.namespace || hasStoryReviewState(story)) return;
+  const otherNamespace = root.namespace === W ? W_STRICT : W;
+  if (xmlDescendants(story).some((node) => node.namespace === otherNamespace
+    || node.attributes.some((attr) => attr.namespace === otherNamespace))) return;
+  const ids = new Set<string>();
+  const all = new Set<string>();
+  for (const note of story.children) {
+    const id = xmlAttribute(note, "id", note.namespace);
+    // Require canonical decimal IDs even on separators: "01" and "1"
+    // otherwise compare differently here but name the same Word note.
+    if (!word(note, name) || !id || !/^(?:0|-?[1-9]\d{0,9})$/.test(id) || all.has(id)) return;
+    all.add(id);
+    const type = xmlAttribute(note, "type", note.namespace) ?? "normal";
+    if (["separator", "continuationSeparator", "continuationNotice"].includes(type)) continue;
+    if (type !== "normal" || !wholeNumber(id) || !child(note, "p")) return;
+    ids.add(id);
+  }
+  if (ids.size !== referenceCount) return;
+  const anchors: XmlElement[] = [];
+  for (const p of child(root, "body")!.children.filter((n) => word(n, "p"))) {
+    let anchored = false;
+    for (const run of p.children.filter((n) => word(n, "r"))) {
+      const marker = child(run, reference);
+      if (!marker) continue;
+      if (run.children.filter((n) => !word(n, "rPr")).length !== 1 || !ids.delete(xmlAttribute(marker, "id", marker.namespace) ?? "")) return;
+      anchored = true;
+    }
+    if (anchored) {
+      if (hasStoryReviewState(p)) return;
+      anchors.push(p);
+    }
+  }
+  return ids.size ? undefined : anchors;
+}
+
+function checkNotePreservation(state: State, root: XmlElement) {
+  if (!state.noteParagraphs?.size) return;
+  let preserved = 0;
+  for (const p of child(root, "body")!.children) {
+    const xml = state.noteParagraphs.get(state.identities.get(p.start)!);
+    if (xml && state.source.slice(p.start, p.end) === xml) preserved++;
+  }
+  if (preserved !== state.noteParagraphs.size || state.partOverrides.size || state.deletedParts.size) {
+    throw new DocxError("unsupported-edit", "This change would affect a protected note paragraph or another package part. Edit surrounding text instead.");
+  }
 }
 
 function wholeNumber(value: string | undefined): boolean {
@@ -347,6 +408,9 @@ function unsupportedMarkup(root: XmlElement, safeDrawings: readonly XmlElement[]
         || (names.includes(`${node.localName}Pr`) && names[0] !== `${node.localName}Pr`)))) return node.name;
     if (node.localName === "r" && names.includes("commentReference") && (names.includes("t") || names.filter((n) => n === "commentReference").length !== 1)) return node.name;
     if (node.localName === "tbl") {
+      // A section break in a cell could disappear with the enclosing table,
+      // taking its note numbering, headers and page setup with it.
+      if (xmlDescendants(node).some((n) => word(n, "sectPr"))) return "w:sectPr inside a table";
       const rows = node.children.filter((n) => word(n, "tr"));
       // Rows must cover the declared grid (cell gridSpan plus row gridBefore/
       // gridAfter). Some generators write an empty tblGrid and let Word derive
@@ -368,9 +432,16 @@ function unsupportedMarkup(root: XmlElement, safeDrawings: readonly XmlElement[]
   return undefined;
 }
 
+function plainParagraph(node: XmlElement): boolean {
+  const run = node.children[0], text = run?.children[0];
+  return node.children.length === 1 && word(run, "r")
+    && run.children.length === 1 && word(text, "t") && !text.children.length;
+}
+
 function snapshot(state: State, diagnostics: readonly DocxDiagnostic[], metadata: Readonly<Record<string, string>>, revision: number): DocxDocument {
   const root = parseXml(state.source);
-  indexDocxIdentities(state);
+  indexDocxIdentities(state, root);
+  checkNotePreservation(state, root);
   const editable = !diagnostics.some((d) => d.severity === "warning");
   const revisionInspection = inspectDocxRevisions(state);
   const hyperlinks = inspectDocxHyperlinks(state);
@@ -385,6 +456,7 @@ function snapshot(state: State, diagnostics: readonly DocxDiagnostic[], metadata
     const styleId = value(child(child(p, "pPr"), "pStyle"));
     const inheritedParagraph = resolvedStyles.paragraph(styleId);
     const pendingParagraph = revisionInspection.ranges.some((range) => range.paragraph.start === p.start);
+    const protectedNote = state.noteParagraphs?.has(state.identities.get(p.start)!);
     const allRuns = xmlDescendants(p).filter((n) => word(n, "r"));
     const readRun = (r: XmlElement, original = false): DocxRun => {
       if (!state.identities.has(r.start)) state.identities.set(r.start, `r~${state.nextId++}`);
@@ -399,7 +471,7 @@ function snapshot(state: State, diagnostics: readonly DocxDiagnostic[], metadata
       // read-only and verbatim while the rest of the document stays editable.
       const texts = r.children.filter((n) => word(n, "t"));
       const sourceText = cachedTextRun(r) ? texts.map((n) => n.text).join("") : texts.length === 1 ? textNode!.text : undefined;
-      const textEditable = !!textNode && text === sourceText && !fields.runs.has(r.start);
+      const textEditable = !protectedNote && !!textNode && text === sourceText && !fields.runs.has(r.start);
       if (textEditable && !tracked && !pendingParagraph) state.runNodes.set(id, textNode!);
       const props = child(r, "rPr"), style = Object.freeze(readDocxRunStyle(props));
       return Object.freeze({ id, text, style, resolvedStyle: resolvedStyles.run(styleId, value(child(props, "rStyle")), style, props, text), canEdit: editable && textEditable && !tracked && !original && !pendingParagraph,
@@ -447,6 +519,12 @@ function snapshot(state: State, diagnostics: readonly DocxDiagnostic[], metadata
     return paragraph;
   });
   const body = child(root, "body")!;
+  // No nested stories, properties, ranges, fields or derived markers can
+  // depend on the edited text in this shape. All other shapes rebuild.
+  const direct = body.children.filter((node) => word(node, "p"));
+  state.plainTextOnly = editable && direct.length === paragraphs.length
+    && body.children.every((node) => word(node, "p") || word(node, "sectPr"))
+    && direct.every((p, i) => plainParagraph(p) && paragraphs[i].runs[0]?.canEdit);
   const tables = body.children.filter((n) => word(n, "tbl")).map((table) => Object.freeze({
     id: state.identities.get(table.start)!, rows: Object.freeze(table.children.filter((n) => word(n, "tr")).map((row) => Object.freeze({
       cells: Object.freeze(row.children.filter((n) => word(n, "tc")).map((cell) => Object.freeze({
@@ -522,10 +600,13 @@ export async function openDocx(input: Uint8Array, options: Partial<ZipLimits> = 
   if (source === undefined || !root || !word(root, "document") || root.children.filter((n) => word(n, "body")).length !== 1) {
     throw new DocxError("missing-document", "Word document body is missing or malformed.");
   }
+  const noteCounts = { footnote: 0, endnote: 0 };
   for (const [name, xmlRoot] of roots) {
     if (name.endsWith(".rels")) continue;
     const ids = new Set(relationships.get(name)?.map((r) => r.id));
     for (const node of xmlDescendants(xmlRoot)) {
+      if (name === mainPart && word(node, "footnoteReference")) noteCounts.footnote++;
+      if (name === mainPart && word(node, "endnoteReference")) noteCounts.endnote++;
       for (const attribute of node.attributes) {
         if ((attribute.namespace === R || attribute.namespace === R_STRICT) && !ids.has(attribute.value)) {
           throw new DocxError("invalid-relationships", `Unresolved relationship reference in ${name}.`);
@@ -559,8 +640,29 @@ export async function openDocx(input: Uint8Array, options: Partial<ZipLimits> = 
     ...SAFE_EXTENSION_DEPENDENCIES,
     `${REL}/metadata/core-properties`, `${REL}/metadata/thumbnail`,
   ]);
+  const noteParagraphs = new Map<string, string>();
+  const protectedStories = new Set<Relationship>();
+  for (const name of ["footnote", "endnote"] as const) {
+    if (!noteCounts[name]) continue;
+    const kind = name + "s";
+    const links = relationships.get(mainPart)?.filter((rel) => !rel.external && [R, R_STRICT].some((ns) => rel.type === ns + "/" + kind)) ?? [];
+    const link = links.length === 1 ? links[0] : undefined;
+    const story = link && types.get(link.target) === "application/vnd.openxmlformats-officedocument.wordprocessingml." + kind + "+xml"
+      ? roots.get(link.target) : undefined;
+    const anchors = inspectNoteAnchors(root, story, name, noteCounts[name]);
+    if (!anchors) {
+      diagnostics.push({ code: "unsupported-note", severity: "warning", part: mainPart,
+        message: `Read-only: ${name} references or note content could not be safely matched. Export the unchanged original.` });
+    } else if (anchors.length && link) {
+      protectedStories.add(link);
+      for (const p of anchors) noteParagraphs.set(initialMediaState.identities.get(p.start)!, source.slice(p.start, p.end));
+    }
+  }
+  if (noteParagraphs.size) diagnostics.push({ code: "protected-notes", severity: "info",
+    message: "Paragraphs with footnotes or endnotes are locked. Edit surrounding text or export the DOCX to view and print notes in Word." });
   for (const [part, rels] of relationships) {
     for (const rel of rels) {
+      if (protectedStories.has(rel)) continue;
       const kind = rel.type.slice(rel.type.lastIndexOf("/") + 1);
       // A hyperlink destination is never fetched, loaded or executed here; it is
       // preserved verbatim and only a vetted http(s)/mailto target is surfaced.
@@ -600,7 +702,7 @@ export async function openDocx(input: Uint8Array, options: Partial<ZipLimits> = 
       if (namespaces.has(node.namespace) && !node.children.length) metadata[node.localName] = node.text;
     }
   }
-  const state: State = { ...initialMediaState, original, originalSource: source, runNodes: new Map(), originalRunNodes: new Map(), limits, encodings };
+  const state: State = { ...initialMediaState, original, originalSource: source, runNodes: new Map(), originalRunNodes: new Map(), limits, encodings, noteParagraphs };
   indexDocxIdentities(state);
   const revisionInspection = inspectDocxRevisions(state);
   if (revisionInspection.problem) diagnostics.push({ code: "unsupported-revisions", severity: "warning", message: `Read-only: ${revisionInspection.problem}` });
@@ -618,24 +720,59 @@ export async function openDocx(input: Uint8Array, options: Partial<ZipLimits> = 
   return document;
 }
 
+function plainTextSnapshot(document: DocxDocument, state: State, root: XmlElement, edit: DocxTextEdit): DocxDocument | undefined {
+  const paragraphs = [...document.paragraphs];
+  const nodes = child(root, "body")!.children.filter((node) => word(node, "p"));
+  if (nodes.length !== paragraphs.length) return;
+  let changed = false;
+  for (const [i, node] of nodes.entries()) {
+    const paragraph = paragraphs[i], run = paragraph.runs[0];
+    if (!plainParagraph(node) || state.identities.get(node.start) !== paragraph.id) return;
+    const r = node.children[0], t = r.children[0];
+    if (state.identities.get(r.start) !== run.id || !paragraph.originalRuns) return;
+    state.runNodes.set(run.id, t);
+    if (run.id !== edit.runId) continue;
+    const text = t.text;
+    if (text !== edit.text) return;
+    // Script changes can select a different font even with no direct formatting.
+    const resolvedStyle = docxStyleResolver(state).run(undefined, undefined, run.style, undefined, text);
+    paragraphs[i] = Object.freeze({ ...paragraph, text, originalText: text,
+      runs: Object.freeze([Object.freeze({ ...run, text, resolvedStyle })]),
+      originalRuns: Object.freeze([Object.freeze({ ...paragraph.originalRuns[0], text, resolvedStyle })]),
+    });
+    changed = true;
+  }
+  if (!changed) return;
+  const text = paragraphs.map((p) => p.text).join("\n");
+  const result = Object.freeze({ ...document, paragraphs: Object.freeze(paragraphs), text, originalText: text,
+    revision: document.revision + 1, modified: state.source !== state.originalSource || state.partOverrides.size > 0 || state.deletedParts.size > 0,
+  });
+  states.set(result, state);
+  return result;
+}
+
 /** Edits are atomic, snapshot-local and only target supported run IDs. */
 export function replaceDocxText(document: DocxDocument, edits: readonly DocxTextEdit[]): DocxDocument {
   let state = states.get(document);
   if (!state) throw new DocxError("invalid-session", "DOCX snapshot did not originate from this engine.");
   if (!document.canEdit) throw new DocxError("read-only", "This package cannot be safely edited by the current engine.");
   // Validate identities before treating an identical-text edit as a no-op.
-  const currentRuns = new Map(document.paragraphs.flatMap((paragraph) => paragraph.runs.map((run) => [run.id, run] as const)));
+  const currentRuns = state.plainTextOnly ? state.runNodes
+    : new Map(document.paragraphs.flatMap((paragraph) => paragraph.runs.map((run) => [run.id, run] as const)));
   if (new Set(edits.map((edit) => edit.runId)).size !== edits.length || edits.some((edit) => !state!.runNodes.has(edit.runId))) throw new DocxError("invalid-edit", "Unknown or duplicate run ID.");
   if (edits.every((edit) => edit.text === currentRuns.get(edit.runId)?.text)) return document;
   // Only the edited paragraphs' proofing/page caches are invalidated; every
   // other byte of the part is left exactly as it was.
-  const editedParagraphs = xmlDescendants(parseXml(state.source)).filter((p) => word(p, "p")
-    && edits.some((edit) => { const node = state!.runNodes.get(edit.runId)!; return node.start > p.start && node.end < p.end; }));
-  state = invalidateDocxDerived(state, true, editedParagraphs.map(({ start, end }) => ({ start, end })));
-  // Derived page markers may have split one logical run into several t nodes.
-  // Re-index text targets after coalescing, retaining the original run IDs.
-  const refreshed = snapshot({ ...state, runNodes: new Map() }, document.diagnostics, document.metadata, document.revision);
-  state = states.get(refreshed)!;
+  if (!state.plainTextOnly) {
+    const editedParagraphs = xmlDescendants(parseXml(state.source)).filter((p) => word(p, "p")
+      && edits.some((edit) => { const node = state!.runNodes.get(edit.runId)!; return node.start > p.start && node.end < p.end; }));
+    const invalidated = invalidateDocxDerived(state, true, editedParagraphs.map(({ start, end }) => ({ start, end })));
+    // Only coalesced/removed markers can change the indexed text offsets.
+    if (invalidated !== state) {
+      const refreshed = snapshot({ ...invalidated, runNodes: new Map() }, document.diagnostics, document.metadata, document.revision);
+      state = states.get(refreshed)!;
+    }
+  }
   const seen = new Set<string>();
   const patches: DocxPatch[] = [];
   for (const edit of edits) {
@@ -656,9 +793,13 @@ export function replaceDocxText(document: DocxDocument, edits: readonly DocxText
     const text = original?.text === edit.text ? original.xml : `${opening}${escapeXmlText(edit.text)}</${node.name}>`;
     patches.push({ start: node.start, end: node.end, text });
   }
-  const next = patchDocxSource(state, patches);
+  const { next, root } = patchAndIndexDocxSource(state, patches);
   if (encoder.encode(next.source).length > state.limits.maxEntryBytes) {
     throw new DocxError("edit-limit", "Text edits exceed the document-part size limit.");
+  }
+  if (state.plainTextOnly && edits.length === 1) {
+    const updated = plainTextSnapshot(document, { ...state, ...next, runNodes: new Map() }, root, edits[0]);
+    if (updated) return updated;
   }
   return snapshot({ ...state, ...next, runNodes: new Map() }, document.diagnostics, document.metadata, document.revision + 1);
 }
@@ -672,6 +813,9 @@ export function replaceDocxRange(document: DocxDocument, range: RichTextRange, t
   escapeXmlText(text);
   const [start, end] = normalizeDocxRange(document.paragraphs, range);
   const first = document.paragraphs.findIndex((p) => p.id === start.paragraphId), last = document.paragraphs.findIndex((p) => p.id === end.paragraphId);
+  if (state.noteParagraphs?.size && document.paragraphs.slice(first, last + 1).some((p) => state.noteParagraphs!.has(p.id))) {
+    throw new DocxError("unsupported-edit", "This selection includes a paragraph with a protected footnote or endnote.");
+  }
   const selected = document.paragraphs.slice(first, last + 1).map((p, i, items) => p.text.slice(i === 0 ? start.offset : 0, i === items.length - 1 ? end.offset : undefined)).join("\n");
   if (selected === text) return { document, selection: { anchor: end, focus: end } };
   // Derived-cache invalidation is immutable; failures never alter the input.
@@ -754,6 +898,7 @@ export function applyDocxOperations(document: DocxDocument, operations: readonly
     const breaks = inspectDocxPageBreaks(next);
     if (breaks.problem) throw new DocxError("unsupported-page-break", breaks.problem);
     const nextRoot = parseXml(next.source);
+    checkNotePreservation(next, nextRoot);
     const unsupported = unsupportedMarkup(nextRoot, [...media.images.map((image) => image.drawing), ...safeHorizontalRules(nextRoot)]);
     if (unsupported) throw new DocxError("unsupported-edit", `Operation produced unsupported markup: ${unsupported}.`);
     const revisions = inspectDocxRevisions(next);
@@ -776,7 +921,11 @@ export async function exportDocx(document: DocxDocument): Promise<Uint8Array> {
     : state.encodings.has(part.name) && state.partOverrides.has(part.name) ? { name: part.name, data: reencode(part.name, utf8.decode(part.data)) } : part), state.limits);
   // Re-read output before releasing it; size/relationship/XML guarantees apply
   // equally to output. This is not an independent Word fidelity verifier.
-  await openDocx(bytes, state.limits);
+  const reopened = await openDocx(bytes, state.limits);
+  if (state.noteParagraphs?.size && (!reopened.canEdit || reopened.text !== document.text
+    || states.get(reopened)?.noteParagraphs?.size !== state.noteParagraphs.size)) {
+    throw new DocxError("unsupported-edit", "The exported document did not preserve its text and protected note paragraphs.");
+  }
   return bytes;
 }
 

@@ -14,13 +14,8 @@ export interface Match {
   to: number;
 }
 
-// Word characters for the whole-word option. Deliberately includes digits and
-// underscore, matching what every other editor treats as one word.
-const WORD = /[\p{L}\p{N}_]/u;
-
-function isWordChar(ch: string | undefined): boolean {
-  return !!ch && WORD.test(ch);
-}
+// Combining marks belong to the word, including when the base is astral.
+const WORD = "[\\p{L}\\p{M}\\p{N}_]";
 
 // Matches are non-overlapping and found left to right: searching "aa" in "aaaa"
 // gives two matches, not three. Overlapping matches cannot be stepped through
@@ -34,26 +29,14 @@ export function findMatches(
   const { caseSensitive = false, wholeWord = false } = options;
   // The query is always literal. Someone searching for "a.b" means those three
   // characters, and a document full of markdown is full of regex punctuation.
-  const haystack = caseSensitive ? text : text.toLowerCase();
-  const needle = caseSensitive ? query : query.toLowerCase();
-
+  // Match on the original string: lowercasing İ, for example, changes its
+  // length and invalidates every subsequent editor offset.
+  const literal = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = wholeWord ? `(?<!${WORD})${literal}(?!${WORD})` : literal;
+  const search = new RegExp(pattern, caseSensitive ? "gu" : "giu");
   const matches: Match[] = [];
-  let from = 0;
-  for (;;) {
-    const at = haystack.indexOf(needle, from);
-    if (at === -1) break;
-    const end = at + needle.length;
-    const boundaried =
-      !wholeWord ||
-      (!isWordChar(text[at - 1]) && !isWordChar(text[end]));
-    if (boundaried) {
-      matches.push({ from: at, to: end });
-      from = end;
-    } else {
-      // Step by one, not by the match length: "cat" inside "concatenate" must
-      // not hide a real "cat" that starts one character later.
-      from = at + 1;
-    }
+  for (const match of text.matchAll(search)) {
+    matches.push({ from: match.index, to: match.index + match[0].length });
   }
   return matches;
 }

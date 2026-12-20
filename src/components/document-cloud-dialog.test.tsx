@@ -227,7 +227,7 @@ describe("explicit ordinary cloud sharing", () => {
     const bytes = new TextEncoder().encode("synthetic account-A cloud body");
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
     const snapshot = { schemaVersion: 2, id: "cloud-a", name: "private-a.txt", role: "owner", version: 1, format: "text", createdAt: 1, updatedAt: 2, byteLength: bytes.length, encoding: "base64", data: btoa(String.fromCharCode(...bytes)), sha256: [...digest].map((b) => b.toString(16).padStart(2, "0")).join("") };
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/documents") ? { documents: [snapshot] } : { document: snapshot })));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/documents?limit=100") ? { documents: [snapshot], nextCursor: null } : { document: snapshot })));
     const file = { name: "local.txt", bytes: new TextEncoder().encode("separate local body") };
     const view = render(<DocumentCloudDialog file={file} onClose={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "Browse cloud documents" }));
@@ -254,7 +254,7 @@ describe("explicit ordinary cloud sharing", () => {
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
       return { schemaVersion: 2, id, name: `${id}.txt`, role: "owner", version: 1, format: "text", createdAt: 1, updatedAt: 2, byteLength: bytes.length, encoding: "base64", data: btoa(String.fromCharCode(...bytes)), sha256: [...digest].map((b) => b.toString(16).padStart(2, "0")).join("") };
     }));
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/documents") ? { documents: snapshots } : { document: snapshots.find((item) => url.endsWith(`/${item.id}`)) })));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/documents?limit=100") ? { documents: snapshots, nextCursor: null } : { document: snapshots.find((item) => url.endsWith(`/${item.id}`)) })));
     render(<DocumentCloudDialog file={{ name: "local.txt", bytes: new Uint8Array() }} onClose={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "Browse cloud documents" }));
     fireEvent.click(await screen.findByRole("button", { name: /a.txt · owner/ }));

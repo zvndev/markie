@@ -88,7 +88,7 @@ export function sharedOutLabel(doc: Pick<SharedOutDoc, "memberCount" | "pendingC
   return null;
 }
 
-/** Rows from the document platform, folded into the list: everything it has, since it does not page. */
+/** Fold all successfully fetched platform pages into the list. */
 export function withPlatform(docs: readonly RecentDoc[], platform: readonly RecentDoc[]): RecentDoc[] {
   return mergeRecent(docs.filter((doc) => doc.store !== "platform"), platform);
 }
@@ -105,10 +105,16 @@ export function mergeRecent(existing: readonly RecentDoc[], incoming: readonly R
   return [...byId.values()].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.name.localeCompare(b.name));
 }
 
-/** The `before` cursor for the next page, or null when this page was the last. */
-export function nextCursor(page: readonly RecentDoc[], limit = PAGE_SIZE): string | null {
+export interface RecentCursor { before: string; beforeId: string }
+
+/** The server orders by time descending and id ascending, not by display name. */
+export function nextCursor(page: readonly RecentDoc[], limit = PAGE_SIZE): RecentCursor | null {
   if (page.length < limit || page.length === 0) return null;
-  return page.reduce((oldest, doc) => (Date.parse(doc.updatedAt) < Date.parse(oldest) ? doc.updatedAt : oldest), page[0].updatedAt);
+  const last = page.reduce((oldest, doc) => {
+    const delta = Date.parse(doc.updatedAt) - Date.parse(oldest.updatedAt);
+    return delta < 0 || (delta === 0 && doc.id > oldest.id) ? doc : oldest;
+  });
+  return { before: last.updatedAt, beforeId: last.id };
 }
 
 function fold(value: string): string {
@@ -126,7 +132,7 @@ export function filterRecent(docs: readonly RecentDoc[], query: string, scope: R
   const words = fold(query).split(/\s+/).filter(Boolean);
   return docs.filter((doc) => {
     if (scope === "shared" && !doc.shared) return false;
-    if (type !== "all" && docTypeGroup(doc) !== type) return false;
+    if (type !== "all" && docTypeGroup(doc) !== type && doc.kind !== type) return false;
     if (!words.length) return true;
     const fields = [fold(doc.name), fold(doc.sharedBy ?? "")];
     return words.every((word) => fields.some((field) => field.includes(word)));

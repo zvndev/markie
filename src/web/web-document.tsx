@@ -10,12 +10,12 @@
 // never merged over. In a live session the stored copy is written from the
 // room by one client, under the shared policy in src/lib/live-snapshot.ts.
 import "@/components/documents/document-workspace.css";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Editor } from "@tiptap/react";
 import { collabWsBase, getAuthToken, getServerURL, sharesClient } from "@/lib/auth-client";
 import { colorForName, initials, type CollabConfig, type PeerUser } from "@/lib/collab";
 import { appearanceKey, appearanceVars, DEFAULT_APPEARANCE, normalizeAppearance, type DocAppearance } from "@/lib/doc-appearance";
-import { createDocumentSession, editDocumentText, type DocumentSession } from "@/lib/document-session";
+import { createDocumentSession, editDocumentText, preserveDocumentNewlines, type DocumentSession } from "@/lib/document-session";
 import { decodeTextDocument, encodeTextDocument, type DecodedTextDocument } from "@/lib/document-formats";
 import { exportRichDocument, openRichDocument, type RichDocument } from "@/lib/office/rich-document";
 import { useRichSafety } from "@/lib/use-rich-safety";
@@ -63,6 +63,7 @@ export interface OpenDoc {
   text: string;
   /** Platform text formats: how the bytes were encoded, kept on save. */
   textMetadata: DecodedTextDocument | null;
+  originalBytes?: Uint8Array;
   /** Word, RTF and OpenDocument. */
   office: RichDocument | null;
 }
@@ -81,10 +82,11 @@ export async function loadDoc(id: string): Promise<OpenDoc | null> {
   }
   if (kind === "unsupported") return { store: "platform", id, name: platform.name, version: platform.version, role: platform.role, kind, text: "", textMetadata: null, office: null };
   const metadata = decodeTextDocument(platform.bytes);
-  return { store: "platform", id, name: platform.name, version: platform.version, role: platform.role, kind, text: metadata.text, textMetadata: metadata, office: null };
+  return { store: "platform", id, name: platform.name, version: platform.version, role: platform.role, kind, text: metadata.text, textMetadata: metadata, originalBytes: platform.bytes, office: null };
 }
 
 export interface WebDocumentProps {
+  beforeLeave?: React.RefObject<(() => Promise<boolean>) | null>;
   id: string;
   user: WebSessionUser;
   onLibrary: () => void;
@@ -99,7 +101,7 @@ export interface WebDocumentProps {
   onHideBar?: () => void;
 }
 
-export function WebDocument({ id, user, onLibrary, onOpen, onSessionEnded, onTitle, onView, barHidden = false, onHideBar }: WebDocumentProps) {
+export function WebDocument({ beforeLeave, id, user, onLibrary, onOpen, onSessionEnded, onTitle, onView, barHidden = false, onHideBar }: WebDocumentProps) {
   const [doc, setDoc] = useState<OpenDoc | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
@@ -139,12 +141,13 @@ export function WebDocument({ id, user, onLibrary, onOpen, onSessionEnded, onTit
     </div>;
   }
   if (!doc) return <p role="status" className="p-6 text-sm text-muted">Opening document…</p>;
-  return <DocumentEditor key={`${doc.store}:${doc.id}:${reload}`} initial={doc} user={user} onLibrary={onLibrary} onOpen={onOpen}
-    onSessionEnded={onSessionEnded} onReload={() => setReload((n) => n + 1)} onRenamed={(name) => onTitle?.(name)}
+  return <DocumentEditor beforeLeave={beforeLeave} key={`${doc.store}:${doc.id}:${reload}`} initial={doc} user={user} onLibrary={onLibrary} onOpen={onOpen}
+    onSessionEnded={onSessionEnded} onReload={() => { setDoc(null); setReload((n) => n + 1); }} onRenamed={(name) => onTitle?.(name)}
     onView={onView} barHidden={barHidden} onHideBar={onHideBar} />;
 }
 
-function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onReload, onRenamed, onView, barHidden, onHideBar }: {
+function DocumentEditor({ beforeLeave, initial, user, onLibrary, onOpen, onSessionEnded, onReload, onRenamed, onView, barHidden, onHideBar }: {
+  beforeLeave?: WebDocumentProps["beforeLeave"];
   initial: OpenDoc; user: WebSessionUser; onLibrary: () => void; onOpen: (id: string) => void; onSessionEnded: () => void; onReload: () => void; onRenamed: (name: string) => void;
   onView?: () => void; barHidden: boolean; onHideBar?: () => void;
 }) {
@@ -163,10 +166,12 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
   const [liveSession, setLiveSession] = useState<LiveRoom | null>(null);
   const [peers, setPeers] = useState<PeerUser[]>([]);
   const [mode, setMode] = useState<"rich" | "source">("rich");
+  const modeRef = useRef(mode);
   const [richEditor, setRichEditor] = useState<Editor | null>(null);
   const [showShare, setShowShare] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [renaming, setRenaming] = useState(false);
+  const renameInput = useRef<HTMLInputElement>(null);
   const [menu, setMenu] = useState(false);
   const richSafety = useRichSafety();
 
@@ -184,6 +189,7 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
   // refused save can tell a room state from an outside one (live-snapshot.ts).
   const roomTexts = useRef<RoomTexts | null>(null);
   if (!roomTexts.current) { roomTexts.current = new RoomTexts(); roomTexts.current.add(initial.text); }
+  const historyOpen = useRef(false);
   const saving = useRef<Promise<void> | null>(null);
   const flushRich = useRef<(() => string | null) | null>(null);
 
@@ -245,12 +251,12 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
 
   // ── Saving ─────────────────────────────────────────────────────────────
   const currentText = useCallback(() => {
-    if (kind === "markdown" && mode === "rich") {
+    if (kind === "markdown" && modeRef.current === "rich") {
       const flushed = flushRich.current?.();
       if (typeof flushed === "string") return flushed;
     }
     return textRef.current;
-  }, [kind, mode]);
+  }, [kind]);
 
   const isDirty = useCallback(() => {
     if (nameRef.current !== savedName.current) return true;
@@ -258,16 +264,24 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
     return textRef.current !== savedText.current;
   }, [kind]);
 
+  const textBytes = useCallback((content: string) => {
+    if (initial.originalBytes && content === initial.text) return initial.originalBytes;
+    return encodeTextDocument(preserveDocumentNewlines(initial.text, content), initial.textMetadata ?? {});
+  }, [initial]);
+
   const write = useCallback(async (content: string, docName: string, base: number, officeDoc: RichDocument | null) => {
     if (store === "docs") return (await saveTextDoc({ id, name: docName, content, baseVersion: base })).version;
-    const bytes = officeDoc ? await exportRichDocument(officeDoc) : encodeTextDocument(content, initial.textMetadata ?? {});
+    const bytes = officeDoc ? await exportRichDocument(officeDoc) : textBytes(content);
     return (await savePlatformDoc({ id, name: docName, bytes: new Uint8Array(bytes), baseVersion: base })).version;
-  }, [id, initial.textMetadata, store]);
+  }, [id, textBytes, store]);
 
-  const save = useCallback(async (): Promise<void> => {
+  const save = useCallback(async (manual = false): Promise<void> => {
     if (!editable) return;
-    if (saving.current) { await saving.current; if (!isDirty()) return; }
-    if (stateRef.current === "conflict" || stateRef.current === "signed-out") return;
+    while (saving.current) {
+      await saving.current;
+      if (stateRef.current === "error" || stateRef.current === "signed-out") return;
+    }
+    if (historyOpen.current || stateRef.current === "conflict" || (!manual && stateRef.current === "signed-out")) return;
     const content = currentText();
     const docName = nameRef.current;
     const officeDoc = officeRef.current;
@@ -282,6 +296,7 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
     // edits either way.
     const live = !!collabRef.current;
     if (live && liveSnapshotWait(roomRef.current, { editable, refusal: refusalRef.current, base: baseRef.current })) return;
+    stateRef.current = "saving";
     setState("saving");
     const run = (async () => {
       try {
@@ -310,14 +325,17 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
         setState(isDirty() ? "dirty" : "saved");
       } catch (error) {
         if (error instanceof CloudConflictError) {
+          stateRef.current = "conflict";
           setState("conflict");
           setMessage(live
             ? "Someone saved this document outside the live session, an agent or another device. The live edits are still here and weren't saved over theirs."
             : "Someone saved a newer version of this document. Your edits are still here and were not saved over theirs.");
         } else if (error instanceof SessionEndedError) {
+          stateRef.current = "signed-out";
           setState("signed-out");
           setMessage("Your session ended, so this edit wasn't saved. Sign in again in another tab, then save.");
         } else {
+          stateRef.current = "error";
           setState("error");
           setMessage(error instanceof Error ? error.message : "Couldn't save. Your edits are still here.");
         }
@@ -331,7 +349,7 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
   // Autosave a moment after the last edit, like the desktop.
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleSave = useCallback(() => {
-    if (!editable) return;
+    if (!editable || historyOpen.current) return;
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => { timer.current = null; void save(); }, AUTOSAVE_MS);
   }, [editable, save]);
@@ -382,36 +400,50 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
     officeRef.current = next; officeGeneration.current += 1; setOffice(next); changed();
   }, [changed]);
 
+  const rename = useCallback((typed: string) => {
+    setRenaming(false);
+    const next = renamedDocName(nameRef.current, typed);
+    if (!next || next === nameRef.current) return;
+    nameRef.current = next;
+    setName(next);
+    onRenamed(next);
+    changed();
+  }, [changed, onRenamed]);
+
+  const flushPane = useCallback(() => {
+    const latest = currentText();
+    if (kind !== "office" && latest !== textRef.current) editText(latest);
+  }, [currentText, editText, kind]);
+  const switchMode = (next: "rich" | "source") => {
+    if (editable && mode === "rich" && next === "source") flushPane();
+    modeRef.current = next;
+    setMode(next);
+  };
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "s") {
         event.preventDefault();
+        if (renameInput.current) rename(renameInput.current.value);
         if (timer.current) { clearTimeout(timer.current); timer.current = null; }
-        void save();
+        void save(true);
       }
     };
     const onLeave = (event: BeforeUnloadEvent) => {
       // Live edits are in the room whether or not this tab wrote them out.
-      if (!isDirty() || !editable || collabRef.current) return;
+      if (!editable) return;
+      flushPane();
+      const pendingName = renameInput.current && renamedDocName(nameRef.current, renameInput.current.value);
+      if (!isDirty() && !saving.current && (!pendingName || pendingName === nameRef.current)) return;
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("beforeunload", onLeave);
     return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("beforeunload", onLeave); };
-  }, [editable, isDirty, save]);
+  }, [editable, flushPane, isDirty, rename, save]);
 
   // ── Rename, delete, conflict choices ───────────────────────────────────
-  const rename = (typed: string) => {
-    setRenaming(false);
-    const next = renamedDocName(name, typed);
-    if (!next || next === name) return;
-    nameRef.current = next;
-    setName(next);
-    onRenamed(next);
-    changed();
-  };
-
   const remove = async () => {
     setMenu(false);
     if (!window.confirm(`Delete "${name}" from Markie Cloud? Everyone it is shared with loses it too. This can't be undone.`)) return;
@@ -427,17 +459,23 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
   };
 
   const saveMineAsCopy = async () => {
+    const content = currentText();
+    const generation = officeGeneration.current;
     const copyName = name.replace(/(\.[A-Za-z0-9]+)?$/, (ext) => ` (my copy)${ext}`);
     try {
       let newId: string;
       if (store === "docs") {
         newId = crypto.randomUUID();
-        await saveTextDoc({ id: newId, name: copyName, content: currentText(), baseVersion: 0 });
+        await saveTextDoc({ id: newId, name: copyName, content, baseVersion: 0 });
       } else {
-        const bytes = officeRef.current ? await exportRichDocument(officeRef.current) : encodeTextDocument(currentText(), initial.textMetadata ?? {});
+        const bytes = officeRef.current ? await exportRichDocument(officeRef.current) : textBytes(content);
         newId = (await savePlatformDoc({ id: null, name: copyName, bytes: new Uint8Array(bytes), baseVersion: 0 })).id;
       }
-      savedText.current = textRef.current; savedName.current = nameRef.current; savedOfficeGeneration.current = officeGeneration.current;
+      if (currentText() !== content || nameRef.current !== name || officeGeneration.current !== generation) {
+        setMessage("A copy was saved, but you made more changes. Your latest edits are still here.");
+        return;
+      }
+      savedText.current = content; savedName.current = name; savedOfficeGeneration.current = generation;
       onOpen(newId);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Couldn't save a copy.");
@@ -445,7 +483,8 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
   };
 
   const discardMine = () => {
-    if (!window.confirm("Open the newer version? Your unsaved edits here will be lost.")) return;
+    if (saving.current || !window.confirm("Reload from Markie Cloud? Your unsaved edits here will be lost.")) return;
+    if (timer.current) clearTimeout(timer.current);
     savedText.current = textRef.current; savedName.current = nameRef.current; savedOfficeGeneration.current = officeGeneration.current;
     onReload();
   };
@@ -491,36 +530,40 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
   const richReadOnly = !editable || !richSafety.armed;
 
   // ── View, Copy all and Export ──────────────────────────────────────────
-  // Back to the read view saves first, so the view shows what was typed. A
-  // save that cannot happen (a conflict, a lost session) keeps the editor
-  // open with the reason; live edits are in the room either way.
-  const goToView = async () => {
-    if (!onView) return;
+  // Settle the rich pane both before saving and after a slow acknowledgement.
+  // A newer edit stays visible, even if the earlier request succeeded.
+  const flushBeforeLeave = useCallback(async () => {
+    if (!editable) return true;
+    if (historyOpen.current) return false;
+    const flush = () => {
+      if (renameInput.current) rename(renameInput.current.value);
+      flushPane();
+    };
+    flush();
     if (timer.current) { clearTimeout(timer.current); timer.current = null; }
-    // The rich pane hands its text over on a debounce; take it now.
-    if (editable && kind !== "office") {
-      const latest = currentText();
-      if (latest !== textRef.current) editText(latest);
-    }
-    if (editable && isDirty()) {
-      // While live, this tab's push waits for the room (connected, synced,
-      // this tab the writer), so give it a few seconds to land rather than
-      // leave for a view of the copy before it. Another tab writing, or a
-      // room that stays busy, does not keep anyone here: the edits are in the
-      // room either way.
+    if (saving.current || isDirty()) {
       const until = Date.now() + (collabRef.current ? 6000 : 0);
       for (;;) {
         await save();
-        if (!isDirty() || Date.now() >= until || stateRef.current === "conflict" || stateRef.current === "signed-out") break;
-        if (collabRef.current && (refusalRef.current || (roomRef.current.ready && !roomRef.current.writer))) break;
+        flush();
+        if (!isDirty() || Date.now() >= until || stateRef.current === "conflict" || stateRef.current === "signed-out" || stateRef.current === "error") break;
+        if (refusalRef.current || (roomRef.current.ready && !roomRef.current.writer)) break;
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
-      if (isDirty() && !collabRef.current) {
-        setMessage((current) => current ?? "Your edits aren't saved yet, so the view would not show them. Save, then go back to View.");
-        return;
-      }
     }
-    onView();
+    if (historyOpen.current || saving.current || isDirty()) {
+      setMessage((current) => current ?? "Your latest edits aren't saved yet. Save before leaving.");
+      return false;
+    }
+    return true;
+  }, [editable, flushPane, isDirty, rename, save]);
+  useLayoutEffect(() => {
+    if (!beforeLeave) return;
+    beforeLeave.current = flushBeforeLeave;
+    return () => { beforeLeave.current = null; };
+  }, [beforeLeave, flushBeforeLeave]);
+  const navigate = async (go: () => void) => {
+    if (beforeLeave || await flushBeforeLeave()) go();
   };
   const exportText = useCallback(() => (kind === "office" ? officeRef.current?.text ?? "" : currentText()), [kind, currentText]);
   const exportHtml = useMemo(() => kind === "markdown" || kind === "text"
@@ -528,16 +571,17 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
     : undefined, [kind, currentText, store, id]);
   const exportOriginal = useMemo(() => kind === "office"
     ? async () => new Uint8Array(await exportRichDocument(officeRef.current ?? initial.office!))
-    : undefined, [kind, initial.office]);
+    : initial.originalBytes ? async () => new Uint8Array(textBytes(currentText())) : undefined, [kind, initial, currentText, textBytes]);
 
-  return <div className="flex min-h-0 flex-1 flex-col" data-web-document={kind} data-web-store={store}>
+  return <>
+  <div inert={showHistory} className="flex min-h-0 flex-1 flex-col" data-web-document={kind} data-web-store={store}>
     {barHidden ? null : <div className="markie-toolbar flex h-10 shrink-0 items-center gap-2 border-b border-border bg-surface px-2 sm:px-4" data-web-doc-bar>
-      <button type="button" onClick={onLibrary} aria-label="Back to documents" className="markie-toolbar-action flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-muted hover:text-foreground">
+      <button type="button" onClick={() => void navigate(onLibrary)} aria-label="Back to documents" className="markie-toolbar-action flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-muted hover:text-foreground">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6" /></svg>
         <span className="hidden sm:inline">Documents</span>
       </button>
       <div className="h-4 w-px bg-border" />
-      {renaming ? <input autoFocus defaultValue={name} aria-label="Document name"
+      {renaming ? <input ref={renameInput} autoFocus defaultValue={name} aria-label="Document name"
         onBlur={(event) => rename(event.target.value)}
         onKeyDown={(event) => { if (event.key === "Enter") rename(event.currentTarget.value); else if (event.key === "Escape") setRenaming(false); }}
         className="w-56 min-w-0 rounded border border-border bg-background px-1.5 py-0.5 text-[12px] text-foreground outline-none" />
@@ -548,7 +592,7 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
           Export, Share and the menu; Rich and Source, and Hide, move into the
           menu, so nothing is pushed off the page (DESIGN.md, 390px). */}
       <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
-        {onView ? <button type="button" data-web-view-button onClick={() => void goToView()} title="Read this document as it is shared"
+        {onView ? <button type="button" data-web-view-button onClick={() => void navigate(onView)} title="Read this document as it is shared"
           className="markie-toolbar-action flex h-7 items-center gap-1.5 rounded-md border border-border px-2 text-[12px] text-foreground/90 hover:text-foreground">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></svg>
           <span className="sr-only sm:not-sr-only">View</span>
@@ -559,10 +603,10 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
         {peers.length ? <span aria-label="People editing now" className="hidden -space-x-1.5 sm:flex">{peers.slice(0, 4).map((peer, index) =>
           <span key={`${peer.name}-${index}`} title={peer.name} style={{ background: peer.color }} className="flex h-6 w-6 items-center justify-center rounded-full border-2 border-surface text-[9px] font-semibold text-white">{initials(peer.name)}</span>)}</span> : null}
         {kind === "markdown" ? <div role="group" aria-label="View" className="hidden rounded-md border border-border p-0.5 sm:flex">
-          {(["rich", "source"] as const).map((value) => <button key={value} type="button" aria-pressed={mode === value} onClick={() => setMode(value)}
+          {(["rich", "source"] as const).map((value) => <button key={value} type="button" aria-pressed={mode === value} onClick={() => switchMode(value)}
             className={`rounded px-2 py-0.5 text-[11.5px] ${mode === value ? "bg-accent text-foreground" : "text-muted hover:text-foreground"}`}>{value === "rich" ? "Rich" : "Source"}</button>)}
         </div> : null}
-        {editable && state !== "saved" && state !== "saving" && !(collab && liveSnapshotWait(room, { editable, refusal, base })) ? <button type="button" onClick={() => void save()} className="markie-toolbar-action h-7 rounded-md px-2 text-[12px] text-muted hover:text-foreground">Save</button> : null}
+        {editable && state !== "saved" && state !== "saving" && !(collab && liveSnapshotWait(room, { editable, refusal, base })) ? <button type="button" onClick={() => void save(true)} className="markie-toolbar-action h-7 rounded-md px-2 text-[12px] text-muted hover:text-foreground">Save</button> : null}
         {kind !== "unsupported" ? <CopyAllButton text={kind === "office" ? office?.text ?? "" : text} read={exportText} /> : null}
         {kind !== "unsupported" ? <WebExportMenu name={name} source={kind === "office" ? "office" : kind} read={exportText} html={exportHtml} original={exportOriginal} /> : null}
         <button type="button" onClick={() => setShowShare(true)} className="h-7 rounded-md bg-foreground px-3 text-[12px] font-medium text-background hover:opacity-90">Share</button>
@@ -572,11 +616,17 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
           </button>
           {menu ? <div className="markie-menu-panel absolute right-0 top-full z-50 mt-1.5 min-w-[170px] rounded-lg py-1.5" role="menu">
             {kind === "markdown" ? ((["rich", "source"] as const).map((value) => <button key={value} type="button" role="menuitemradio" aria-checked={mode === value} data-web-menu-mode={value}
-              onClick={() => { setMenu(false); setMode(value); }} className="markie-menu-item flex w-full items-center justify-between px-3 py-2 text-left text-[12px] text-muted sm:hidden">
+              onClick={() => { setMenu(false); switchMode(value); }} className="markie-menu-item flex w-full items-center justify-between px-3 py-2 text-left text-[12px] text-muted sm:hidden">
               {value === "rich" ? "Rich view" : "Source"}{mode === value ? <span aria-hidden="true">✓</span> : null}
             </button>)) : null}
             {editable ? <button type="button" role="menuitem" onClick={() => { setMenu(false); setRenaming(true); }} className="markie-menu-item w-full px-3 py-2 text-left text-[12px] text-muted">Rename…</button> : null}
-            {store === "platform" && role !== "viewer" ? <button type="button" role="menuitem" onClick={() => { setMenu(false); setShowHistory(true); }} className="markie-menu-item w-full px-3 py-2 text-left text-[12px] text-muted">Version history…</button> : null}
+            {store === "platform" && editable ? <button type="button" role="menuitem" disabled={!!saving.current} onClick={() => {
+              setMenu(false);
+              currentText();
+              historyOpen.current = true;
+              if (timer.current) clearTimeout(timer.current);
+              setShowHistory(true);
+            }} className="markie-menu-item w-full px-3 py-2 text-left text-[12px] text-muted">Version history…</button> : null}
             {role === "owner" ? <button type="button" role="menuitem" onClick={() => void remove()} className="markie-menu-item w-full px-3 py-2 text-left text-[12px] text-[var(--status-red)]">Delete…</button> : null}
             {onHideBar ? <button type="button" role="menuitem" data-web-menu-hide onClick={() => { setMenu(false); onHideBar(); }} className="markie-menu-item w-full px-3 py-2 text-left text-[12px] text-muted sm:hidden">Hide the bar</button> : null}
             {!editable && role !== "owner" ? <p className="px-3 py-2 text-[11px] text-muted">Shared with you to read.</p> : null}
@@ -593,6 +643,7 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
     </div> : message ? <div role="alert" className="flex items-center gap-2 border-b border-border bg-surface px-4 py-2 text-[12px] text-foreground">
       <span className="flex-1">{message}</span>
       {state === "signed-out" ? <a className="underline" href={`/auth/web-signin?next=${encodeURIComponent(`/app/d/${id}`)}`} target="_blank" rel="noreferrer">Sign in</a> : null}
+      {state === "signed-out" || state === "error" || (collab && isDirty()) ? <button type="button" className="underline" onClick={discardMine}>Discard changes</button> : null}
       <button type="button" className="text-muted" onClick={() => setMessage(null)}>Dismiss</button>
     </div> : null}
     {collab && (refusal || liveBase === "uncarried") && editable ? <p role="status" data-web-live-held className="border-b border-border bg-surface px-4 py-1.5 text-[11.5px] text-muted">{SNAPSHOT_REFUSAL_NOTE}</p> : null}
@@ -604,11 +655,11 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
       {kind === "markdown" && mode === "rich" ? <div data-markie-rich-pane className="markie-rich-pane flex h-full w-full min-w-0 flex-1 overflow-hidden">
         <RichSectionRail editor={richEditor} />
         <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
-          {richSafety.blocked && !collab ? <RichLossBanner risks={richSafety.risks ?? []} onEditSource={() => setMode("source")} onOverride={richSafety.override} /> : null}
+          {richSafety.blocked && !collab ? <RichLossBanner risks={richSafety.risks ?? []} onEditSource={() => switchMode("source")} onOverride={richSafety.override} /> : null}
           {richSafety.preparing && !collab ? <RichPreparingNote /> : null}
           {liveUnavailable ? <LiveUnavailableNote /> : null}
           <div className="min-h-0 flex-1">
-            <ErrorBoundary fallback={(_error, reset) => <div role="alert" className="p-4 text-sm">The rich view stopped. <button type="button" className="underline" onClick={() => { reset(); setMode("source"); }}>Edit in Source</button></div>}>
+            <ErrorBoundary fallback={(_error, reset) => <div role="alert" className="p-4 text-sm">The rich view stopped. <button type="button" className="underline" onClick={() => { reset(); switchMode("source"); }}>Edit in Source</button></div>}>
               <RichView key={collab ? `live:${collab.docId}:${collab.readonly}` : "solo"} value={text} onChange={editText} onEditorReady={setRichEditor}
                 collab={collab} readOnly={richReadOnly} canModerate={role === "owner"} onPeersChange={setPeers} onCollabStatus={onCollabStatus}
                 holdUntilReady onLiveSession={onLiveSession} onRoomReady={onRoomReady}
@@ -649,13 +700,29 @@ function DocumentEditor({ initial, user, onLibrary, onOpen, onSessionEnded, onRe
 
     {showShare && store === "docs" ? <ShareDialog docId={id} fileName={name} missingCloudFiles={missingFiles} onClose={() => setShowShare(false)} onChanged={() => void refreshLive()} /> : null}
     {showShare && store === "platform" ? <PlatformShareDialog docId={id} name={name} role={role} onClose={() => setShowShare(false)} /> : null}
-    {showHistory && store === "platform" ? <PlatformHistoryDialog docId={id} name={name} current={version.current} onClose={() => setShowHistory(false)}
-      onOpenCopy={async (bytes) => {
+  </div>
+    {showHistory && store === "platform" ? <PlatformHistoryDialog docId={id} name={name} current={version.current}
+      dirty={isDirty()} officeFormat={office?.format}
+      onClose={() => {
+        historyOpen.current = false;
         setShowHistory(false);
-        if (kind === "office" && office) editOffice(await openRichDocument(office.format, bytes));
-        else if (kind !== "office") editText(decodeTextDocument(bytes).text);
+        if (isDirty()) scheduleSave();
+      }}
+      onRestore={async (bytes) => {
+        const content = currentText();
+        const generation = officeGeneration.current;
+        const result = await savePlatformDoc({ id, name, bytes: new Uint8Array(bytes), baseVersion: version.current });
+        if (currentText() !== content || officeGeneration.current !== generation || nameRef.current !== name) {
+          historyOpen.current = false;
+          setShowHistory(false);
+          setState("conflict");
+          setMessage("Version restored, but you made more changes. Your latest edits are still here.");
+          return;
+        }
+        version.current = result.version;
+        onReload();
       }} /> : null}
-  </div>;
+  </>;
 }
 
 /**

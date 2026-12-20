@@ -179,8 +179,43 @@ describe("the document platform", () => {
     expect(parsePlatformList({ documents: [{ id: "p4", name: "a.rtf", format: "rtf", role: "viewer", updatedAt: 5 }] })[0]).toMatchObject({ kind: "rtf", shared: true });
   });
 
+  it("loads all platform pages, including ties, and supports legacy unpaged replies", async () => {
+    const item = { id: "a", name: "A.rtf", format: "rtf", role: "viewer", updatedAt: 5 };
+    const { api, calls } = fake(({ url }) => ({ json: url.endsWith("&cursor=n_x-")
+      ? { documents: [{ ...item, id: "b" }], nextCursor: null }
+      : { documents: [item], nextCursor: "n_x-" } }));
+    expect((await api.platformRecent()).map((doc) => doc.id)).toEqual(["a", "b"]);
+    expect(calls.map((call) => call.url)).toEqual(["?limit=100", "?limit=100&cursor=n_x-"].map((query) => ORIGIN + "/api/document-platform/documents" + query));
+    const legacy = fake(() => ({ json: { documents: Array.from({ length: 1000 }, (_, i) => ({ ...item, id: String(i) })) } }));
+    expect(await legacy.api.platformRecent()).toHaveLength(1000);
+    expect(legacy.calls).toHaveLength(1);
+  });
+
+  it("doesn't treat a missing continuation as an empty platform or accept duplicates", async () => {
+    const item = { id: "a", name: "A.rtf", format: "rtf", role: "viewer", updatedAt: 5 };
+    for (const status of [404, 200]) {
+      const { api } = fake(({ url }) => url.includes("cursor=")
+        ? { status, json: { documents: [item], nextCursor: null } }
+        : { json: { documents: [item], nextCursor: "next" } });
+      await expect(api.platformRecent()).rejects.toMatchObject({ status: status === 404 ? 404 : 502 });
+    }
+  });
+
   it("answers an empty list from a server without the platform", async () => {
     const { api } = fake(() => ({ status: 404, json: { error: "not found" } }));
+    expect(await api.platformRecent()).toEqual([]);
+  });
+
+  it.each([401, 403, 413, 429, 500])("doesn't treat a %i as an empty platform", async (status) => {
+    const { api } = fake(() => ({ status, json: { error: "failed" } }));
+    await expect(api.platformRecent()).rejects.toMatchObject({ status });
+  });
+
+  it("rejects an unreadable list and accepts a retry returning no documents", async () => {
+    let failed = true;
+    const { api } = fake(() => ({ json: failed ? {} : { documents: [] } }));
+    await expect(api.platformRecent()).rejects.toMatchObject({ status: 502 });
+    failed = false;
     expect(await api.platformRecent()).toEqual([]);
   });
 });
@@ -214,6 +249,14 @@ describe("Recent by type", () => {
 
   it("files each document under one type", () => {
     expect(docs.map(docTypeGroup)).toEqual(["markdown", "text", "data", "word", "darkmown"]);
+  });
+
+  it("matches exact kinds as well as their Word and Data groups", () => {
+    const kinds = ["doc", "docx", "csv", "json", "yaml", "xml"] as const;
+    const rows = kinds.map((kind) => row(kind, `Plan.${kind}`, { kind, format: "text" }));
+    for (const kind of kinds) expect(filterRecent(rows, "plan", "all", kind).map((d) => d.kind)).toEqual([kind]);
+    expect(filterRecent(rows, "", "all", "word")).toHaveLength(2);
+    expect(filterRecent(rows, "", "all", "data")).toHaveLength(4);
   });
 
   it("filters by type together with search and the shared filter", () => {

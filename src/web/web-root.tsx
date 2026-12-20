@@ -23,10 +23,12 @@ export function WebRoot({ user, apiOrigin }: { user: WebSessionUser | null; apiO
   const [origin, setOrigin] = useState<{ view: ViewRoute; id: string } | null>(null);
 
   useEffect(() => {
+    // While the app is mounted its editor must approve even a pop to /d or /s.
+    if (!parseViewRoute(path)) return;
     const onPop = () => setPath(window.location.pathname);
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [path]);
   const navigate = useCallback((next: string) => {
     if (next !== window.location.pathname) window.history.pushState(null, "", next);
     setPath(next);
@@ -49,5 +51,5 @@ export function WebRoot({ user, apiOrigin }: { user: WebSessionUser | null; apiO
     window.location.replace(signInHref(parseWebRoute(path), apiOrigin));
     return null;
   }
-  return <WebApp key="app" user={user} onView={onView} />;
+  return <WebApp key="app" user={user} onView={onView} onPopPath={setPath} />;
 }

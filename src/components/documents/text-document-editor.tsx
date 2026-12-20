@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DocumentCommandTarget } from "@/lib/document-commands";
 import type { Editor } from "@tiptap/react";
 import type { DocumentSession } from "@/lib/document-session";
@@ -67,7 +67,7 @@ export function TextDocumentEditor({ session, readOnly, onChange, onRestoreText,
   const undoHistory = useRef<string[]>([]), redoHistory = useRef<string[]>([]);
   const remember = (history: string[], text: string) => {
     history.push(text); let size = history.reduce((sum, value) => sum + value.length, 0);
-    while (history.length > 100 || size > 4 * 1024 * 1024) size -= history.shift()!.length;
+    while (history.length > 100 || (history.length > 1 && size > 4 * 1024 * 1024)) size -= history.shift()!.length;
   };
   const applyText = (text: string) => {
     if (readOnly || host.current?.closest("[inert]")) return;
@@ -113,15 +113,31 @@ export function TextDocumentEditor({ session, readOnly, onChange, onRestoreText,
     applyText(field.value.slice(0, start) + replacement + field.value.slice(end));
     requestAnimationFrame(() => selectSource(start, start + replacement.length));
   };
+  const beforeRich = useRef<string | null>(null);
   const switchMode = (next: "source" | "rich") => {
+    if (next === mode) return;
     const pending = localFlush.current?.();
     if (pending !== null && pending !== undefined) onChange(pending);
-    undoHistory.current = []; redoHistory.current = [];
+    // The rich editor owns its own undo while mounted. From source, the
+    // entire rich editing session is a single undoable change.
+    if (next === "rich") beforeRich.current = session.text;
+    else {
+      if (beforeRich.current !== null && beforeRich.current !== (pending ?? session.text)) {
+        remember(undoHistory.current, beforeRich.current);
+        redoHistory.current = [];
+      }
+      beforeRich.current = null;
+    }
     onFlushReady(null); localFlush.current = null; setMode(next);
   };
   const csv = session.format === "csv";
-  const source = session.text.replace(/\r\n?/g, "\n");
-  const matchCount = query ? source.split(query).length - 1 : 0;
+  const source = useMemo(() => session.text.replace(/\r\n?/g, "\n"), [session.text]);
+  const matchCount = useMemo(() => {
+    if (!query || !findOpen) return 0;
+    let count = 0;
+    for (let at = source.indexOf(query); at >= 0; at = source.indexOf(query, at + query.length)) count++;
+    return count;
+  }, [source, query, findOpen]);
   const openFind = () => { onFindRequested?.(); if (mode === "rich") switchMode("source"); if (csv) setCsvView("text"); setFindOpen(true); requestAnimationFrame(() => findField.current?.focus()); };
   const findNext = () => {
     const field = readSource();
@@ -169,7 +185,7 @@ export function TextDocumentEditor({ session, readOnly, onChange, onRestoreText,
   };
   const sourceField = codeSource ? <div className="docs-code-source" style={{ fontSize: appearance.fontSize * appearance.zoom }} data-document-code-source>
     <SourceEditor value={source} onChange={applyText} readOnly={readOnly} onReady={registerSourceHandle} />
-  </div> : <textarea ref={textarea} className="docs-textarea" style={{ fontFamily: fontStack(appearance.fontFamily), fontSize: appearance.fontSize * appearance.zoom }} aria-label="Document text" data-document-text-editor spellCheck={session.format === "text" || markdownSource} value={session.text.replace(/\r\n?/g, "\n")} onChange={(event) => applyText(event.target.value)} readOnly={readOnly} placeholder={markdownSource ? "Start writing in Markdown…" : "Start writing…"} />;
+  </div> : <textarea ref={textarea} className="docs-textarea" style={{ fontFamily: fontStack(appearance.fontFamily), fontSize: appearance.fontSize * appearance.zoom }} aria-label="Document text" data-document-text-editor spellCheck={session.format === "text" || markdownSource} value={source} onChange={(event) => applyText(event.target.value)} readOnly={readOnly} placeholder={markdownSource ? "Start writing in Markdown…" : "Start writing…"} />;
   return <div ref={host} className="docs-text-host" style={appearanceVars(appearance)} onKeyDown={(event) => {
     if (host.current?.closest("[inert]")) return;
     if (!(event.ctrlKey || event.metaKey)) return;
@@ -188,7 +204,7 @@ export function TextDocumentEditor({ session, readOnly, onChange, onRestoreText,
       onStyle={setSourceStyle} onAction={formatSource} supportedActions={markdownSource ? MARKDOWN_ACTIONS : TEXT_ACTIONS}
       showStyleControls={markdownSource} showWidthControls={false} startControls={startControls}
     />}
-    {findOpen ? <div className="docs-find-tools docs-text-find" role="search" aria-label="Find document text" onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setFindOpen(false); if (codeSource) sourceHandle.current?.focus(); else textarea.current?.focus(); } else if (event.key === "Enter") { event.preventDefault(); findNext(); } }}><label>Find in source<input ref={findField} aria-label="Find document text" value={query} placeholder="Case-sensitive text" onChange={(event) => setQuery(event.target.value)} /></label><button type="button" disabled={!matchCount} onClick={findNext}>Find next</button><label>Replace with<input aria-label="Replace document text with" value={replacement} onChange={(event) => setReplacement(event.target.value)} /></label><button type="button" disabled={readOnly || !matchCount} onClick={() => applyText(source.split(query).join(replacement))}>Replace all</button><span role="status">{matchCount} matches</span><button type="button" aria-label="Close find" onClick={() => setFindOpen(false)}>×</button></div> : null}
-    {markdown && mode === "rich" ? <Suspense fallback={<p className="docs-loading">Loading rich editor…</p>}><RichView value={session.text} onChange={onChange} readOnly={readOnly} onEditorReady={setEditor} onFlushReady={(flush) => { localFlush.current = flush; onFlushReady(flush); }} /></Suspense> : csv ? <CsvTable key={session.epoch} text={session.text} name={session.name} readOnly={readOnly} onChange={applyTable} view={csvView} onViewChange={setCsvView} zoom={appearance.zoom} renderText={() => sourceField} /> : renderSource ? renderSource(sourceField) : sourceField}
+    {findOpen ? <div className="docs-find-tools docs-text-find" role="search" aria-label="Find document text" onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setFindOpen(false); if (codeSource) sourceHandle.current?.focus(); else textarea.current?.focus(); } else if (event.key === "Enter") { event.preventDefault(); findNext(); } }}><label>Find in source<input ref={findField} aria-label="Find document text" value={query} placeholder="Case-sensitive text" onChange={(event) => setQuery(event.target.value)} /></label><button type="button" disabled={!matchCount} onClick={findNext}>Find next</button><label>Replace with<input aria-label="Replace document text with" value={replacement} onChange={(event) => setReplacement(event.target.value)} /></label><button type="button" disabled={readOnly || !matchCount} onClick={() => applyText(source.replaceAll(query, () => replacement))}>Replace all</button><span role="status">{matchCount} matches</span><button type="button" aria-label="Close find" onClick={() => setFindOpen(false)}>×</button></div> : null}
+    {markdown && mode === "rich" ? <Suspense fallback={<p className="docs-loading">Loading rich editor…</p>}><RichView value={session.text} onChange={onChange} readOnly={readOnly} onEditorReady={setEditor} onFlushReady={(flush) => { localFlush.current = flush; onFlushReady(flush); }} /></Suspense> : csv ? <CsvTable key={session.epoch} text={session.text} name={session.name} readOnly={readOnly} onChange={applyTable} onHistory={execute} view={csvView} onViewChange={setCsvView} zoom={appearance.zoom} renderText={() => sourceField} /> : renderSource ? renderSource(sourceField) : sourceField}
   </div>;
 }

@@ -7,6 +7,35 @@ import { TextDocumentEditor } from "./text-document-editor";
 
 afterEach(cleanup);
 describe("source document controls", () => {
+  it("keeps source undo through a round trip to rich view", async () => {
+    const initial = await createDocumentSession("markdown");
+    function Host() {
+      const [text, setText] = useState("before");
+      return <TextDocumentEditor session={{ ...initial, text }} onChange={setText} onFlushReady={vi.fn()} />;
+    }
+    render(<Host />);
+    fireEvent.change(screen.getByLabelText("Document text"), { target: { value: "after" } });
+    fireEvent.click(screen.getByRole("button", { name: "Rich view" }));
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByLabelText("Document text")).toHaveValue("before");
+  });
+
+  it("keeps the most recent undo for oversized source snapshots", async () => {
+    const initial = await createDocumentSession("text");
+    const original = "😺".repeat(2 ** 21) + "!";
+    function Host() {
+      const [text, setText] = useState(original);
+      return <TextDocumentEditor session={{ ...initial, text }} onChange={setText} onFlushReady={vi.fn()} />;
+    }
+    render(<Host />);
+    const field = screen.getByLabelText("Document text") as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "short" } });
+    fireEvent.keyDown(field, { key: "z", ctrlKey: true });
+    expect(field.value.length).toBe(original.length);
+    expect(field.value === original).toBe(true);
+  });
+
   it("uses the same compact Markie row for literal text and keeps view changes out of its encoded bytes", async () => {
     const session: DocumentSession = { ...await createDocumentSession("text"), text: "one\r\ntwo\r\n", textMetadata: { text: "one\r\ntwo\r\n", encoding: "utf-16le", bom: true, newline: "crlf" } };
     const before = await serializeDocumentSession(session);

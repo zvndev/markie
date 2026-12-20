@@ -26,6 +26,8 @@ export interface CsvTableProps {
   readOnly?: boolean;
   /** The whole file after an edit, byte for byte the old one outside the cells that changed. */
   onChange?: (text: string) => void;
+  /** When supplied, grid shortcuts use the host's text history, like its toolbar. */
+  onHistory?: (command: "undo" | "redo") => void;
   /** The host's own editor for the raw file, shown under "Text". Without one the text is shown as it is. */
   renderText?: () => ReactNode;
   /** Phone sizing: taller rows, larger type, a shorter toolbar. */
@@ -97,7 +99,7 @@ const clamp = (n: number, low: number, high: number) => Math.max(low, Math.min(h
 /** The tab reads as a sheet's name does: the file's, without its extension. */
 const sheetName = (name?: string) => (name ? name.replace(/\.(?:csv|tsv|tab|txt)$/i, "") || name : "Sheet 1");
 
-export function CsvTable({ text, name, readOnly = false, onChange, renderText, compact = false, className, zoom = 1, view: hostView, onViewChange, onOpenLink }: CsvTableProps) {
+export function CsvTable({ text, name, readOnly = false, onChange, onHistory, renderText, compact = false, className, zoom = 1, view: hostView, onViewChange, onOpenLink }: CsvTableProps) {
   const editable = !readOnly && !!onChange;
   const [ownView, setOwnView] = useState<CsvView>("table");
   const view = hostView ?? ownView;
@@ -114,9 +116,14 @@ export function CsvTable({ text, name, readOnly = false, onChange, renderText, c
   const [, setHistoryTick] = useState(0);
   const lastText = useRef(text);
   useEffect(() => {
+    if (own?.text === text) {
+      lastText.current = text;
+      // Keep the parsed rows, but stop recognizing the old value as pending.
+      if (own.from !== text) setOwn({ ...own, from: text });
+      return;
+    }
     if (lastText.current === text) return;
     lastText.current = text;
-    if (own && (own.text === text || own.from === text)) return;
     // Someone else changed the text: the host's undo, the Text view, the disk.
     history.current = { past: [], future: [] };
     setOwn(null);
@@ -251,29 +258,30 @@ export function CsvTable({ text, name, readOnly = false, onChange, renderText, c
   // ---- edits
   const commit = useCallback((next: CsvDocument, rowsChanged = false) => {
     if (next === doc || !onChange) return;
-    const past = history.current.past;
-    past.push(doc);
-    if (past.length > HISTORY) past.shift();
-    history.current.future = [];
+    if (!onHistory) {
+      const past = history.current.past;
+      past.push(doc);
+      if (past.length > HISTORY) past.shift();
+      history.current.future = [];
+    }
     const nextText = serializeCsvDocument(next);
-    lastText.current = nextText;
     setOwn({ text: nextText, from: text, doc: next });
     if (rowsChanged) setStructure((n) => n + 1);
     setHistoryTick((n) => n + 1);
     onChange(nextText);
-  }, [doc, onChange, text]);
+  }, [doc, onChange, onHistory, text]);
   const travel = useCallback((back: boolean) => {
+    if (onHistory) { onHistory(back ? "undo" : "redo"); return; }
     const { past, future } = history.current;
     const next = back ? past.pop() : future.pop();
     if (!next || !onChange) return;
     (back ? future : past).push(doc);
     const nextText = serializeCsvDocument(next);
-    lastText.current = nextText;
     setOwn({ text: nextText, from: text, doc: next });
     setStructure((n) => n + 1);
     setHistoryTick((n) => n + 1);
     onChange(nextText);
-  }, [doc, onChange, text]);
+  }, [doc, onChange, onHistory, text]);
 
   const focusGrid = () => scroller.current?.focus({ preventScroll: true });
   const startEditing = useCallback((cell: Cell, typed?: string, where: Editing["where"] = "cell") => {

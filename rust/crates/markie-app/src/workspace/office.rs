@@ -70,6 +70,17 @@ fn first_save_path(mut path: PathBuf, key: &Path, format: FormatKind) -> Option<
     (markie_core::formats::classify(&path.to_string_lossy()) == format).then_some(path)
 }
 
+// A recovery offer can outlive a save or another edit in a second window.
+// Never restore an obsolete offer or silently substitute an older revision.
+fn offered_draft(store: &markie_core::office_recovery::RecoveryStore, path: &Path, revision: u64) -> Result<Vec<u8>, &'static str> {
+    let changed = "This draft changed or was saved. Check the latest recovery offer.";
+    let index = store.index(path).ok_or("The recovery history could not be read. Try again.")?;
+    if index.exported_revision == Some(revision) || index.revisions.last().map(|r| r.revision) != Some(revision) {
+        return Err(changed);
+    }
+    store.read(path, revision).ok_or("The recovery copy is missing or damaged. The current document was kept open.")
+}
+
 impl Workspace {
     /// A View menu Word item that no focused page took (the toolbar or the
     /// title bar had the click): it goes to the open Word document, as
@@ -119,6 +130,9 @@ impl Workspace {
         };
         self.invalidate_import();
         if !self.settle(window, cx) { return; }
+        if self.pending_office.as_ref().is_some_and(|(path, _)| path == &key) {
+            self.pending_office = None;
+        }
         self.leave_page_for_document();
         self.document_failure = None;
         let embedded = load_embedded_fonts(fonts, cx);
@@ -150,14 +164,26 @@ impl Workspace {
             .child("Markie recovered unsaved changes to an Office document.")
             .child(Button::new("reopen-office-draft").small().label("Restore")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.pending_office = None;
-                    if let Some(bytes) = this.recovery.read(&path, revision) {
-                        let format = markie_core::formats::classify(&path.to_string_lossy());
-                        this.resume_untitled_office(path.clone(), format, &bytes, window, cx);
+                    match offered_draft(&this.recovery, &path, revision) {
+                        Ok(bytes) => {
+                            let format = markie_core::formats::classify(&path.to_string_lossy());
+                            this.resume_untitled_office(path.clone(), format, &bytes, window, cx);
+                        }
+                        Err(error) => {
+                            window.push_notification(error, cx);
+                            if this.recovery.index(&path).is_some() {
+                                this.refresh_pending_office();
+                            }
+                        }
                     }
                     cx.notify();
                 })))
             .into_any_element())
+    }
+
+    pub(super) fn refresh_pending_office(&mut self) {
+        self.pending_office = self.recovery.pending_untitled(&markie_core::paths::data_dir().join("unsaved-office"))
+            .map(|(path, revision)| (path, revision.revision));
     }
 
     /// Capture the originating view, not whichever document is open when the
@@ -229,6 +255,32 @@ impl Workspace {
 mod first_save_tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn a_stale_or_damaged_offer_cannot_replace_the_latest_untitled_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("unsaved-office");
+        let path = root.join("session/Untitled.docx");
+        let store = markie_core::office_recovery::RecoveryStore::new(dir.path());
+        let mut editor = WordEditor::new(create_rich_document(Format::Docx, "First").unwrap());
+        let first = store.put(&path, "docx", &editor.export().unwrap()).unwrap();
+        assert!(editor.replace_selection("Latest "));
+        let bytes = editor.export().unwrap();
+        let latest = store.put(&path, "docx", &bytes).unwrap();
+        assert!(offered_draft(&store, &path, first.revision).is_err());
+        let bin = dir.path().join("document-recovery").join(markie_core::clock::slug_for(&path))
+            .join(format!("{}.bin", latest.revision));
+        std::fs::write(&bin, editor.rich().text.as_bytes()).unwrap();
+        assert!(offered_draft(&store, &path, latest.revision).is_err());
+        assert!(editor.is_dirty());
+        store.put(&path, "docx", &bytes).unwrap();
+        let restarted = markie_core::office_recovery::RecoveryStore::new(dir.path());
+        let (key, revision) = restarted.pending_untitled(&root).unwrap();
+        let restored = offered_draft(&restarted, &key, revision.revision).unwrap();
+        assert_eq!(open_rich_document(Format::Docx, &restored).unwrap().text, editor.rich().text);
+        restarted.mark_exported(&path, latest.revision).unwrap();
+        assert!(offered_draft(&store, &path, latest.revision).is_err());
+    }
 
     #[test]
     fn a_conflict_keeps_the_real_editor_dirty_and_the_other_writers_bytes_intact() {

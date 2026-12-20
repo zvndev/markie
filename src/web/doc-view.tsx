@@ -47,6 +47,7 @@ export interface ViewDoc {
   kind: EditorKind;
   text: string;
   office: RichDocument | null;
+  originalBytes?: Uint8Array;
   /** The id the editor opens, when this account may edit. */
   editId: string | null;
   assetUrl: AssetUrl | null;
@@ -89,7 +90,7 @@ async function loadMember(id: string, apiOrigin: string, user: WebSessionUser | 
     return {
       state: "ready",
       doc: {
-        name: doc.name, kind: doc.kind, text: doc.text, office: doc.office,
+        name: doc.name, kind: doc.kind, text: doc.text, office: doc.office, originalBytes: doc.originalBytes,
         editId: editable ? doc.id : null,
         // Only the text store has per-document assets (server/src/assets.ts)
         // and links to other documents (server/src/doc-links.ts).
@@ -261,7 +262,7 @@ export function DocView({ route, apiOrigin, user, onEdit }: DocViewProps) {
   const html = useMemo(() => (doc && !isCsvView(doc) && (doc.kind === "markdown" || doc.kind === "text") ? viewHtml(doc.kind, doc.text, doc.assetUrl, doc.links ?? new Map()) : null), [doc]);
   const pinnedStyle = look?.style ?? null;
   const readText = useCallback(() => doc?.text ?? "", [doc]);
-  const original = useMemo(() => (doc?.office ? async () => new Uint8Array(await exportRichDocument(doc.office!)) : undefined), [doc]);
+  const original = useMemo(() => (doc?.office ? async () => new Uint8Array(await exportRichDocument(doc.office!)) : doc?.originalBytes ? async () => doc.originalBytes! : undefined), [doc]);
 
   return <div className="markie-view flex h-screen flex-col" data-web-view={route.kind} data-bar-hidden={bar.hidden ? "true" : "false"} data-view-state={view.state}
     data-pinned-look={look ? (lookTokens ? "colors" : "style") : undefined}>

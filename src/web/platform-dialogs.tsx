@@ -7,6 +7,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { getServerURL } from "@/lib/auth-client";
 import { LIVE_DOC_PRIVATE_LINE, isLiveDocName } from "@/lib/general-access";
+import { decodeTextDocument } from "@/lib/document-formats";
+import { openRichDocument, type RichDocument } from "@/lib/office/rich-document";
 import { platformClient } from "./cloud";
 import type { CloudRole } from "./cloud";
 
@@ -101,9 +103,12 @@ export function PlatformShareDialog({ docId, name, role, onClose }: { docId: str
 
 interface HistoryRow { version: number; updatedAt: number; byteLength: number; name: string }
 
-export function PlatformHistoryDialog({ docId, name, current, onClose, onOpenCopy }: {
-  docId: string; name: string; current: number; onClose: () => void; onOpenCopy: (bytes: Uint8Array) => void;
+export function PlatformHistoryDialog({ docId, name, current, officeFormat, dirty, onClose, onRestore }: {
+  docId: string; name: string; current: number; onClose: () => void; dirty: boolean;
+  officeFormat?: RichDocument["format"]; onRestore: (bytes: Uint8Array) => Promise<void>;
 }) {
+  const [preview, setPreview] = useState<{ bytes: Uint8Array; text: string; version: number } | null>(null);
+  const [busy, setBusy] = useState<"loading" | "saving" | null>(null);
   const [rows, setRows] = useState<HistoryRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -115,17 +120,35 @@ export function PlatformHistoryDialog({ docId, name, current, onClose, onOpenCop
     }, (failure: unknown) => { if (live) setError(message(failure)); });
     return () => { live = false; };
   }, [docId]);
-  return <Dialog title={`Version history · ${name}`} onClose={onClose}>
-    <p className="text-[12px] text-muted">Bringing back an older version puts it in the editor as unsaved changes. Nothing is overwritten until you save.</p>
-    {error ? <p role="alert" className="text-[12px]">{error}</p> : !rows ? <p role="status" className="text-[12px] text-muted">Loading versions…</p> : <ul className="space-y-1">
+  return <Dialog title={`Version history · ${name}`} onClose={() => { if (busy !== "saving") onClose(); }}>
+    {preview ? <>
+      <p className="text-[12px]">Version {preview.version} · Text preview</p>
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-[12px]">{preview.text}</pre>
+      <p className="text-[12px]">Saving replaces the current document{dirty ? " and discards your unsaved changes" : ""}. Cancel keeps your edits.</p>
+      <button type="button" className={BUTTON} disabled={!!busy} onClick={onClose}>Cancel</button>
+      <button type="button" className={BUTTON} disabled={!!busy} onClick={() => {
+        setBusy("saving");
+        void onRestore(preview.bytes).catch((failure) => { setError(message(failure)); setBusy(null); });
+      }}>Save this version</button>
+    </> : <p className="text-[12px] text-muted">Preview an older version. Nothing is overwritten until you save.</p>}
+    {error ? <p role="alert" className="text-[12px]">{error}</p> : null}
+    {preview ? null : !rows ? error ? null : <p role="status" className="text-[12px] text-muted">Loading versions…</p> : <ul className="space-y-1">
       {rows.map((row) => <li key={row.version} className="flex items-center justify-between gap-2 text-[12.5px]">
         <span>Version {row.version}{row.version === current ? " (current)" : ""} · {new Date(row.updatedAt).toLocaleString()}</span>
-        {row.version !== current ? <button type="button" className={BUTTON} onClick={() => void (async () => {
+        {row.version !== current ? <button disabled={!!busy} type="button" className={BUTTON} onClick={() => void (async () => {
           try {
+            setBusy("loading");
+            setError(null);
             const client = platformClient();
             const result = await client.call(`/documents/${docId}/history/${row.version}`);
-            onOpenCopy((await client.decode(result.document)).bytes);
+            const { snapshot, bytes } = await client.decode(result.document);
+            if (snapshot.id !== docId || snapshot.version !== row.version || snapshot.name.split(".").pop()?.toLowerCase() !== name.split(".").pop()?.toLowerCase()) {
+              throw new Error("This version doesn't match the current document or file type.");
+            }
+            const text = officeFormat ? (await openRichDocument(officeFormat, bytes)).text : decodeTextDocument(bytes).text;
+            setPreview({ bytes, text, version: row.version });
           } catch (failure) { setError(message(failure)); }
+          finally { setBusy(null); }
         })()}>Bring back</button> : null}
       </li>)}
     </ul>}

@@ -125,7 +125,7 @@ function Library({ onOpen, onNew, onSessionEnded }: { onOpen: (id: string) => vo
   </main>;
 }
 
-export function WebApp({ user, onView }: { user: WebSessionUser; onView?: (id: string) => void }) {
+export function WebApp({ user, onView, onPopPath }: { user: WebSessionUser; onView?: (id: string) => void; onPopPath?: (path: string) => void }) {
   const [route, setRoute] = useState<WebRoute>(() => parseWebRoute(window.location.pathname));
   // The editor's bar can be put away like the read view's (bar-visibility.ts).
   // The library keeps its header: there is nothing there to read full-bleed.
@@ -134,21 +134,42 @@ export function WebApp({ user, onView }: { user: WebSessionUser; onView?: (id: s
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
+  const beforeLeave = useRef<(() => Promise<boolean>) | null>(null);
+  const attempt = useRef(0);
+  const leave = useCallback(async (commit: () => void) => {
+    const request = ++attempt.current;
+    const allowed = !beforeLeave.current || await beforeLeave.current();
+    if (request !== attempt.current) return;
+    if (allowed) commit();
+    else if (window.location.pathname !== webRoutePath(route)) {
+      window.history.pushState(null, "", webRoutePath(route));
+    }
+  }, [route]);
   useEffect(() => {
-    const onPop = () => setRoute(parseWebRoute(window.location.pathname));
+    const onPop = () => {
+      const path = window.location.pathname;
+      void leave(() => {
+        onPopPath?.(path);
+        setRoute(parseWebRoute(path));
+      });
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [leave, onPopPath]);
   const go = useCallback((next: WebRoute, replace = false) => {
     const path = webRoutePath(next);
-    if (path !== window.location.pathname) window.history[replace ? "replaceState" : "pushState"](null, "", path);
-    setRoute(next);
-  }, []);
+    void leave(() => {
+      if (path !== window.location.pathname) window.history[replace ? "replaceState" : "pushState"](null, "", path);
+      setRoute(next);
+    });
+  }, [leave]);
 
   const sessionEnded = useCallback(() => { window.location.assign(signInHref(parseWebRoute(window.location.pathname), getServerURL())); }, []);
   const signOut = useCallback(() => {
-    void authStore.signOut().finally(() => window.location.assign(signInHref({ page: "library", create: false }, getServerURL())));
-  }, []);
+    void leave(() => {
+      void authStore.signOut().finally(() => window.location.assign(signInHref({ page: "library", create: false }, getServerURL())));
+    });
+  }, [leave]);
   const setTitle = useCallback((name: string | null) => { document.title = name ? `${name} · Markie` : "Markie"; }, []);
   useEffect(() => { if (route.page === "library") setTitle(null); }, [route, setTitle]);
 
@@ -179,7 +200,7 @@ export function WebApp({ user, onView }: { user: WebSessionUser; onView?: (id: s
     {createError ? <p role="alert" className="border-b border-border bg-surface px-4 py-2 text-[12px]">{createError}</p> : null}
     {route.page === "doc"
       ? <WebDocument key={route.id} id={route.id} user={user} onLibrary={() => go({ page: "library", create: false })} onOpen={(id) => go({ page: "doc", id })} onSessionEnded={sessionEnded} onTitle={setTitle}
-        onView={onView ? () => onView(route.id) : undefined} barHidden={barHidden} onHideBar={bar.hide} />
+        beforeLeave={beforeLeave} onView={onView ? () => void leave(() => onView(route.id)) : undefined} barHidden={barHidden} onHideBar={bar.hide} />
       : <Library onOpen={(id) => go({ page: "doc", id })} onNew={() => go({ page: "library", create: true })} onSessionEnded={sessionEnded} />}
     {route.page === "library" && route.create ? <NewDocumentModal onClose={() => go({ page: "library", create: false }, true)} onCreate={(format) => { if (!creating) void create(format); }} /> : null}
   </div>;

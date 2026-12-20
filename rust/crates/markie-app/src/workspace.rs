@@ -105,6 +105,25 @@ pub(crate) mod scene;
 /// outline catch up.
 const SETTLE_AFTER: Duration = Duration::from_millis(150);
 
+/// The application Quit action and updater restart bypass the platform's
+/// window-close callback. Check every live workspace before either proceeds.
+#[derive(Default)]
+struct OpenWorkspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
+impl Global for OpenWorkspaces {}
+
+pub(crate) fn ready_to_quit(cx: &mut App) -> bool {
+    let Some(windows) = cx.try_global::<OpenWorkspaces>().map(|open| open.0.clone()) else { return true };
+    let live = cx.windows();
+    for (handle, weak) in windows {
+        if !live.contains(&handle) { continue; }
+        let Some(workspace) = weak.upgrade() else { continue };
+        if !handle.update(cx, |_, window, cx| workspace.update(cx, |this, cx| this.prepare_close(window, cx))).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The panel on the right of the document.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidePanel {
@@ -363,14 +382,17 @@ impl Workspace {
         let (appearance, appearance_subs) = appearance::AppearanceUi::new(window, cx);
         subscriptions.extend(appearance_subs);
         // Closing flushes pending saves first (Electron's close-flush.js).
+        let weak = cx.weak_entity();
+        let open = cx.default_global::<OpenWorkspaces>();
+        open.0.retain(|(_, w)| w.upgrade().is_some());
+        open.0.push((window.window_handle(), weak));
         subscriptions.push(cx.on_app_quit(|this, cx| {
             this.flush_pending(cx);
             async {}
         }));
         let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |this, cx| this.flush_pending(cx)).ok();
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.prepare_close(window, cx)).unwrap_or(false)
         });
 
         let library = Library::default();
@@ -797,7 +819,7 @@ impl Workspace {
         if self.intercept_import(path, window, cx) {
             return;
         }
-        self.settle(window, cx);
+        if !self.settle(window, cx) { return; }
         self.doc_notes.clear();
         // A synced file reached through a symlink (`/tmp/…` for
         // `/private/tmp/…`, a linked folder) opens under the path its cloud
@@ -896,14 +918,15 @@ impl Workspace {
                 // The opened bytes are the first recovery revision, as in
                 // Electron's import, and they match the file. Unsaved edits
                 // from an earlier session stay in Recovery history.
-                if matches!(self.doc.as_ref().map(|d| &d.kind), Some(DocKind::Office(_))) {
-                    if let Some(notice) = self.office_unsaved_notice(&doc.path) {
-                        // Deferred, like the office error above: a file passed
-                        // at launch opens before the notification root exists.
-                        window.defer(cx, move |window, cx| window.push_notification(notice, cx));
-                    }
+                if matches!(self.doc.as_ref().map(|d| &d.kind), Some(DocKind::Office(_)))
+                    && let Some(notice) = self.office_unsaved_notice(&doc.path)
+                {
+                    // Reopening the disk file must not move an unsaved draft
+                    // out of the protected head of recovery history.
+                    window.defer(cx, move |window, cx| window.push_notification(notice, cx));
+                } else if self.keep_office_revision(true, cx).is_err() {
+                    window.defer(cx, |window, cx| window.push_notification("Recovery history is unavailable. Save your edits to a file before closing.", cx));
                 }
-                self.keep_office_revision(true, cx);
                 if self.side == SidePanel::History {
                     self.refresh_versions();
                 }
@@ -1127,7 +1150,26 @@ impl Workspace {
         });
     }
 
-    /// Write whatever autosave still owes, now. Never a dialog.
+    pub(crate) fn prepare_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.cloud_edits_pending() {
+            window.push_notification("Save or discard your cloud edits before closing this window.", cx);
+            return false;
+        }
+        if matches!(self.doc.as_ref().map(|d| &d.kind), Some(DocKind::Office(_))) {
+            return self.office_can_leave(window, cx);
+        }
+        self.flush_pending(cx);
+        if self.dirty && let Some(doc) = &self.doc {
+            let path = (!doc.untitled).then(|| doc.path.clone());
+            if let Err(error) = self.drafts.save(path.as_deref(), &self.current_text(cx)) {
+                window.push_notification(format!("Draft kept open. Save a copy or try again: {error}"), cx);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Write whatever autosave still owes when the OS is already quitting.
     fn flush_pending(&mut self, cx: &mut Context<Self>) {
         // A save still writing finishes before the app quits or the window
         // closes, and so does any save started below.
@@ -1137,10 +1179,11 @@ impl Workspace {
     }
 
     fn flush_pending_writes(&mut self, cx: &mut Context<Self>) {
-        if self.document_failure.is_some() { return; }
         if matches!(self.doc.as_ref().map(|d| &d.kind), Some(DocKind::Office(_))) {
-            return self.office_flush_recovery(cx);
+            let _ = self.office_flush_recovery(cx);
+            return;
         }
+        if self.document_failure.is_some() { return; }
         // Only a save that was armed is owed (`settle`): a restored version or
         // draft, or edits held back by an outside change, arm nothing. Their
         // text goes to the journal instead, so closing loses nothing.
@@ -1316,11 +1359,13 @@ impl Workspace {
         if self.is_untitled() {
             return self.save_untitled(window, cx);
         }
-        if let Some(OpenDoc { path, format, kind: DocKind::Office(office), .. }) = &self.doc {
+        if let Some(OpenDoc { path, format, kind: DocKind::Office(office), .. }) = &mut self.doc {
             let (path, format) = (path.clone(), *format);
             self.autosave.cancel();
             if let Some(bytes) = office::save(office, &path, window, cx) {
-                self.keep_office_bytes(&path, format, &bytes, true);
+                if self.keep_office_bytes(&path, format, &bytes, true).is_err() {
+                    window.push_notification("File saved. Recovery history could not be updated.", cx);
+                }
                 if self.side == SidePanel::History {
                     self.refresh_versions();
                 }
@@ -1959,10 +2004,7 @@ impl Render for Workspace {
         self.rich.update(cx, |r, _| r.set_web_views_covered(hide_video));
         let document_actions = self.doc.is_some() && self.document_failure.is_none()
             && !self.workspace_page_open() && !self.dialogs.open.is_open();
-        let output_actions = document_actions && match self.doc.as_ref().map(|d| &d.kind) {
-            Some(DocKind::Office(office)) => markie_export::office_pdf::can_print(office.view.read(cx).editor.rich()),
-            _ => true,
-        };
+        let output_actions = document_actions && self.office_output_for(cx).is_none_or(|output| output.printable);
         if let Some(OpenDoc { kind: DocKind::Office(office), .. }) = &self.doc {
             office.view.update(cx, |view, cx| view.set_menu_suspended(!document_actions, cx));
         }

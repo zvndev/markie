@@ -641,6 +641,15 @@ fn insertion_offset(state: &State, root: &XmlElement, after: &InsertAt, allow_ce
     }
 }
 
+// Word treats adjacent tables as one, even when their column grids differ.
+// Bookmarks and other non-block markers do not separate them.
+fn adjacent_tables(body: &XmlElement, start: usize, end: usize) -> (bool, bool) {
+    let block = |node: &&XmlElement| is_word(node, "p") || is_word(node, "tbl");
+    let before = body.children.iter().filter(block).rfind(|node| node.end <= start);
+    let after = body.children.iter().filter(block).find(|node| node.start >= end);
+    (before.is_some_and(|n| is_word(n, "tbl")), after.is_some_and(|n| is_word(n, "tbl")))
+}
+
 /// The table/paragraph/property operations owned by this module.
 pub(crate) fn apply_docx_xml_operation(state: &State, operation: &Operation) -> Result<State> {
     let root = parse_xml(&state.source)?;
@@ -703,6 +712,9 @@ pub(crate) fn apply_docx_xml_operation(state: &State, operation: &Operation) -> 
             if parent.children.iter().filter(|n| is_word(n, "p") || is_word(n, "tbl")).count() <= 1 {
                 return Err(invalid("invalid-edit", "Keep at least one paragraph in a document or table cell."));
             }
+            if is_word(parent, "body") && adjacent_tables(body, paragraph.start, paragraph.end) == (true, true) {
+                return Err(invalid("invalid-edit", "Keep one paragraph between tables so Word opens them separately."));
+            }
             Patch::new(paragraph.start, paragraph.end, "")
         }
         Operation::InsertTable { after_paragraph_id, rows, columns, cells } => {
@@ -738,7 +750,14 @@ pub(crate) fn apply_docx_xml_operation(state: &State, operation: &Operation) -> 
             }
             let start = insertion_offset(state, &root, after_paragraph_id, false)?;
             let tbl_pr = element(ns, "tblPr", &[], Some(&element(ns, "tblW", &[("w", (cell_width * columns as i64).to_string()), ("type", "dxa".into())], None)?))?;
-            Patch::new(start, start, element(ns, "tbl", &[], Some(&format!("{tbl_pr}{grid}{table_rows}")))?)
+            let mut table = element(ns, "tbl", &[], Some(&format!("{tbl_pr}{grid}{table_rows}")))?;
+            let (before, after) = adjacent_tables(body, start, start);
+            if before || after {
+                let separator = element(ns, "p", &[], Some(&text_run(ns, "")?))?;
+                if before { table.insert_str(0, &separator); }
+                if after { table.push_str(&separator); }
+            }
+            Patch::new(start, start, table)
         }
         Operation::DeleteTable { table_id } => {
             let table = find_node(state, &root, table_id, "tbl")?;

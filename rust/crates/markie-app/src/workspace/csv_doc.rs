@@ -188,6 +188,60 @@ pub(super) fn save_as_text(text: &str, from_csv: bool, as_csv: bool) -> String {
     }
 }
 
+/// A conversion is staged until its loss warning has been accepted. A normal
+/// Save As keeps the existing bytes, including non-comma CSV dialects.
+pub(super) fn prepare_save_as(text: &str, format: FormatKind, source: &str, target: &str) -> Result<(String, Option<String>), &'static str> {
+    use markie_core::formats::classify;
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    let tsv = |name: &str| name.to_ascii_lowercase().ends_with(".tsv");
+    let delimiter = if tsv(target) { '\t' } else { ',' };
+    match (format, classify(target)) {
+        (FormatKind::Csv, FormatKind::Csv) if tsv(source) != tsv(target) => {
+            let doc = CsvDocument::parse(text, Some(source));
+            Ok((delimited(&doc, delimiter), None))
+        }
+        (FormatKind::Markdown, FormatKind::Csv) => {
+            let first = Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter()
+                .find_map(|(event, range)| matches!(event, Event::Start(Tag::Table(_))).then_some(range))
+                .ok_or("No Markdown table found. Choose a Markdown filename to keep the whole document.")?;
+            let table = &text[first.clone()];
+            let outside = text[..first.start].lines().chain(text[first.end..].lines()).filter(|line| !line.trim().is_empty()).count();
+            let csv = markdown_table_to_csv_inner(table, true);
+            if csv.trim().is_empty() {
+                return Err("The first table is empty. Nothing was saved.");
+            }
+            let warning = format!("Only the first table will be kept. {outside} line{} outside it will be omitted. The converted file will open in place of this document.", if outside == 1 { "" } else { "s" });
+            let out = if delimiter == ',' { csv } else { delimited(&CsvDocument::parse_with(&csv, ','), delimiter) };
+            Ok((out, Some(warning)))
+        }
+        (FormatKind::Csv, FormatKind::Markdown) => {
+            let table = markdown_from_rows(CsvDocument::parse(text, Some(source)));
+            if table.is_empty() {
+                return Err("There are no rows to convert. Nothing was saved.");
+            }
+            Ok((table, Some("The first row becomes a header. Empty rows, cell line breaks and CSV formatting may be lost. The converted file will open in place of this document.".into())))
+        }
+        (from, to) if from == to => Ok((text.to_owned(), None)),
+        _ => Err("Choose the original file type. Only Markdown and CSV or TSV tables can be converted here."),
+    }
+}
+
+fn delimited(doc: &CsvDocument, delimiter: char) -> String {
+    use markie_core::csv_table::encode_field;
+    let mut out = String::new();
+    if doc.bom { out.push('\u{feff}'); }
+    for row in 0..doc.row_count() {
+        for col in 0..doc.row_len(row) {
+            if col > 0 { out.push(delimiter); }
+            let quoted = doc.raw(row, col).is_some_and(|s| s.starts_with('"'));
+            out.push_str(&encode_field(&doc.cell_value(row, col), delimiter, quoted));
+        }
+        out.push_str(doc.eol(row).as_str());
+    }
+    out
+}
+
 fn cell_to_markdown(cell: &str) -> String {
     cell.replace('|', "\\|").replace("\r\n", " ").replace('\n', " ")
 }
@@ -199,7 +253,10 @@ fn markdown_to_cell(cell: &str) -> String {
 /// `csvToMarkdownTable`.
 pub(super) fn csv_to_markdown_table(csv: &str) -> String {
     // The file's own delimiter (comma, semicolon, tab), not always a comma.
-    let doc = CsvDocument::parse(csv, None);
+    markdown_from_rows(CsvDocument::parse(csv, None))
+}
+
+fn markdown_from_rows(doc: CsvDocument) -> String {
     let rows: Vec<Vec<String>> = (0..doc.row_count())
         .map(|r| (0..doc.row_len(r)).map(|c| doc.cell_value(r, c).into_owned()).collect::<Vec<String>>())
         .filter(|r| !(r.len() == 1 && r[0].is_empty()))
@@ -226,10 +283,15 @@ fn is_delimiter(cell: &str) -> bool {
 
 /// `markdownTableToCSV`: the first pipe table only.
 pub(super) fn markdown_table_to_csv(markdown: &str) -> String {
+    markdown_table_to_csv_inner(markdown, false)
+}
+
+fn markdown_table_to_csv_inner(markdown: &str, parsed_table: bool) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut in_table = false;
-    for line in markdown.split('\n') {
-        let is_row = line.trim().starts_with('|');
+    for (index, line) in markdown.lines().enumerate() {
+        if parsed_table && index == 1 { continue; }
+        let is_row = parsed_table || line.trim().starts_with('|');
         if !in_table && is_row {
             in_table = true;
         }
@@ -260,7 +322,7 @@ pub(super) fn markdown_table_to_csv(markdown: &str) -> String {
             }
         }
         cells.push(current.trim().to_string());
-        if cells.iter().all(|c| is_delimiter(c)) {
+        if !parsed_table && cells.iter().all(|c| is_delimiter(c)) {
             continue;
         }
         rows.push(cells.iter().map(|c| markdown_to_cell(c)).collect());
@@ -269,6 +331,7 @@ pub(super) fn markdown_table_to_csv(markdown: &str) -> String {
 }
 
 /// `csvDropsContent`: lines a CSV save leaves out, and whether there was a table.
+#[cfg(test)]
 pub(super) fn csv_drops_content(markdown: &str) -> (usize, bool) {
     let lines: Vec<&str> = markdown.split('\n').collect();
     let start = lines.iter().position(|l| l.trim().starts_with('|'));
@@ -281,6 +344,7 @@ pub(super) fn csv_drops_content(markdown: &str) -> (usize, bool) {
 }
 
 /// The banner a manual CSV save shows, when it left something out.
+#[cfg(test)]
 pub(super) fn csv_save_note(markdown: &str) -> Option<String> {
     let (dropped, has_table) = csv_drops_content(markdown);
     if dropped == 0 {
@@ -295,6 +359,35 @@ pub(super) fn csv_save_note(markdown: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use markie_core::formats::FormatKind;
+    use super::prepare_save_as;
+
+    #[test]
+    fn save_as_rejects_mislabeled_or_missing_tables_before_writing() {
+        for (source, target, text) in [
+            (FormatKind::Json, "out.csv", "{}"),
+            (FormatKind::Csv, "out.txt", "a,b"),
+            (FormatKind::Text, "out.rtf", "abc"),
+            (FormatKind::Markdown, "out.csv", "no table"),
+            (FormatKind::Markdown, "out.csv", "| just a pipe |"),
+            (FormatKind::Markdown, "out.csv", "```\n| a |\n| --- |\n```"),
+        ] {
+            assert!(prepare_save_as(text, source, "in", target).is_err());
+        }
+        let (out, warning) = prepare_save_as("title\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\nnote", FormatKind::Markdown, "in.md", "out.tsv").unwrap();
+        assert_eq!(out, "a\tb\n1\t2\n");
+        assert!(warning.unwrap().contains("2 lines"));
+    }
+
+    #[test]
+    fn save_as_changes_only_the_delimiter_and_required_quoting() {
+        let csv = "\u{feff}a,b,c\r\n\"x,y\",\"one\ntwo\",\r\n3,\"q\"\"z\",4";
+        let (tsv, _) = prepare_save_as(csv, FormatKind::Csv, "a.csv", "out.TSV").unwrap();
+        assert_eq!(tsv, csv.replace("a,b,c", "a\tb\tc").replace("\",", "\"\t").replace("3,", "3\t"));
+        assert_eq!(prepare_save_as(&tsv, FormatKind::Csv, "a.tsv", "out.csv").unwrap().0, csv);
+        assert_eq!(prepare_save_as(csv, FormatKind::Csv, "a.csv", "b.csv").unwrap(), (csv.to_owned(), None));
+    }
+
     use super::{csv_drops_content, csv_save_note, csv_to_markdown_table, markdown_table_to_csv, save_as_text};
 
     #[test]

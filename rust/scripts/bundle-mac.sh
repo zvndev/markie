@@ -82,7 +82,7 @@ export MARKIE_GOOGLE_DESKTOP_CLIENT_ID="${MARKIE_GOOGLE_DESKTOP_CLIENT_ID:-}"
 export MARKIE_GOOGLE_DESKTOP_CLIENT_SECRET="${MARKIE_GOOGLE_DESKTOP_CLIENT_SECRET:-}"
 if [[ -n "$MARKIE_GOOGLE_DESKTOP_CLIENT_ID" ]]; then echo "Google Docs import: on"; else echo "Google Docs import: off (no MARKIE_GOOGLE_DESKTOP_CLIENT_ID)"; fi
 
-cargo build --release -p markie-app ${FEATURES[@]+"${FEATURES[@]}"}
+cargo build --locked --release -p markie-app ${FEATURES[@]+"${FEATURES[@]}"}
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -92,7 +92,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 EXEC="$(node scripts/mac-info-plist.mjs --executable "$VARIANT")"
 # Asked of cargo, not assumed: a shared build folder set in ../.worktrees/.cargo
 # sent the 0.10.1 build there, and a copy from target/ failed.
-TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+TARGET_DIR="$(cargo metadata --locked --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 [[ -n "$TARGET_DIR" ]] || { echo "bundle-mac: cargo did not report its target folder" >&2; exit 1; }
 cp "$TARGET_DIR/release/markie-rs" "$APP/Contents/MacOS/$EXEC"
 if [[ "$VARIANT" == public ]]; then

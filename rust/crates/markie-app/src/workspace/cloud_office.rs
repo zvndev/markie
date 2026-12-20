@@ -18,6 +18,7 @@ use gpui_kit::*;
 use markie_cloud::CloudError;
 use markie_cloud::docs::Role;
 use markie_cloud::platform::{DownloadLink, MAX_FILE_BYTES, Member, PlatformClient, SnapshotMeta};
+use markie_core::formats::{self, Newline, TextEncoding};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::Read as _;
@@ -34,7 +35,7 @@ pub(super) struct Target {
 /// cloud".
 pub(super) enum CloudEditBody {
     Office(Entity<markie_office_view::WordView>),
-    Text(Entity<gpui_kit::component::input::EditorState>),
+    Text(Entity<gpui_kit::component::input::EditorState>, TextFormat),
     /// A format this dialog can download but not edit.
     Binary,
 }
@@ -42,8 +43,67 @@ pub(super) enum CloudEditBody {
 pub(super) struct CloudEdit {
     id: String,
     body: CloudEditBody,
-    dirty: bool,
+    draft: Draft,
     _sub: Option<Subscription>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Draft {
+    revision: u64,
+    dirty: bool,
+}
+
+impl Draft {
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.dirty = true;
+    }
+
+    fn acknowledge(&mut self, submitted: Self) {
+        if self.revision == submitted.revision {
+            self.dirty = false;
+        }
+    }
+}
+
+pub(super) struct TextFormat {
+    encoding: TextEncoding,
+    bom: bool,
+    newline: Newline,
+}
+
+impl TextFormat {
+    fn decode(name: &str, bytes: Vec<u8>) -> Option<(String, Self)> {
+        if markie_cloud::platform::supported_name(name)?.editing() != formats::Editing::Text {
+            return None;
+        }
+        let formats::DecodedText { text, encoding, bom, newline } = formats::decode_text_owned(bytes).ok()?;
+        if newline == Newline::Mixed {
+            return None;
+        }
+        Some((text.replace("\r\n", "\n").replace('\r', "\n"), Self { encoding, bom, newline }))
+    }
+
+    fn encode(&self, text: &str) -> Result<Vec<u8>, String> {
+        let value = super::vault::normalize_typed_newlines(text, self.newline);
+        formats::encode_text(&value, self.encoding, self.bom).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Publish {
+    Local,
+    Edited,
+}
+
+fn publish_route(local: bool, cloud: Option<(&str, Role)>, edit: Option<(&str, bool)>, bound: bool) -> Option<Publish> {
+    match (cloud, edit) {
+        (Some((_, Role::Viewer)), _) => None,
+        (Some((id, _)), Some((opened, true))) if id == opened => Some(Publish::Edited),
+        (None, None) if local => Some(Publish::Local),
+        (Some(_), None) if local && bound => Some(Publish::Local),
+        _ => None,
+    }
 }
 
 /// Which `CloudAreaPicker` is open: "Upload destination" before the first
@@ -127,8 +187,23 @@ fn job_error(e: &CloudError) -> String {
 }
 
 impl Workspace {
+    fn office_publish_route(&self) -> Option<Publish> {
+        let d = self.cloud_office.dialog.as_ref()?;
+        let bound = d.file.as_ref().and_then(|path| self.cloud_office.targets.get(path))
+            .zip(d.cloud.as_ref()).is_some_and(|(a, b)| same_target(a, b));
+        publish_route(
+            d.file.is_some(),
+            d.cloud.as_ref().map(|c| (c.meta.id.as_str(), c.meta.role)),
+            d.editing.as_ref().map(|e| (e.id.as_str(), !matches!(e.body, CloudEditBody::Binary))),
+            bound,
+        )
+    }
+
     /// Share for an Office document: the dialog with the file.
     pub(super) fn show_office_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cloud_office.dialog.is_some() {
+            return;
+        }
         let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) else {
             return;
         };
@@ -139,6 +214,9 @@ impl Workspace {
     /// A snapshot on the Cloud page: the dialog opens it for editing at once,
     /// as `cloudDocumentId` does.
     pub(super) fn show_snapshot(&mut self, scope: Scope, meta: SnapshotMeta, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cloud_office.dialog.is_some() {
+            return;
+        }
         let target = Target { scope: scope.clone(), meta };
         self.open_office_dialog(None, Some(scope), None, window, cx);
         if let Some(d) = self.cloud_office.dialog.as_mut() {
@@ -189,20 +267,30 @@ impl Workspace {
         self.office_scope().is_some_and(|s| s.user == cloud.scope.user && s.origin() == cloud.scope.origin())
     }
 
+    pub(super) fn cloud_edits_pending(&self) -> bool {
+        self.cloud_office.dialog.as_ref().and_then(|d| d.editing.as_ref()).is_some_and(|e| e.draft.dirty)
+    }
+
     /// `mayClose`, then close.
     fn office_try_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cloud_office.busy {
             return;
         }
-        let dirty = self.cloud_office.dialog.as_ref().and_then(|d| d.editing.as_ref()).is_some_and(|e| e.dirty);
-        if !dirty {
+        let Some(d) = self.cloud_office.dialog.as_ref() else { return };
+        let dialog = d.email.entity_id();
+        let draft = d.editing.as_ref().map(|e| e.draft);
+        if !draft.is_some_and(|draft| draft.dirty) {
             self.office_close(window, cx);
             return;
         }
         let answer = window.prompt(PromptLevel::Warning, "Discard unsaved cloud edits? Download a copy first to keep them.", None, &["Discard", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update_in(cx, |this, window, cx| this.office_close(window, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if !this.cloud_office.busy && this.cloud_office.dialog.as_ref().is_some_and(|d| d.email.entity_id() == dialog && d.editing.as_ref().map(|e| e.draft) == draft) {
+                        this.office_close(window, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -219,7 +307,7 @@ impl Workspace {
     pub(super) fn office_save_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(d) = self.cloud_office.dialog.as_ref() else { return false };
         let (Some(cloud), true) = (d.cloud.clone(), d.editing.is_some()) else { return false };
-        if !self.cloud_office.busy && cloud.meta.role != Role::Viewer && self.office_identity_matches() {
+        if !self.cloud_office.busy && self.office_publish_route() == Some(Publish::Edited) && self.office_identity_matches() {
             self.save_cloud_edit(cloud, window, cx);
         }
         true
@@ -248,10 +336,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cloud_office.busy || self.cloud_office.dialog.is_none() {
+        let Some(dialog) = self.cloud_office.dialog.as_ref().map(|d| d.email.entity_id()) else { return };
+        if self.cloud_office.busy {
             return;
         }
-        if !scope.active() {
+        if !scope.active() || !self.office_scope().is_some_and(|s| s.origin() == scope.origin() && s.user == scope.user) {
             self.office_fail("Sign in again to confirm your account on this server before opening or sharing cloud documents.", cx);
             return;
         }
@@ -264,10 +353,11 @@ impl Workspace {
             let result = network(work).await.and_then(|out| out.map_err(|e| job_error(&e)));
             let _ = this.update_in(cx, |this, window, cx| {
                 this.cloud_office.busy = false;
-                if this.cloud_office.dialog.is_none() {
+                if this.cloud_office.dialog.as_ref().map(|d| d.email.entity_id()) != Some(dialog) {
                     return;
                 }
-                let same = scope.active() && this.cloud.scope(scope.origin()).is_some_and(|s| s.user == scope.user);
+                let same = scope.active() && this.cloud.scope(scope.origin()).is_some_and(|s| s.user == scope.user)
+                    && this.office_scope().is_some_and(|s| s.origin() == scope.origin() && s.user == scope.user);
                 match result {
                     _ if !same => this.office_fail("The account or document changed. The result was not applied.", cx),
                     Ok(value) => finish(this, value, window, cx),
@@ -330,27 +420,36 @@ impl Workspace {
 
     /// `loadCloud`: the current version, opened in the dialog for editing.
     fn open_cloud_edit(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        let dirty = self.cloud_office.dialog.as_ref().and_then(|d| d.editing.as_ref()).is_some_and(|e| e.dirty);
-        if dirty {
+        let Some(d) = self.cloud_office.dialog.as_ref() else { return };
+        let draft = d.editing.as_ref().map(|e| e.draft);
+        if draft.is_some_and(|draft| draft.dirty) {
+            let dialog = d.email.entity_id();
             let answer = window.prompt(PromptLevel::Warning, "Discard the unsaved cloud edits before opening another version?", None, &["Discard", "Cancel"], cx);
             cx.spawn_in(window, async move |this, cx| {
                 if answer.await == Ok(0) {
                     let _ = this.update_in(cx, |this, window, cx| {
-                        if let Some(e) = this.cloud_office.dialog.as_mut().and_then(|d| d.editing.as_mut()) {
-                            e.dirty = false;
+                        if this.cloud_office.dialog.as_ref().is_some_and(|d| d.email.entity_id() == dialog && d.editing.as_ref().map(|e| e.draft) == draft) {
+                            this.load_cloud_edit(target, draft, window, cx);
                         }
-                        this.open_cloud_edit(target, window, cx);
                     });
                 }
             })
             .detach();
             return;
         }
+        self.load_cloud_edit(target, draft, window, cx);
+    }
+
+    fn load_cloud_edit(&mut self, target: Target, draft: Option<Draft>, window: &mut Window, cx: &mut Context<Self>) {
         let request = target.clone();
         self.snapshot_job(
             target.scope.clone(),
             async move { PlatformClient(&request.scope.client).snapshot(&request.meta.id, None).await },
             move |this, snapshot, window, cx| {
+                if this.cloud_office.dialog.as_ref().and_then(|d| d.editing.as_ref()).map(|e| e.draft) != draft {
+                    this.office_fail("The draft changed while loading. Your edits were kept.", cx);
+                    return;
+                }
                 if snapshot.meta.id != target.meta.id {
                     this.office_fail("The server returned a different cloud document.", cx);
                     return;
@@ -368,48 +467,43 @@ impl Workspace {
                             if matches!(event, markie_office_view::WordViewEvent::Changed)
                                 && let Some(e) = this.cloud_office.dialog.as_mut().and_then(|d| d.editing.as_mut())
                             {
-                                e.dirty = true;
+                                e.draft.changed();
                                 cx.notify();
                             }
                         });
                         (CloudEditBody::Office(view), Some(sub))
                     }
-                    None => match String::from_utf8(snapshot.bytes.clone()).ok().filter(|_| {
-                        markie_cloud::platform::supported_name(&snapshot.meta.name).is_some_and(|f| {
-                            !matches!(
-                                f,
-                                markie_core::formats::FormatKind::Docx
-                                    | markie_core::formats::FormatKind::Rtf
-                                    | markie_core::formats::FormatKind::Odt
-                                    | markie_core::formats::FormatKind::Doc
-                                    | markie_core::formats::FormatKind::Html
-                            )
-                        })
-                    }) {
-                        Some(text) => {
+                    None => match TextFormat::decode(&snapshot.meta.name, snapshot.bytes) {
+                        Some((text, format)) => {
                             let state = cx.new(|cx| gpui_kit::component::input::EditorState::new(window, cx).soft_wrap(true));
                             state.update(cx, |s, cx| s.set_value(text, window, cx));
                             let sub = cx.subscribe(&state, |this: &mut Workspace, _, event: &gpui_kit::component::input::InputEvent, cx| {
                                 if matches!(event, gpui_kit::component::input::InputEvent::Change)
                                     && let Some(e) = this.cloud_office.dialog.as_mut().and_then(|d| d.editing.as_mut())
                                 {
-                                    e.dirty = true;
+                                    e.draft.changed();
                                     cx.notify();
                                 }
                             });
-                            (CloudEditBody::Text(state), Some(sub))
+                            (CloudEditBody::Text(state, format), Some(sub))
                         }
                         None => (CloudEditBody::Binary, None),
                     },
                 };
                 if let Some(d) = this.cloud_office.dialog.as_mut() {
-                    d.notice = Some(format!("Opened cloud version {}. Edits are not saved until you save this version.", snapshot.meta.version));
+                    d.file = None;
+                    d.bound = Some(target.scope.clone());
+                    d.notice = Some(if read_only || matches!(body, CloudEditBody::Binary) {
+                        format!("Opened cloud version {} read-only.", snapshot.meta.version)
+                    } else {
+                        format!("Opened cloud version {}. Edits are not saved until you save this version.", snapshot.meta.version)
+                    });
                     d.cloud = Some(Target { scope: target.scope.clone(), meta: snapshot.meta.clone() });
                     d.area = None;
                     d.area_menu = None;
                     d.members.clear();
                     d.link = None;
-                    d.editing = Some(CloudEdit { id: snapshot.meta.id, body, dirty: false, _sub: sub });
+                    d.editing = Some(CloudEdit { id: snapshot.meta.id, body, draft: Draft::default(), _sub: sub });
                 }
             },
             window,
@@ -419,16 +513,21 @@ impl Workspace {
 
     /// The edited copy's bytes, or None when nothing is open for editing.
     fn cloud_edit_bytes(&self, cx: &App) -> Option<Result<Vec<u8>, String>> {
-        let e = self.cloud_office.dialog.as_ref()?.editing.as_ref()?;
+        let d = self.cloud_office.dialog.as_ref()?;
+        let e = d.editing.as_ref()?;
+        if d.cloud.as_ref()?.meta.role == Role::Viewer && !e.draft.dirty {
+            return None;
+        }
         match &e.body {
             CloudEditBody::Office(view) => Some(view.read(cx).editor.export().map_err(|e| e.to_string())),
-            CloudEditBody::Text(state) => Some(Ok(state.read(cx).value().to_string().into_bytes())),
+            CloudEditBody::Text(state, format) => Some(format.encode(&state.read(cx).value().to_string())),
             CloudEditBody::Binary => None,
         }
     }
 
     /// `publish` for an edited cloud copy: a new version over the one opened.
     fn save_cloud_edit(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(submitted) = self.cloud_office.dialog.as_ref().and_then(|d| d.editing.as_ref()).map(|e| e.draft) else { return };
         let Some(bytes) = self.cloud_edit_bytes(cx) else { return };
         let Ok(bytes) = bytes else {
             self.office_fail("The copy could not be exported. Your edits were kept.", cx);
@@ -444,12 +543,20 @@ impl Workspace {
             },
             move |this, saved, _, cx| {
                 if let Some(d) = this.cloud_office.dialog.as_mut() {
-                    if let Some(e) = d.editing.as_mut().filter(|e| e.id == saved.meta.id) {
-                        e.dirty = false;
+                    if !d.cloud.as_ref().is_some_and(|c| same_target(c, &target) && c.meta.version == target.meta.version)
+                        || saved.meta.id != target.meta.id {
+                        this.office_fail("The document changed. Your edits were kept.", cx);
+                        return;
                     }
+                    let Some(e) = d.editing.as_mut().filter(|e| e.id == saved.meta.id) else { return };
+                    e.draft.acknowledge(submitted);
                     d.cloud = Some(Target { scope: target.scope.clone(), meta: saved.meta });
                     d.area = None;
-                    d.notice = Some("Cloud copy saved. It is separate from your local recovery copy.".into());
+                    d.notice = Some(if e.draft.dirty {
+                        "Cloud version saved. Newer edits are still unsaved."
+                    } else {
+                        "Cloud copy saved. It is separate from your local recovery copy."
+                    }.into());
                 }
                 this.refresh_cloud(false, cx);
             },
@@ -462,17 +569,18 @@ impl Workspace {
     fn office_publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.cloud_office.dialog.as_ref() else { return };
         let (file, cloud, area) = (d.file.clone(), d.cloud.clone(), d.area.clone());
-        let editable = d.editing.as_ref().is_some_and(|e| !matches!(e.body, CloudEditBody::Binary));
-        match (cloud, file) {
-            (Some(cloud), _) if editable => self.save_cloud_edit(cloud, window, cx),
-            (Some(cloud), Some(path)) => self.upload_snapshot(cloud.scope.clone(), path, Some(cloud.meta), None, window, cx),
-            (None, Some(path)) => {
+        if self.cloud_office.busy || !self.office_identity_matches() {
+            return;
+        }
+        match (self.office_publish_route(), cloud, file) {
+            (Some(Publish::Edited), Some(cloud), _) => self.save_cloud_edit(cloud, window, cx),
+            (Some(Publish::Local), Some(cloud), Some(path)) => self.upload_snapshot(cloud.scope.clone(), path, Some(cloud.meta), None, window, cx),
+            (Some(Publish::Local), None, Some(path)) => {
                 if let Some(scope) = self.office_scope() {
                     self.upload_snapshot(scope, path, None, area, window, cx);
                 }
             }
-            (Some(_), None) => self.office_fail("Open a cloud document before downloading or saving it.", cx),
-            (None, None) => {}
+            _ => {}
         }
     }
 
@@ -663,12 +771,12 @@ impl Workspace {
         } else {
             self.cloud.servers_ui.emails.get(&origin).cloned().flatten()
         };
-        let edit_bytes_ready = self.cloud_office.dialog.as_ref().and_then(|d| d.editing.as_ref()).is_some_and(|e| !matches!(e.body, CloudEditBody::Binary));
+        let edit_bytes_ready = self.office_publish_route() == Some(Publish::Edited);
         let upload_picker = self.office_area_picker(AreaMenu::Upload, &p, cx);
         let organize_picker = self.office_area_picker(AreaMenu::Organize, &p, cx);
         let d = self.cloud_office.dialog.as_ref().expect("checked by the caller");
         let editing = d.editing.is_some();
-        let dirty = d.editing.as_ref().is_some_and(|e| e.dirty);
+        let dirty = d.editing.as_ref().is_some_and(|e| e.draft.dirty);
         let file_name = d.file.as_deref().map(name);
         let (title, subtitle) = match &file_name {
             Some(n) => (format!("Share {n}"), "Nothing is uploaded until you choose to create a cloud copy."),
@@ -708,8 +816,8 @@ impl Workspace {
                 body.push(upload_picker);
             }
             let mut row = h_flex().flex_wrap().gap(px(8.));
-            if d.file.is_some() || cloud.is_some() {
-                let off = busy || cloud.as_ref().is_some_and(|c| c.meta.role == Role::Viewer);
+            if self.office_publish_route().is_some() {
+                let off = busy;
                 row = row.child(
                     office_button("office-publish", if cloud.is_some() { "Save this snapshot to cloud" } else { "Create a cloud copy" }, off, &p)
                         .when(!off, |el| el.on_click(cx.listener(|w, _, window, cx| w.office_publish(window, cx)))),
@@ -756,7 +864,7 @@ impl Workspace {
         }
 
         let d = self.cloud_office.dialog.as_ref().expect("checked by the caller");
-        let download_off = busy || (d.file.is_none() && d.cloud.is_none()) || (d.cloud.is_some() && !identity);
+        let download_off = busy || (d.file.is_none() && d.cloud.is_none()) || (d.cloud.is_some() && !identity && !dirty);
         body.push(
             div()
                 .border_t_1()
@@ -778,7 +886,7 @@ impl Workspace {
         if let Some(e) = d.error.clone() {
             body.push(div().text_size(px(14.)).line_height(px(20.)).child(e).into_any_element());
         }
-        let _ = (dirty, window);
+        let _ = window;
         let max_w = if editing { 1024. } else { 576. };
         let width = (viewport.width - px(32.)).min(px(max_w));
         div()
@@ -828,7 +936,8 @@ impl Workspace {
             .child(div().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).child(cloud.meta.name.clone()));
         {
             let target = cloud.clone();
-            col = col.child(h_flex().child(office_button("office-open-edit", "Open current cloud version for editing", busy, &p).when(!busy, |el| {
+            let label = if cloud.meta.role == Role::Viewer || (d.editing.is_some() && !editable) { "Open current cloud version" } else { "Open current cloud version for editing" };
+            col = col.child(h_flex().child(office_button("office-open-edit", label, busy, &p).when(!busy, |el| {
                 el.on_click(cx.listener(move |w, _, window, cx| w.open_cloud_edit(target.clone(), window, cx)))
             })));
         }
@@ -836,7 +945,7 @@ impl Workspace {
             let editor_h = (viewport.height * 0.55).max(px(288.));
             let view: AnyElement = match &e.body {
                 CloudEditBody::Office(view) => div().h(editor_h).overflow_hidden().rounded(px(6.)).border_1().border_color(p.border).child(view.clone()).into_any_element(),
-                CloudEditBody::Text(state) => v_flex()
+                CloudEditBody::Text(state, _) => v_flex()
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .child("Cloud document text")
@@ -848,14 +957,14 @@ impl Workspace {
                             .border_1()
                             .border_color(p.border)
                             .bg(p.background)
-                            .child(gpui_kit::component::input::Editor::new(state).bordered(false).h(relative(1.))),
+                            .child(gpui_kit::component::input::Editor::new(state).readonly(cloud.meta.role == Role::Viewer).bordered(false).h(relative(1.))),
                     )
                     .into_any_element(),
                 CloudEditBody::Binary => div().text_size(px(14.)).line_height(px(20.)).text_color(p.muted).child("This format can be downloaded, but not edited here.").into_any_element(),
             };
             col = col.child(view);
             if editable {
-                col = col.child(div().text_size(px(12.)).line_height(px(16.)).text_color(p.muted).child(if e.dirty { "Cloud edits are not saved yet." } else { "No unsaved cloud edits." }));
+                col = col.child(div().text_size(px(12.)).line_height(px(16.)).text_color(p.muted).child(if e.draft.dirty { "Cloud edits are not saved yet." } else { "No unsaved cloud edits." }));
             }
         }
         if owner {
@@ -1118,9 +1227,59 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, CloudError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{job_error, role_word};
+    use super::{Draft, Publish, TextFormat, job_error, publish_route, role_word};
     use markie_cloud::CloudError;
     use markie_cloud::docs::Role;
+    use markie_core::formats::{TextEncoding, encode_text};
+
+    #[test]
+    fn browse_never_pairs_local_bytes_with_another_snapshot() {
+        let owner = Some(("B", Role::Owner));
+        assert_eq!(publish_route(true, None, None, false), Some(Publish::Local));
+        assert_eq!(publish_route(true, owner, None, true), Some(Publish::Local));
+        assert_eq!(publish_route(true, owner, None, false), None);
+        assert_eq!(publish_route(true, owner, Some(("B", false)), true), None);
+        assert_eq!(publish_route(true, owner, Some(("A", true)), false), None);
+        assert_eq!(publish_route(true, owner, Some(("B", true)), false), Some(Publish::Edited));
+        assert_eq!(publish_route(false, Some(("B", Role::Viewer)), Some(("B", true)), false), None);
+    }
+
+    #[test]
+    fn late_save_acknowledges_only_the_submitted_revision() {
+        let mut draft = Draft::default();
+        draft.changed();
+        let submitted = draft;
+        draft.changed();
+        assert!(draft != submitted, "a pending reload must no longer apply");
+        draft.acknowledge(submitted);
+        assert!(draft.dirty);
+        let retry = draft;
+        draft.acknowledge(retry);
+        assert!(!draft.dirty);
+    }
+
+    #[test]
+    fn cloud_text_restores_original_encoding_bom_and_endings_after_edit() {
+        for (encoding, bom) in [(TextEncoding::Utf8, false), (TextEncoding::Utf8, true), (TextEncoding::Utf16Le, true), (TextEncoding::Utf16Be, true)] {
+            for newline in ["\n", "\r", "\r\n"] {
+                let bytes = encode_text(&format!("A{newline}☀"), encoding, bom).unwrap();
+                let (text, format) = TextFormat::decode("B.txt", bytes.clone()).unwrap();
+                assert_eq!(text, "A\n☀");
+                assert_eq!(format.encode(&text).unwrap(), bytes);
+                assert_eq!(format.encode("B\n☀").unwrap(), encode_text(&format!("B{newline}☀"), encoding, bom).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn failed_office_reads_and_unsafe_text_are_download_only() {
+        for name in ["B.doc", "B.docx", "B.odt", "B.rtf"] {
+            assert!(TextFormat::decode(name, b"not an office document".to_vec()).is_none());
+        }
+        for bytes in [b"a\nb\r\nc".as_slice(), b"\xff", b"a\0b", b"\xff\xfe\x00\x00"] {
+            assert!(TextFormat::decode("B.txt", bytes.to_vec()).is_none());
+        }
+    }
 
     #[test]
     fn rows_print_the_servers_role_word() {

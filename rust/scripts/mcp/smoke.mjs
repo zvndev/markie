@@ -12,24 +12,23 @@
 // --node <path>     run the MCP on this Node instead of the one running this
 // --expect-refusal  that Node is too old: the MCP must exit with the plain
 //                   "needs Node.js 20.6 or later" reason, not crash
-// --with-old-node   also run on a local Node that lacks registerHooks (before
-//                   22.15), found in MARKIE_MCP_OLD_NODE, nvm or PATH. The
+// --with-old-node   also run on Node >=20.6 without registerHooks, pinned
+//                   by MARKIE_MCP_OLD_NODE or selected from nvm. The
 //                   release scripts use this, and fail when there is none.
 //
 // A fake bridge stands in for the app, in a scratch HOME, with the made-up
 // document the calls name. Nothing outside the scratch folder is read or
 // written, and the real app is never contacted. CI runs it on several Node
 // versions (.github/workflows/ci.yml, job mcp-adapter).
-import { spawn, execFileSync } from "node:child_process";
+import { fork, spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { once } from "node:events";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 function fail(message) {
-  console.error(`mcp smoke: ${message}`);
-  process.exit(1);
+  throw new Error(`mcp smoke: ${message}`);
 }
 
 const args = process.argv.slice(2);
@@ -49,19 +48,21 @@ function nodeFacts(bin) {
 // A local Node the adapter supports that has no registerHooks: the fallback.
 function findOldNode() {
   const candidates = [];
-  if (process.env.MARKIE_MCP_OLD_NODE) candidates.push(process.env.MARKIE_MCP_OLD_NODE);
+  const pinned = process.env.MARKIE_MCP_OLD_NODE;
+  if (pinned) candidates.push(pinned);
   // Oldest first: the closer to the adapter's floor, the more a test there proves.
   const nvm = join(process.env.NVM_DIR || join(homedir(), ".nvm"), "versions", "node");
   const semver = (name) => name.replace(/^v/, "").split(".").map(Number);
   try {
     const names = readdirSync(nvm).filter((name) => /^v\d+\.\d+\.\d+$/.test(name));
     names.sort((a, b) => { const [x, y] = [semver(a), semver(b)]; return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; });
-    for (const name of names) candidates.push(join(nvm, name, "bin", "node"));
+    if (!pinned) for (const name of names) candidates.push(join(nvm, name, "bin", "node"));
   } catch { /* no nvm */ }
   for (const bin of candidates) {
     try {
       const facts = nodeFacts(bin);
-      if (!facts.hooks && facts.register) return bin;
+      const [major, minor] = semver(facts.version);
+      if ((major > 20 || (major === 20 && minor >= 6)) && !facts.hooks && facts.register) return bin;
     } catch { /* not runnable */ }
   }
   return null;
@@ -72,6 +73,8 @@ function findOldNode() {
 const entries = [adapter];
 if (existsSync(join(resources, "mcp-server", "markie-mcp.mjs"))) entries.push(join(resources, "mcp", "markie-mcp.mjs"));
 
+const serverDir = entries.length === 2 ? "mcp-server" : "mcp";
+const expectedVersion = JSON.parse(readFileSync(join(resources, serverDir, "package.json"), "utf8")).version;
 let identity = { appName: "Markie RS", profileName: "Markie RS" };
 try {
   const found = JSON.parse(readFileSync(join(resources, "app-identity.json"), "utf8"));
@@ -89,28 +92,23 @@ async function run(bin, entry, expectRefusal) {
     mkdirSync(join(home, "Documents"));
     writeFileSync(document, "# A made-up plan\n\nShip the smoke test.\n");
 
-    const token = randomBytes(16).toString("hex");
-    const socket = join(agentDir, "markie-rs.sock");
-    const seen = [];
-    const bridge = createServer((conn) => {
-      let buf = "";
-      conn.setEncoding("utf8");
-      conn.on("data", (chunk) => {
-        buf += chunk;
-        const nl = buf.indexOf("\n");
-        if (nl < 0) return;
-        const request = JSON.parse(buf.slice(0, nl));
-        if (request.token !== token) return conn.end(JSON.stringify({ ok: false, error: "bad token" }) + "\n");
-        seen.push(request.method);
-        conn.end(JSON.stringify({ ok: true, result: { answeredBy: identity.appName, method: request.method } }) + "\n");
-      });
-    });
-    await new Promise((ok, no) => bridge.listen(socket, ok).on("error", no));
-    writeFileSync(join(agentDir, "agent-bridge-a65.json"), JSON.stringify({
-      socket, token, pid: process.pid, app: identity.appName, startedAt: new Date().toISOString(),
-    }));
+    const env = { PATH: process.env.PATH, HOME: home };
+    let bridge;
+    async function startBridge() {
+      bridge = fork(fileURLToPath(new URL("./smoke-bridge.mjs", import.meta.url)), [agentDir, identity.appName], { execPath: bin, env });
+      const [ready] = await Promise.race([once(bridge, "message"), once(bridge, "exit")]);
+      if (ready !== "ready") fail("scratch bridge exited before becoming ready");
+      return bridge.pid;
+    }
+    async function stopBridge() {
+      if (!bridge?.connected) return;
+      const stopped = once(bridge, "exit");
+      bridge.disconnect();
+      const [code] = await stopped;
+      if (code !== 0) fail(`scratch bridge exited with ${code}`);
+    }
 
-    const child = spawn(bin, [entry], { env: { PATH: process.env.PATH, HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, [entry], { env, stdio: ["pipe", "pipe", "pipe"] });
     let stderr = "";
     child.stderr.setEncoding("utf8").on("data", (c) => { stderr += c; });
     const exited = new Promise((ok) => child.on("exit", (code) => ok(code)));
@@ -147,27 +145,43 @@ async function run(bin, entry, expectRefusal) {
       const text = (answer) => answer.result?.content?.[0]?.text ?? "";
 
       const init = await ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "mcp-smoke", version: "1" } });
-      if (!String(init.result?.serverInfo?.name).includes("markie")) fail(`unexpected initialize answer: ${JSON.stringify(init)}`);
+      if (init.result?.serverInfo?.name !== "markie-mcp" || !expectedVersion || init.result.serverInfo.version !== expectedVersion) {
+        fail(`unexpected initialize answer: ${JSON.stringify(init)}; expected markie-mcp ${expectedVersion}`);
+      }
       const tools = (await ask("tools/list", {})).result?.tools?.map((t) => t.name) ?? [];
       for (const name of ["markie_read_document", "markie_open_in_markie", "markie_cloud_status"]) {
         if (!tools.includes(name)) fail(`${name} is missing from tools/list`);
       }
-      // A bridge call proves the adapter's edits were applied: unpatched, the
-      // server looks for Electron in ~/.markie and reports Markie isn't running.
-      const status = await ask("tools/call", { name: "markie_cloud_status", arguments: { path: document } });
-      if (!text(status).includes("cloud_status") || !text(status).includes(identity.appName)) fail(`markie_cloud_status did not reach the bridge: ${JSON.stringify(status)}`);
-      const opened = await ask("tools/call", { name: "markie_open_in_markie", arguments: { path: document } });
-      if (!text(opened).includes("open_in_markie")) fail(`markie_open_in_markie did not go to the app: ${JSON.stringify(opened)}`);
-      const read = await ask("tools/call", { name: "markie_read_document", arguments: { path: document } });
-      if (!text(read).includes("Ship the smoke test.")) fail(`markie_read_document failed: ${JSON.stringify(read)}`);
+      const call = (name) => ask("tools/call", { name, arguments: { path: document } });
+      async function absent() {
+        const status = await call("markie_cloud_status");
+        if (!status.result?.isError || !text(status).includes("isn't running")) fail(`missing app not reported: ${JSON.stringify(status)}`);
+        const read = await call("markie_read_document");
+        if (!text(read).includes("Ship the smoke test.")) fail(`local read failed: ${JSON.stringify(read)}`);
+      }
+      async function connected(pid) {
+        for (const method of ["cloud_status", "open_in_markie"]) {
+          const result = JSON.parse(text(await call(`markie_${method}`)));
+          if (result.method !== method || result.answeredBy !== identity.appName || result.pid !== pid) {
+            fail(`${method} did not reach app PID ${pid}: ${JSON.stringify(result)}`);
+          }
+        }
+      }
+      await absent();
+      const first = await startBridge();
+      await connected(first);
+      await stopBridge();
+      await absent();
+      const second = await startBridge();
+      if (first === second) fail("the app process did not change");
+      await connected(second);
       child.stdin.end();
       const code = await exited;
       if (code !== 0) fail(`the MCP server exited with ${code}. stderr:\n${stderr}`);
-      if (seen.join(",") !== "cloud_status,open_in_markie") fail(`the bridge saw ${JSON.stringify(seen)}`);
     } finally {
       clearTimeout(timer);
       child.kill();
-      bridge.close();
+      await stopBridge();
     }
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -177,7 +191,7 @@ async function run(bin, entry, expectRefusal) {
 const nodes = [node];
 if (flag("--with-old-node")) {
   const old = findOldNode();
-  if (!old) fail("no local Node without registerHooks (before 22.15) to test with. Install one, for example `nvm install 22.14`, or set MARKIE_MCP_OLD_NODE.");
+  if (!old) fail("no supported Node >=20.6 without registerHooks to test with. Install one, for example `nvm install 22.14`, or set MARKIE_MCP_OLD_NODE.");
   nodes.push(old);
 }
 for (const bin of nodes) {

@@ -17,7 +17,7 @@ use markie_export::assets::{Grants, inline_local_images};
 use markie_export::convert::{ExportFormat, SourceKind, convert_for_export, export_file_name};
 use markie_export::pdf::{PdfOptions, ensure_extension, export_pdf};
 
-use super::{DocKind, Workspace};
+use super::{DocKind, Workspace, office::Source};
 
 /// What the title bar's Export menu, the File menu and the palette ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,11 +43,38 @@ pub const EXPORT_BUSY: &str = "Markie is already exporting. Wait for that one to
 pub const COMMENT_OUTPUT_CONFIRMATION: &str = "This output does not include review comments. Continue with the document text only?";
 
 /// What use-document-output.ts reads off the open Word, RTF or ODT document.
+#[derive(Clone, Copy)]
 pub(super) struct OfficeOutput {
+    version: (u64, u64),
     /// `canPrintDocx`.
     pub printable: bool,
-    pub has_comments: bool,
 }
+
+pub(super) fn office_print_refusal(source: &Source, rich: &markie_office::model::RichDocument) -> Option<String> {
+    match source {
+        Source::LegacyDoc { .. } => Some("This DOC preview is text only. Open the original in Word to print or export a PDF.".into()),
+        Source::Rich => markie_export::office_pdf::print_refusal(rich).map(|reason| format!("{reason} You can still export the source document.")),
+    }
+}
+
+impl OfficeOutput {
+    fn cached(source: &Source, cache: &std::cell::Cell<Option<Self>>, editor: &markie_office_view::editor::WordEditor) -> Self {
+        // The document owns the cache. Undo/redo restore edit generations;
+        // a replacement editor gets a fresh structural generation even at edit 0.
+        let version = (editor.generation(), editor.structure_generation());
+        // The legacy reader uses a DOCX placeholder, not the original file.
+        if matches!(source, Source::LegacyDoc { .. }) {
+            return Self { version, printable: false };
+        }
+        if let Some(output) = cache.get().filter(|o| o.version == version) {
+            return output;
+        }
+        let output = OfficeOutput { version, printable: markie_export::office_pdf::can_print(editor.rich()) };
+        cache.set(Some(output));
+        output
+    }
+}
+
 /// Electron's deadline for laying out an export.
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -130,12 +157,14 @@ impl Workspace {
         if matches!(kind, ExportKind::OfficePdf) || (kind == ExportKind::Print && matches!(doc.kind, DocKind::Office(_))) {
             // use-document-output.ts: only a document `canPrintDocx` accepts
             // has a print or PDF path; the menu item is not offered otherwise.
-            let Some(eligible) = self.office_output_for(cx) else { return };
-            if !eligible.printable {
+            let DocKind::Office(office) = &doc.kind else { return };
+            let editor = &office.view.read(cx).editor;
+            if let Some(reason) = office_print_refusal(&office.source, editor.rich()) {
+                window.push_notification(reason, cx);
                 return;
             }
-            let DocKind::Office(office) = &doc.kind else { return };
-            let bytes = office.view.read(cx).editor.export();
+            let has_comments = !editor.rich().comments.is_empty();
+            let bytes = editor.export();
             let format = match doc.format {
                 FormatKind::Rtf => markie_office::model::Format::Rtf,
                 FormatKind::Odt => markie_office::model::Format::Odt,
@@ -143,7 +172,7 @@ impl Workspace {
             };
             let unchanged = if format == markie_office::model::Format::Docx { "The Word file was not changed." } else { "The source file was not changed." };
             let printing = kind == ExportKind::Print;
-            let confirm = eligible.has_comments.then(|| {
+            let confirm = has_comments.then(|| {
                 window.prompt(PromptLevel::Info, COMMENT_OUTPUT_CONFIRMATION, None, &[PromptButton::ok("OK"), PromptButton::cancel("Cancel")], cx)
             });
             cx.spawn_in(window, async move |_, cx| {
@@ -273,8 +302,7 @@ impl Workspace {
     pub(super) fn office_output_for(&self, cx: &App) -> Option<OfficeOutput> {
         let DocKind::Office(office) = &self.doc.as_ref()?.kind else { return None };
         let view = office.view.read(cx);
-        let rich = view.editor.rich();
-        Some(OfficeOutput { printable: markie_export::office_pdf::can_print(rich), has_comments: !rich.comments.is_empty() })
+        Some(OfficeOutput::cached(&office.source, &office.output_cache, &view.editor))
     }
 
     pub(super) fn on_print(&mut self, _: &crate::actions::Print, window: &mut Window, cx: &mut Context<Self>) {
@@ -357,6 +385,39 @@ pub fn print_pdf(_bytes: &[u8]) -> Result<bool, String> {
 mod tests {
     // Not `super::*`: GPUI's glob export brings its own `test` attribute.
     use super::{Guard, is_exporting};
+
+    #[test]
+    fn print_cache_follows_edits_undo_redo_and_replacement() {
+        use super::OfficeOutput;
+        use markie_office::model::Format;
+        use markie_office::rich_document::create_rich_document;
+        use markie_office_view::editor::WordEditor;
+
+        let make_editor = || WordEditor::new(create_rich_document(Format::Docx, "Text").unwrap());
+        let mut editor = make_editor();
+        let cache = std::cell::Cell::new(None);
+        let first = OfficeOutput::cached(&super::Source::Rich, &cache, &editor);
+        assert!(first.printable);
+        let legacy = super::Source::LegacyDoc { text: None, warnings: vec![] };
+        assert!(!OfficeOutput::cached(&legacy, &cache, &editor).printable);
+        assert!(super::office_print_refusal(&legacy, editor.rich()).unwrap().contains("text only"));
+        // A sentinel result proves an unchanged render never re-runs the gate.
+        cache.set(Some(OfficeOutput { printable: false, ..first }));
+        assert!(!OfficeOutput::cached(&super::Source::Rich, &cache, &editor).printable);
+        assert!(editor.replace_selection("Added"));
+        let edited = OfficeOutput::cached(&super::Source::Rich, &cache, &editor);
+        assert!(edited.printable);
+        assert_ne!(edited.version, first.version);
+        editor.undo();
+        assert_eq!(OfficeOutput::cached(&super::Source::Rich, &cache, &editor).version.0, first.version.0);
+        editor.redo();
+        assert_eq!(OfficeOutput::cached(&super::Source::Rich, &cache, &editor).version.0, edited.version.0);
+        editor.select_all();
+        assert!(editor.toggle_bold());
+        assert_ne!(OfficeOutput::cached(&super::Source::Rich, &cache, &editor).version, edited.version);
+        cache.set(Some(OfficeOutput { printable: false, ..first }));
+        assert!(OfficeOutput::cached(&super::Source::Rich, &cache, &make_editor()).printable);
+    }
 
     #[test]
     fn one_export_at_a_time() {

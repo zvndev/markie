@@ -308,6 +308,9 @@ fn relaunch_command(pid: u32, app: &Path) -> Command {
 
 /// Quit the way Quit does, and come back as the bundle now in place.
 pub fn restart(cx: &mut App) {
+    if !crate::workspace::ready_to_quit(cx) {
+        return;
+    }
     if let Some(plan) = plan() {
         let _ = relaunch_command(std::process::id(), &plan.target).spawn();
     }

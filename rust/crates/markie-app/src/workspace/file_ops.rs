@@ -405,6 +405,20 @@ impl Workspace {
         self.rename_to(&path, &raw, window, cx);
     }
 
+    /// A file operation must use the current document and its latest bytes.
+    /// Office views keep their own dirty bit, independent of the source editor.
+    fn prepare_file_change(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.file_path().as_deref() != Some(path) { return false; }
+        let edited = |this: &Self, cx: &App| this.dirty || matches!(
+            this.doc.as_ref().map(|d| &d.kind), Some(super::DocKind::Office(office)) if office.is_dirty(cx)
+        );
+        if edited(self, cx) {
+            self.save(window, cx);
+            self.wait_for_save(cx);
+        }
+        !edited(self, cx)
+    }
+
     fn rename_to(&mut self, old: &Path, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(new) = renamed_path(old, raw) else {
             window.push_notification("That name can't be used.", cx);
@@ -417,9 +431,11 @@ impl Workspace {
             window.push_notification("A file with that name is already there.", cx);
             return;
         }
-        if self.dirty {
-            self.save(window, cx);
+        if self.doc.as_ref().is_some_and(|d| matches!(d.kind, super::DocKind::Office(_)) && markie_core::formats::classify(&new.to_string_lossy()) != d.format) {
+            window.push_notification("Keep the original file type when renaming this document.", cx);
+            return;
         }
+        if !self.prepare_file_change(old, window, cx) { return; }
         match std::fs::rename(old, &new) {
             Ok(()) => {
                 self.file_grants.move_document(old, &new);
@@ -461,9 +477,7 @@ impl Workspace {
 
     pub(super) fn on_duplicate(&mut self, _: &DuplicateDocument, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.file_path() else { return };
-        if self.dirty {
-            self.save(window, cx);
-        }
+        if !self.prepare_file_change(&path, window, cx) { return; }
         let target = copy_path(&path);
         match std::fs::copy(&path, &target) {
             Ok(_) => {
@@ -520,6 +534,7 @@ impl Workspace {
     }
 
     fn trash(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_path().as_deref() != Some(path) || !self.office_can_leave(window, cx) { return; }
         match trash::delete(path) {
             Ok(()) => {
                 self.disk.forget(path);
@@ -569,9 +584,7 @@ impl Workspace {
     }
 
     fn move_to(&mut self, from: &Path, to: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty {
-            self.save(window, cx);
-        }
+        if !self.prepare_file_change(from, window, cx) { return; }
         // A rename within one volume; across volumes, copy then trash, so
         // the original is recoverable if anything goes wrong.
         let moved = std::fs::rename(from, to).or_else(|_| std::fs::copy(from, to).and_then(|_| trash::delete(from).map_err(std::io::Error::other)));

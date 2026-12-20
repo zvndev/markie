@@ -58,6 +58,7 @@ pub struct BodySearch {
 struct BodyResults {
     text: String,
     formats: Vec<FormatKind>,
+    coverage: (usize, usize, bool),
     docs: Vec<IndexedDoc>,
     hits: Vec<Hit>,
 }
@@ -68,6 +69,8 @@ pub struct Library {
     /// once per index, shared like `docs`.
     pool: Arc<Vec<SearchRow>>,
     body: Option<BodyResults>,
+    /// Bodies scanned, eligible rows, and whether results are incomplete for the current query.
+    pub body_coverage: Option<(usize, usize, bool)>,
     pub sort: SortOrder,
     pub tab: LibraryTab,
     /// Shared between the Browse panel and search, never copied.
@@ -156,13 +159,14 @@ impl Library {
             let (excerpt, marks) = r.excerpt.map_or((None, Vec::new()), |e| (Some(e.text), e.marks));
             hits.push(Hit { index, score: 0, excerpt, marks });
         }
-        self.body = Some(BodyResults { text: text.into(), formats: formats.to_vec(), docs, hits });
+        let coverage = (resp.scanned, resp.total, resp.partial);
+        self.body = Some(BodyResults { text: text.into(), formats: formats.to_vec(), coverage, docs, hits });
         self.refresh();
     }
 
     fn current_body(&self) -> Option<&BodyResults> {
         self.body.as_ref().filter(|b| {
-            self.tab == LibraryTab::All && self.sort == SortOrder::Default && b.text == self.query.text && b.formats == self.query.formats
+            self.tab == LibraryTab::All && b.text == self.query.text && b.formats == self.query.formats
         })
     }
 
@@ -344,18 +348,17 @@ impl Library {
     }
 
     fn refresh(&mut self) {
-        if let Some(b) = self.current_body() {
-            self.hits = b.hits.clone();
-            return;
-        }
+        self.body_coverage = self.current_body().map(|b| b.coverage);
         if self.tab != LibraryTab::All {
             // The Library panel's lists filter and sort like Electron's
             // `queryLibraryDocuments`, never ranking or reading bodies.
             self.hits = query_rows_created(self.source(), &self.query, self.sort, &self.opened_at, &self.created_at);
             return;
         }
-        let mut hits = self.docs_index.search(self.source(), &self.query);
-        let docs = self.source();
+        let (mut hits, docs) = match self.current_body() {
+            Some(b) => (b.hits.clone(), b.docs.as_slice()),
+            None => (self.docs_index.search(self.source(), &self.query), self.source()),
+        };
         match self.sort {
             SortOrder::Default => {}
             SortOrder::Recent => hits.sort_by(|a, b| docs[b.index].mtime_ms.total_cmp(&docs[a.index].mtime_ms)),
@@ -596,6 +599,9 @@ mod tests {
         assert_eq!(req.text, "zebra");
         let resp = SearchResponse {
             results: vec![markie_core::doc_text::SearchHit::for_test("/far/away.docx", FormatKind::Docx, "…a zebra…")],
+            scanned: 4,
+            total: 20,
+            partial: true,
             ..Default::default()
         };
         lib.set_body_results("stale", &[], resp.clone());
@@ -604,7 +610,12 @@ mod tests {
         assert_eq!(lib.hits().len(), 1);
         assert_eq!(lib.doc(&lib.hits()[0].clone()).name, "away.docx");
         assert!(lib.body_search().is_none(), "already answered");
+        lib.set_sort(SortOrder::Name);
+        assert_eq!(lib.body_coverage, Some((4, 20, true)));
+        assert_eq!(lib.doc(&lib.hits()[0]).name, "away.docx");
+        assert!(lib.body_search().is_none());
         lib.set_text("zebr");
+        assert_eq!(lib.body_coverage, None);
         assert!(lib.body_search().is_some());
     }
 

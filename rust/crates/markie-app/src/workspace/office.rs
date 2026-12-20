@@ -16,6 +16,7 @@ use gpui_kit::component::{ActiveTheme, Sizable as _, WindowExt as _, h_flex, v_f
 use gpui_kit::*;
 
 use markie_core::formats::FormatKind;
+use markie_core::save::SourceVersion;
 use markie_office::error::{ErrorKind, OfficeError};
 use markie_office::legacy_doc::{DocImportOptions, extract_legacy_doc_text_off_thread};
 use markie_office::model::Format;
@@ -35,6 +36,9 @@ pub(super) enum Source {
 pub(super) struct OfficeDoc {
     pub view: Entity<WordView>,
     pub source: Source,
+    pub output_cache: std::cell::Cell<Option<super::export::OfficeOutput>>,
+    baseline: Option<SourceVersion>,
+    recovery_failed: bool,
     _subscription: Subscription,
 }
 
@@ -66,6 +70,17 @@ fn first_save_path(mut path: PathBuf, key: &Path, format: FormatKind) -> Option<
     (markie_core::formats::classify(&path.to_string_lossy()) == format).then_some(path)
 }
 
+// A recovery offer can outlive a save or another edit in a second window.
+// Never restore an obsolete offer or silently substitute an older revision.
+fn offered_draft(store: &markie_core::office_recovery::RecoveryStore, path: &Path, revision: u64) -> Result<Vec<u8>, &'static str> {
+    let changed = "This draft changed or was saved. Check the latest recovery offer.";
+    let index = store.index(path).ok_or("The recovery history could not be read. Try again.")?;
+    if index.exported_revision == Some(revision) || index.revisions.last().map(|r| r.revision) != Some(revision) {
+        return Err(changed);
+    }
+    store.read(path, revision).ok_or("The recovery copy is missing or damaged. The current document was kept open.")
+}
+
 impl Workspace {
     /// A View menu Word item that no focused page took (the toolbar or the
     /// title bar had the click): it goes to the open Word document, as
@@ -83,8 +98,8 @@ impl Workspace {
         let mut detail = format!("{}\n{}", name.to_string_lossy(), doc.format.label());
         if let DocKind::Office(office) = &doc.kind {
             let editor = &office.view.read(cx).editor;
-            if !markie_export::office_pdf::can_print(editor.rich()) {
-                detail.push_str("\n\nPrint and PDF are unavailable for this document's unsupported features or pending revisions. You can still export the source document.");
+            if let Some(reason) = super::export::office_print_refusal(&office.source, editor.rich()) {
+                detail.push_str(&format!("\n\nPrint and PDF unavailable: {reason}"));
             }
             for warning in &editor.rich().diagnostics {
                 detail.push_str("\n");
@@ -114,13 +129,16 @@ impl Workspace {
             }
         };
         self.invalidate_import();
-        self.settle(window, cx);
+        if !self.settle(window, cx) { return; }
+        if self.pending_office.as_ref().is_some_and(|(path, _)| path == &key) {
+            self.pending_office = None;
+        }
         self.leave_page_for_document();
         self.document_failure = None;
         let embedded = load_embedded_fonts(fonts, cx);
         let (view, subscription) = view_for(WordEditor::new(document), window, cx);
         view.update(cx, |v, _| v.embedded_fonts = embedded);
-        let office = OfficeDoc { view, source: Source::Rich, _subscription: subscription };
+        let office = OfficeDoc { view, source: Source::Rich, baseline: None, recovery_failed: false, output_cache: Default::default(), _subscription: subscription };
         office.focus(window, cx);
         // The recovery key is not a document file.
         let name = key.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -146,40 +164,87 @@ impl Workspace {
             .child("Markie recovered unsaved changes to an Office document.")
             .child(Button::new("reopen-office-draft").small().label("Restore")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.pending_office = None;
-                    if let Some(bytes) = this.recovery.read(&path, revision) {
-                        let format = markie_core::formats::classify(&path.to_string_lossy());
-                        this.resume_untitled_office(path.clone(), format, &bytes, window, cx);
+                    match offered_draft(&this.recovery, &path, revision) {
+                        Ok(bytes) => {
+                            let format = markie_core::formats::classify(&path.to_string_lossy());
+                            this.resume_untitled_office(path.clone(), format, &bytes, window, cx);
+                        }
+                        Err(error) => {
+                            window.push_notification(error, cx);
+                            if this.recovery.index(&path).is_some() {
+                                this.refresh_pending_office();
+                            }
+                        }
                     }
                     cx.notify();
                 })))
             .into_any_element())
     }
 
-    pub(super) fn save_untitled_office(&mut self, key: PathBuf, format: FormatKind, view: Entity<WordView>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_pending_office(&mut self) {
+        self.pending_office = self.recovery.pending_untitled(&markie_core::paths::data_dir().join("unsaved-office"))
+            .map(|(path, revision)| (path, revision.revision));
+    }
+
+    /// Capture the originating view, not whichever document is open when the
+    /// picker returns. Save As always keeps the original file format.
+    pub(super) fn save_as_office(&mut self, key: PathBuf, format: FormatKind, view: Entity<WordView>, window: &mut Window, cx: &mut Context<Self>) {
         let name = key.file_name().map(|n| n.to_string_lossy());
+        let editor = &view.read(cx).editor;
+        let submitted = (editor.structure_generation(), editor.generation());
         let rx = cx.prompt_for_new_path(&self.default_dir(), name.as_deref());
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
             let _ = this.update_in(cx, |this, window, cx| {
+                let Some(OpenDoc { path: source, kind: DocKind::Office(office), untitled, .. }) = &this.doc else { return };
+                if source != &key || office.view.entity_id() != view.entity_id() {
+                    return;
+                }
+                let editor = &view.read(cx).editor;
+                if (editor.structure_generation(), editor.generation()) != submitted || this.workspace_page_open() {
+                    window.push_notification("The document changed. Choose Save As again to save the current version.", cx);
+                    return;
+                }
+                let untitled = *untitled;
+                let adding_extension = path.extension().is_none();
                 let Some(path) = first_save_path(path, &key, format) else {
                     window.push_notification("Choose the original file type when saving this document.", cx);
                     return;
                 };
-                let bytes = match view.read(cx).editor.export() {
+                if adding_extension && path.try_exists().unwrap_or(true) {
+                    window.push_notification("A file with that extension already exists. Choose its full name in Save As to replace it.", cx);
+                    return;
+                }
+                if !untitled && (path == key || std::fs::canonicalize(&path).is_ok_and(|p| std::fs::canonicalize(&key).as_ref().ok() == Some(&p))) {
+                    return this.save(window, cx);
+                }
+                let bytes = match &office.source {
+                    Source::Rich => view.read(cx).editor.export(),
+                    Source::LegacyDoc { .. } => SourceVersion::read(&key)
+                        .map_err(|e| e.to_string())
+                        .and_then(|(bytes, version)| {
+                            if Some(&version) == office.baseline.as_ref() {
+                                Ok(bytes)
+                            } else {
+                                Err("The source file changed. Reopen it before saving a copy.".into())
+                            }
+                        }),
+                };
+                let bytes = match bytes {
                     Ok(bytes) => bytes,
-                    Err(error) => return window.push_notification(error.to_string(), cx),
+                    Err(error) => return window.push_notification(error, cx),
                 };
                 if let Err(error) = markie_core::save::atomic_write(&path, &bytes) {
                     window.push_notification(format!("Markie could not save: {error}"), cx);
                     return;
                 }
+                // A successful copy is durable. Do not require another recovery
+                // write for the old location to let someone leave a full disk.
                 view.update(cx, |view, _| view.editor.mark_saved());
-                this.keep_office_bytes(&key, format, &bytes, true);
-                this.keep_office_bytes(&path, format, &bytes, true);
-                if this.doc.as_ref().is_some_and(|d| d.untitled && d.path == key) {
-                    this.open_path(&path, window, cx);
+                if untitled && this.keep_office_bytes(&key, format, &bytes, true).is_err() {
+                    window.push_notification("File saved. The old recovery copy could not be marked saved.", cx);
                 }
+                this.open_path(&path, window, cx);
                 this.rescan(cx);
             });
         }).detach();
@@ -190,6 +255,54 @@ impl Workspace {
 mod first_save_tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn a_stale_or_damaged_offer_cannot_replace_the_latest_untitled_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("unsaved-office");
+        let path = root.join("session/Untitled.docx");
+        let store = markie_core::office_recovery::RecoveryStore::new(dir.path());
+        let mut editor = WordEditor::new(create_rich_document(Format::Docx, "First").unwrap());
+        let first = store.put(&path, "docx", &editor.export().unwrap()).unwrap();
+        assert!(editor.replace_selection("Latest "));
+        let bytes = editor.export().unwrap();
+        let latest = store.put(&path, "docx", &bytes).unwrap();
+        assert!(offered_draft(&store, &path, first.revision).is_err());
+        let bin = dir.path().join("document-recovery").join(markie_core::clock::slug_for(&path))
+            .join(format!("{}.bin", latest.revision));
+        std::fs::write(&bin, editor.rich().text.as_bytes()).unwrap();
+        assert!(offered_draft(&store, &path, latest.revision).is_err());
+        assert!(editor.is_dirty());
+        store.put(&path, "docx", &bytes).unwrap();
+        let restarted = markie_core::office_recovery::RecoveryStore::new(dir.path());
+        let (key, revision) = restarted.pending_untitled(&root).unwrap();
+        let restored = offered_draft(&restarted, &key, revision.revision).unwrap();
+        assert_eq!(open_rich_document(Format::Docx, &restored).unwrap().text, editor.rich().text);
+        restarted.mark_exported(&path, latest.revision).unwrap();
+        assert!(offered_draft(&store, &path, latest.revision).is_err());
+    }
+
+    #[test]
+    fn a_conflict_keeps_the_real_editor_dirty_and_the_other_writers_bytes_intact() {
+        for (format, ext) in [(Format::Docx, "docx"), (Format::Rtf, "rtf"), (Format::Odt, "odt")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("sample.{ext}"));
+            let mut editor = WordEditor::new(create_rich_document(format, "First").unwrap());
+            std::fs::write(&path, editor.export().unwrap()).unwrap();
+            let (_, mut baseline) = SourceVersion::read(&path).unwrap();
+            assert!(editor.replace_selection("My "));
+            let saved = write_editor(&mut editor, &mut baseline, &path).unwrap();
+            assert!(!editor.is_dirty());
+            assert_eq!(open_rich_document(format, &saved).unwrap().text, editor.rich().text);
+            let other = WordEditor::new(create_rich_document(format, "Their revision").unwrap()).export().unwrap();
+            std::fs::write(&path, &other).unwrap();
+            assert!(editor.replace_selection("Later "));
+            assert!(write_editor(&mut editor, &mut baseline, &path).is_err());
+            assert!(editor.is_dirty());
+            assert_eq!(std::fs::read(&path).unwrap(), other);
+            assert_eq!(open_rich_document(format, &editor.export().unwrap()).unwrap().text, editor.rich().text);
+        }
+    }
 
     #[test]
     fn unsaved_office_session_only_saves_to_its_original_format() {
@@ -204,7 +317,7 @@ mod first_save_tests {
 
 /// Legacy separators to text whitespace, control markers dropped (Electron's
 /// `importSession` for DOC).
-fn doc_text(raw: &str) -> String {
+pub(super) fn doc_text(raw: &str) -> String {
     raw.replace('\u{7}', "\t")
         .replace('\u{b}', "\n")
         .replace('\u{c}', "\n\n")
@@ -449,14 +562,14 @@ fn view_for(editor: WordEditor, window: &mut Window, cx: &mut Context<Workspace>
 /// the caller to show in the document's place; a panic is already in the
 /// crash log.
 pub(super) fn open(path: &Path, format: FormatKind, window: &mut Window, cx: &mut Context<Workspace>) -> Result<OfficeDoc, OpenFailure> {
-    let bytes = std::fs::read(path).map_err(|e| OpenFailure::unreadable(&e))?;
+    let (bytes, baseline) = SourceVersion::read(path).map_err(|e| OpenFailure::unreadable(&e))?;
     if let Some(engine) = engine_format(format) {
         let document = read_document(format, engine, &bytes).inspect_err(log_reader_crash)?;
         let fonts = read_fonts_or_none(format, &bytes);
         let embedded = load_embedded_fonts(fonts, cx);
         let (view, subscription) = view_for(WordEditor::new(document), window, cx);
         view.update(cx, |v, _| v.embedded_fonts = embedded);
-        return Ok(OfficeDoc { view, source: Source::Rich, _subscription: subscription });
+        return Ok(OfficeDoc { view, source: Source::Rich, baseline: Some(baseline), recovery_failed: false, output_cache: Default::default(), _subscription: subscription });
     }
     if format != FormatKind::Doc {
         return Err(OpenFailure::unsupported());
@@ -502,12 +615,19 @@ pub(super) fn open(path: &Path, format: FormatKind, window: &mut Window, cx: &mu
         .ok();
     })
     .detach();
-    Ok(OfficeDoc { view, source: Source::LegacyDoc { text: None, warnings: vec!["Reading text from this Word 97 document…".into()] }, _subscription: subscription })
+    Ok(OfficeDoc { view, source: Source::LegacyDoc { text: None, warnings: vec!["Reading text from this Word 97 document…".into()] }, baseline: Some(baseline), recovery_failed: false, output_cache: Default::default(), _subscription: subscription })
+}
+
+fn write_editor(editor: &mut WordEditor, baseline: &mut SourceVersion, path: &Path) -> anyhow::Result<Vec<u8>> {
+    let bytes = editor.export().map_err(anyhow::Error::msg)?;
+    *baseline = baseline.replace(path, &bytes)?;
+    editor.mark_saved();
+    Ok(bytes)
 }
 
 /// Write the document in its own format through the engine. Untouched
 /// documents keep their bytes. `Ok(None)` when there was nothing to write.
-fn write(office: &OfficeDoc, path: &Path, cx: &mut Context<Workspace>) -> anyhow::Result<Option<Vec<u8>>> {
+fn write(office: &mut OfficeDoc, path: &Path, cx: &mut Context<Workspace>) -> anyhow::Result<Option<Vec<u8>>> {
     if !matches!(office.source, Source::Rich) {
         return Ok(None);
     }
@@ -518,36 +638,18 @@ fn write(office: &OfficeDoc, path: &Path, cx: &mut Context<Workspace>) -> anyhow
     if !dirty || !can_edit {
         return Ok(None);
     }
-    let bytes = office.view.read(cx).editor.export().map_err(anyhow::Error::msg)?;
-    markie_core::save::atomic_write(path, &bytes)?;
-    office.view.update(cx, |view, cx| {
-        view.editor.mark_saved();
+    let baseline = office.baseline.as_mut().ok_or_else(|| anyhow::anyhow!("Choose a file using Save As."))?;
+    let bytes = office.view.update(cx, |view, cx| {
+        let result = write_editor(&mut view.editor, baseline, path);
         cx.notify();
-    });
+        result
+    })?;
+    office.recovery_failed = false;
     Ok(Some(bytes))
 }
 
-/// Save As for a Word, RTF or ODT document: an edited one is exported by the
-/// engine to `target`; an untouched one keeps its bytes. The source file is
-/// not written.
-pub(super) fn write_to(office: &OfficeDoc, source: &Path, target: &Path, cx: &mut Context<Workspace>) -> anyhow::Result<()> {
-    let edited = matches!(office.source, Source::Rich) && {
-        let editor = &office.view.read(cx).editor;
-        editor.is_dirty() && editor.rich().can_edit
-    };
-    if edited {
-        let bytes = office.view.read(cx).editor.export().map_err(anyhow::Error::msg)?;
-        markie_core::save::atomic_write(target, &bytes)?;
-    } else {
-        let bytes = std::fs::read(source)?;
-        markie_core::save::atomic_write(target, &bytes)?;
-    }
-    Ok(())
-}
-
-/// ⌘S. A failure says so; autosave uses `Workspace::office_autosave`, which
-/// never does.
-pub(super) fn save(office: &OfficeDoc, path: &Path, window: &mut Window, cx: &mut Context<Workspace>) -> Option<Vec<u8>> {
+/// ⌘S. A failed write leaves the editor dirty and its baseline unchanged.
+pub(super) fn save(office: &mut OfficeDoc, path: &Path, window: &mut Window, cx: &mut Context<Workspace>) -> Option<Vec<u8>> {
     match write(office, path, cx) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -572,6 +674,7 @@ impl Workspace {
     /// Electron's document library. The file itself is written only by ⌘S or
     /// Save: an office file is never written on a timer.
     fn on_office_changed(&mut self, cx: &mut Context<Self>) {
+        self._recovery_task = Task::ready(());
         let Some(OpenDoc { kind: DocKind::Office(office), .. }) = &self.doc else { return };
         if !office.is_dirty(cx) {
             return;
@@ -580,43 +683,70 @@ impl Workspace {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(markie_core::office_recovery::RECOVERY_DEBOUNCE_MS))
                 .await;
-            this.update(cx, |this, cx| this.keep_office_revision(false, cx)).ok();
+            // A DOCX export validates by reparsing the complete package. Run
+            // that work off the UI thread; only the current edit may commit.
+            let Ok(Some((id, generation, snapshot))) = this.update(cx, |this, cx| {
+                let OpenDoc { kind: DocKind::Office(office), .. } = this.doc.as_ref()? else { return None };
+                let editor = &office.view.read(cx).editor;
+                editor.is_dirty().then(|| (office.view.entity_id(), (editor.structure_generation(), editor.generation()), editor.doc().clone()))
+            }) else { return };
+            let result = cx.background_executor().spawn(async move {
+                markie_office::rich_document::export_rich_document(&snapshot).map_err(|error| error.message)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(OpenDoc { path, format, kind: DocKind::Office(office), .. }) = &this.doc else { return };
+                let editor = &office.view.read(cx).editor;
+                if office.view.entity_id() != id || !editor.is_dirty() || (editor.structure_generation(), editor.generation()) != generation {
+                    return;
+                }
+                let saved = result.and_then(|bytes| this.keep_office_bytes(path, *format, &bytes, false));
+                this.note_recovery_result(saved.is_err(), cx);
+            });
         });
     }
 
-    /// Serialize the open office document into a recovery revision. `on_disk`
-    /// marks it as the bytes the file holds (an open or a save).
-    pub(super) fn keep_office_revision(&mut self, on_disk: bool, cx: &mut Context<Self>) {
-        let Some(OpenDoc { path, format, kind: DocKind::Office(office), .. }) = &self.doc else { return };
-        if !matches!(office.source, Source::Rich) {
-            return;
+    fn note_recovery_result(&mut self, failed: bool, cx: &mut Context<Self>) {
+        if let Some(OpenDoc { kind: DocKind::Office(office), .. }) = &mut self.doc {
+            office.recovery_failed = failed;
         }
-        if self.is_untitled() && !office.is_dirty(cx) {
-            return;
-        }
-        let Ok(bytes) = office.view.read(cx).editor.export() else { return };
-        self.keep_office_bytes(&path.clone(), *format, &bytes, on_disk);
         if self.side == super::SidePanel::History {
             self.refresh_versions();
         }
+        cx.notify();
     }
 
-    pub(super) fn keep_office_bytes(&self, path: &Path, format: FormatKind, bytes: &[u8], on_disk: bool) {
-        if let Ok(rev) = self.recovery.put(path, format_id(format), bytes)
-            && on_disk
-        {
-            let _ = self.recovery.mark_exported(path, rev.revision);
+    pub(super) fn keep_office_revision(&self, on_disk: bool, cx: &App) -> Result<(), String> {
+        let Some(OpenDoc { path, format, kind: DocKind::Office(office), .. }) = &self.doc else { return Ok(()) };
+        if !matches!(office.source, Source::Rich) || (!on_disk && !office.is_dirty(cx)) {
+            return Ok(());
         }
+        let bytes = office.view.read(cx).editor.export()?;
+        self.keep_office_bytes(path, *format, &bytes, on_disk)
     }
 
-    /// Electron's `prepareClose` for office documents: make the newest edits
-    /// a durable recovery revision before the window goes. The file on disk
-    /// is not written; reopening offers the revision from Recovery history.
-    pub(super) fn office_flush_recovery(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn keep_office_bytes(&self, path: &Path, format: FormatKind, bytes: &[u8], on_disk: bool) -> Result<(), String> {
+        let rev = self.recovery.put(path, format_id(format), bytes).map_err(|e| e.to_string())?;
+        if on_disk {
+            self.recovery.mark_exported(path, rev.revision).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// A failed final checkpoint must not destroy the only copy of an edit.
+    pub(super) fn office_flush_recovery(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self._recovery_task = Task::ready(());
-        self.keep_office_revision(false, cx);
+        let result = self.keep_office_revision(false, cx);
+        self.note_recovery_result(result.is_err(), cx);
+        result
     }
 
+    pub(super) fn office_can_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Err(error) = self.office_flush_recovery(cx) {
+            window.push_notification(format!("Document kept open. {error} Use Save As or try again."), cx);
+            return false;
+        }
+        true
+    }
     /// On open: a newer, unsaved revision from an earlier session is still in
     /// Recovery history. Say so instead of hiding it.
     pub(super) fn office_unsaved_notice(&self, path: &Path) -> Option<String> {
@@ -662,9 +792,10 @@ impl Workspace {
         let Some(OpenDoc { path, format, kind: DocKind::Office(_), .. }) = &self.doc else { return };
         let (path, format) = (path.clone(), *format);
         let Some(revision) = stamp.parse().ok() else { return };
-        let bytes = match self.recovery.restore(&path, revision) {
-            Ok((bytes, _)) => bytes,
-            Err(e) => return window.push_notification(e.to_string(), cx),
+        // Pin the selected bytes first: checkpointing the open editor may
+        // evict the oldest revision. Validate before changing history.
+        let Some(bytes) = self.recovery.read(&path, revision) else {
+            return window.push_notification("This recovery revision is no longer available.", cx);
         };
         let Some(engine) = engine_format(format) else { return };
         let document = match read_document(format, engine, &bytes) {
@@ -674,6 +805,14 @@ impl Workspace {
                 return window.push_notification(format!("This revision could not be opened. {}", failure.notice()), cx);
             }
         };
+        if !self.office_can_leave(window, cx) { return; }
+        let restored = match self.recovery.restore(&path, revision) {
+            Err(markie_core::office_recovery::RecoveryError::NotFound) => self.recovery.put(&path, format_id(format), &bytes),
+            result => result.map(|(_, rev)| rev),
+        };
+        if let Err(error) = restored {
+            return window.push_notification(error.to_string(), cx);
+        }
         if let Some(OpenDoc { kind: DocKind::Office(office), .. }) = &self.doc {
             office.view.update(cx, |view, cx| {
                 view.editor = WordEditor::new_unsaved(document);
@@ -818,7 +957,11 @@ fn mix(a: Hsla, b: Hsla, share: f32) -> Hsla {
 fn status_strip(office: &OfficeDoc, untitled: bool, format: FormatKind, cx: &mut Context<Workspace>) -> AnyElement {
     let theme = cx.theme().clone();
     let view = office.view.read(cx);
-    let (label, detail) = file_status(untitled, view.editor.is_dirty());
+    let (label, detail) = if office.recovery_failed && view.editor.is_dirty() {
+        ("Recovery unavailable · Save As to keep your changes", "Your edits are still here. Save a copy before closing this document.")
+    } else {
+        file_status(untitled, view.editor.is_dirty())
+    };
     let summary = word_summary_counts(view.editor.word_count(), view.editor.text_utf16_len(), format);
     h_flex()
         .id("office-status")

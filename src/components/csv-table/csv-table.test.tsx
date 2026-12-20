@@ -20,6 +20,22 @@ const letters = () => Array.from(document.querySelectorAll(".csv-table-letter:no
 const key = (name: string, init: Parameters<typeof fireEvent.keyDown>[1] = {}) => fireEvent.keyDown(grid(), { key: name, ...init });
 
 describe("CsvTable", () => {
+  it("retires a delayed edit after acknowledgement even when sorted and filtered", () => {
+    const onChange = vi.fn();
+    const view = render(<CsvTable text={FRUIT} onChange={onChange} />);
+    fireEvent.click(within(within(grid()).getByRole("columnheader", { name: /qty/ })).getByRole("button"));
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter rows" }), { target: { value: "p" } });
+    fireEvent.mouseDown(cell("red"));
+    key("Delete");
+    expect(bodyRows()[0]).toEqual(["Apple", "3", ""]);
+    view.rerender(<CsvTable text={onChange.mock.calls[0][0]} onChange={onChange} />);
+    view.rerender(<CsvTable text={FRUIT} onChange={onChange} />);
+    expect(bodyRows()[0]).toEqual(["Apple", "3", "red"]);
+    fireEvent.mouseDown(cell("green, ripe"));
+    key("Delete");
+    expect(onChange).toHaveBeenLastCalledWith(FRUIT.replace("green, ripe", ""));
+  });
+
   it("opens as a table with the first row as its header, row numbers and right-aligned numbers", () => {
     render(<Host initial={FRUIT} />);
     expect(screen.getByRole("button", { name: "Table" })).toHaveAttribute("aria-pressed", "true");

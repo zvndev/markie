@@ -100,6 +100,41 @@ async function jsonResponse(response: Response): Promise<unknown> {
   catch { throw new DocumentCloudError(response.status, "The server did not return a valid document response."); }
 }
 
+/** Shared by fetch and the phone's native transport. Only an initial legacy reply may omit nextCursor. */
+export async function collectDocumentPages<T extends { id: string }>(
+  load: (path: string, first: boolean) => Promise<unknown>,
+  parse: (row: unknown) => T | null,
+  signal?: AbortSignal,
+): Promise<T[]> {
+  const rows: T[] = [];
+  const ids = new Set<string>(), cursors = new Set<string>();
+  let cursor = "";
+  for (let page = 0; page < 100; page++) {
+    signal?.throwIfAborted();
+    const result = await load("/documents?limit=100" + (cursor ? "&cursor=" + cursor : ""), page === 0);
+    signal?.throwIfAborted();
+    const { documents, nextCursor } = (result ?? {}) as { documents?: unknown; nextCursor?: unknown };
+    const legacy = page === 0 && nextCursor === undefined;
+    if (!Array.isArray(documents) || documents.length > (legacy ? 1000 : 100)) {
+      throw new DocumentCloudError(0, "The server returned an invalid or oversized document list.");
+    }
+    for (const item of documents) {
+      const row = parse(item);
+      if (!row) throw new DocumentCloudError(0, "The server returned invalid document metadata.");
+      if (ids.has(row.id)) throw new DocumentCloudError(0, "The server returned duplicate document identities.");
+      ids.add(row.id);
+      rows.push(row);
+    }
+    if (legacy || nextCursor === null) return rows;
+    if (!documents.length || typeof nextCursor !== "string" || !/^[A-Za-z0-9_-]{1,512}$/.test(nextCursor) || cursors.has(nextCursor)) {
+      throw new DocumentCloudError(0, "The server returned an invalid document list cursor.");
+    }
+    cursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  throw new DocumentCloudError(0, "The document list exceeds the 100-page limit.");
+}
+
 /** Explicit user-triggered ordinary-document sharing only. Never receives vault records. */
 export class DocumentCloudClient {
   readonly #base: string;
@@ -112,6 +147,10 @@ export class DocumentCloudClient {
 
   async call(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<Record<string, unknown>> {
     if (!/^\/[A-Za-z0-9/_-]*$/.test(path)) throw new DocumentCloudError(0, "Invalid document route.");
+    return this.#request(path, method, body, signal);
+  }
+
+  async #request(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const response = await this.request(`${this.#base}/api/document-platform${path}`, {
       method, signal, cache: "no-store", headers: { Authorization: `Bearer ${this.#token}`, "Content-Type": "application/json" },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -146,11 +185,7 @@ export class DocumentCloudClient {
   }
 
   async list(signal?: AbortSignal): Promise<CloudDocumentMetadata[]> {
-    const result = await this.call("/documents", "GET", undefined, signal);
-    if (!Array.isArray(result.documents) || result.documents.length > 1000) throw new DocumentCloudError(0, "The server returned an invalid or oversized document list.");
-    const rows = result.documents.map(metadata);
-    if (new Set(rows.map((row) => row.id)).size !== rows.length) throw new DocumentCloudError(0, "The server returned duplicate document identities.");
-    return rows;
+    return collectDocumentPages((path) => this.#request(path, "GET", undefined, signal), metadata, signal);
   }
 
   async decode(value: unknown): Promise<{ snapshot: CloudSnapshot; bytes: Uint8Array }> {

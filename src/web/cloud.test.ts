@@ -37,7 +37,7 @@ describe("listing", () => {
         { id: "b", name: "Their notes.txt", version: 1, updated_at: "2026-11-02T10:00:00.000Z", shared: true, role: "editor", shared_by: "Bob" },
         { id: "../x", name: "bad" },
       ] } }),
-      "GET /api/document-platform/documents": () => ({ status: 200, body: { documents: [] } }),
+      "GET /api/document-platform/documents?limit=100": () => ({ status: 200, body: { documents: [] } }),
     });
     const { docs, errors } = await cloud.listCloudDocuments(fetcher);
     expect(errors).toEqual([]);
@@ -51,7 +51,7 @@ describe("listing", () => {
   it("still lists text documents when the Office store fails, and says so", async () => {
     const { fetcher } = respond({
       "GET /api/docs": () => ({ status: 200, body: { docs: [{ id: "a", name: "A.md", version: 1, updated_at: "2026-11-01T10:00:00.000Z" }] } }),
-      "GET /api/document-platform/documents": () => ({ status: 500, body: { error: "storage-error" } }),
+      "GET /api/document-platform/documents?limit=100": () => ({ status: 500, body: { error: "storage-error" } }),
     });
     const { docs, errors } = await cloud.listCloudDocuments(fetcher);
     expect(docs).toHaveLength(1);

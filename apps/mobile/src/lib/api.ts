@@ -13,12 +13,12 @@ import {
   publicDocName,
   formatFromName,
   newDocId,
-  parsePlatformList,
+  parsePlatformItem,
   type CloudDoc,
   type RecentDoc,
 } from "./docs";
 import { parseSharedByMe, type SharedOutDoc } from "./recent";
-import { DocumentCloudClient } from "@/lib/document-cloud";
+import { collectDocumentPages, DocumentCloudClient, DocumentCloudError } from "@/lib/document-cloud";
 import { docLinkOrigin } from "@/lib/cloud-origin";
 import { COLLAB_SCHEMA_VERSION, type CollabTicketAnswer } from "@/lib/collab";
 import { NetworkError, type HttpMethod, type HttpResponse, type HttpTransport } from "./http";
@@ -256,9 +256,10 @@ export function createApiClient(options: ApiClientOptions) {
       await json("DELETE", `/api/me/devices/${encodeURIComponent(token)}`, { timeoutMs });
     },
 
-    async recent({ limit = 50, before }: { limit?: number; before?: string | null } = {}): Promise<RecentDoc[]> {
+    async recent({ limit = 50, before, beforeId }: { limit?: number; before?: string | null; beforeId?: string } = {}): Promise<RecentDoc[]> {
       const params = new URLSearchParams({ limit: String(Math.min(100, Math.max(1, Math.floor(limit)))) });
       if (before) params.set("before", before);
+      if (before && beforeId) params.set("beforeId", beforeId);
       const { data } = await json("GET", `/api/docs/recent?${params}`);
       try {
         return parseRecentList(data, origin);
@@ -587,15 +588,19 @@ export function createApiClient(options: ApiClientOptions) {
     },
 
     /** Every document-platform file this account can open. Empty on a server without the platform. */
-    async platformRecent(): Promise<RecentDoc[]> {
-      const response = await send("GET", "/api/document-platform/documents", { timeoutMs: 20_000 });
-      if (response.status === 404) return [];
-      const data = parseJson(response.text);
-      if (response.status !== 200) throw errorFor(response.status, data, response.headers);
+    async platformRecent(signal?: AbortSignal): Promise<RecentDoc[]> {
       try {
-        return parsePlatformList(data);
-      } catch {
-        throw new ApiError(502, "The server returned an unreadable document list.");
+        return await collectDocumentPages(async (path, first) => {
+          const response = await send("GET", "/api/document-platform" + path, { timeoutMs: 20_000 });
+          if (first && response.status === 404) return { documents: [] };
+          const data = parseJson(response.text);
+          if (response.status !== 200) throw errorFor(response.status, data, response.headers);
+          return data;
+        }, parsePlatformItem, signal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (error instanceof ApiError) throw error;
+        throw new ApiError(502, error instanceof DocumentCloudError ? error.message : "The server returned an unreadable document list.", "invalid-document-list");
       }
     },
 

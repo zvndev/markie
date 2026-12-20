@@ -308,8 +308,8 @@ export function parsePlatformItem(value: unknown): RecentDoc | null {
 
 export function parsePlatformList(value: unknown): RecentDoc[] {
   const list = value && typeof value === "object" ? (value as { documents?: unknown }).documents : null;
-  if (!Array.isArray(list)) throw new Error("The server's document list wasn't in the expected shape.");
-  return list.slice(0, 1000).map(parsePlatformItem).filter((item): item is RecentDoc => item !== null);
+  if (!Array.isArray(list) || list.length > 1000) throw new Error("The server's document list wasn't in the expected shape.");
+  return list.map(parsePlatformItem).filter((item): item is RecentDoc => item !== null);
 }
 
 /** Recent offers both broad groups and exact kinds within Word and Data. */

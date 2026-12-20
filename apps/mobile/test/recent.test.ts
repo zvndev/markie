@@ -27,7 +27,8 @@ describe("recent list", () => {
   });
 
   it("pages with the oldest row's time, and stops on a short page", () => {
-    expect(nextCursor([a, b, c], 3)).toBe(c.updatedAt);
+    expect(nextCursor([a, b, c], 3)).toEqual({ before: c.updatedAt, beforeId: c.id });
+    expect(nextCursor([a, { ...c, id: "z" }, c], 3)).toEqual({ before: c.updatedAt, beforeId: "z" });
     expect(nextCursor([a, b], 3)).toBeNull();
     expect(nextCursor([], 3)).toBeNull();
   });

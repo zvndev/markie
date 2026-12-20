@@ -101,6 +101,12 @@ describe("api client: documents", () => {
     expect(docs).toEqual([{ ...recentItem, store: "docs", kind: "darkmown", format: "darkmown", origin: { kind: "agent", agent: "Claude Code" } }]);
   });
 
+  it("sends the id alongside the timestamp when continuing through tied rows", async () => {
+    const { transport, calls } = fake(() => ({ json: { docs: [] } }));
+    await createApiClient({ origin: ORIGIN, transport, getToken: () => TOKEN }).recent({ before: recentItem.updatedAt, beforeId: recentItem.id });
+    expect(calls[0].url).toBe(`${ORIGIN}/api/docs/recent?limit=50&before=2026-10-25T10%3A00%3A00.000Z&beforeId=doc-1`);
+  });
+
   it("drops malformed rows instead of trusting them", async () => {
     const { transport } = fake(() => ({ json: { docs: [recentItem, { id: "../etc/passwd", name: "x", updatedAt: recentItem.updatedAt }, { id: "ok", name: 7, updatedAt: "not a date" }, null] } }));
     const docs = await createApiClient({ origin: ORIGIN, transport, getToken: () => TOKEN }).recent();

@@ -1,4 +1,4 @@
-import { applyDocxOperations, createDocx, exportDocx, getDocxImageBytes, openDocx, replaceDocxText, replaceDocxRange, DocxError, type DocxOperation, type DocxTextEdit } from "./docx";
+import { applyDocxOperations, createDocx, exportDocx, getDocxImageBytes, isSameDocxSource, openDocx, replaceDocxText, replaceDocxRange, DocxError, type DocxOperation, type DocxTextEdit } from "./docx";
 import { applyRtfOperations, createRtf, exportRtf, isSameRtfSource, openRtf, replaceRtfText } from "./rtf";
 import { applyOdtOperations, createOdt, exportOdt, isSameOdtSource, openOdtForDisplay, replaceOdtText } from "./odt";
 import type { RichDocument } from "./rich-text-types";
@@ -16,7 +16,7 @@ export function sameRichSource(a: RichDocument, b: RichDocument): boolean {
   if (a.format !== b.format) return false;
   if (a.format === "rtf" && b.format === "rtf") return isSameRtfSource(a, b);
   if (a.format === "odt" && b.format === "odt") return isSameOdtSource(a, b);
-  return a.format === "docx" && b.format === "docx";
+  return a.format === "docx" && b.format === "docx" && isSameDocxSource(a, b);
 }
 
 export function getRichCapabilities(document: RichDocument) {

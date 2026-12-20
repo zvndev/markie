@@ -68,7 +68,7 @@ describe("same-format native rich adapter and recovery", () => {
     expect(await exportRichDocument(boundary)).toEqual(bytes);
     expect(boundary.text.length).toBe(1_000_000); expect(boundary.paragraphs).toHaveLength(2);
   });
-  it.each(["rtf", "odt"] as const)("refuses foreign %s source replacement while accepting derived edits and undo", async (format) => {
+  it.each(["docx", "rtf", "odt"] as const)("refuses foreign %s source replacement while accepting derived edits and undo", async (format) => {
     const source = await createDocumentSession(format), bytes = await serializeDocumentSession(source);
     const other = await openRichDocument(format, bytes);
     expect(sameRichSource(source.office!, other)).toBe(false);

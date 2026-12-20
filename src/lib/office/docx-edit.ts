@@ -290,6 +290,15 @@ function insertionOffset(state: DocxEditState, root: XmlElement, after: string |
   return paragraph.end;
 }
 
+// Word merges consecutive tables. Non-block markers such as bookmarks do
+// not separate them, but an ordinary editable paragraph does.
+function adjacentTables(body: XmlElement, start: number, end: number) {
+  const blocks = body.children.filter((node) => isWord(node, "p") || isWord(node, "tbl"));
+  const before = blocks.findLast((node) => node.end <= start);
+  const after = blocks.find((node) => node.start >= end);
+  return { before: !!before && isWord(before, "tbl"), after: !!after && isWord(after, "tbl") };
+}
+
 export function applyDocxXmlOperation(state: DocxEditState, operation: DocxOperation): DocxEditState {
   const fields: Record<string, readonly string[]> = {
     "format-run": ["type", "runId", "style"], "format-paragraph": ["type", "paragraphId", "format"],
@@ -335,6 +344,10 @@ export function applyDocxXmlOperation(state: DocxEditState, operation: DocxOpera
       if (parent.children.filter((n) => isWord(n, "p") || isWord(n, "tbl")).length <= 1) {
         throw new DocxError("invalid-edit", "Keep at least one paragraph in a document or table cell.");
       }
+      if (parent === body) {
+        const { before, after } = adjacentTables(body, paragraph.start, paragraph.end);
+        if (before && after) throw new DocxError("invalid-edit", "Keep one paragraph between tables so Word opens them separately.");
+      }
       patch = { start: paragraph.start, end: paragraph.end, text: "" };
       break;
     }
@@ -349,7 +362,10 @@ export function applyDocxXmlOperation(state: DocxEditState, operation: DocxOpera
       const tableRows = Array.from({ length: rows }, (_, r) => element(root.namespace, "tr", {}, Array.from({ length: columns }, (_, c) => element(root.namespace, "tc", {},
         element(root.namespace, "tcPr", {}, element(root.namespace, "tcW", { w: cellWidth, type: "dxa" })) + element(root.namespace, "p", {}, textRun(root.namespace, operation.cells?.[r]?.[c] ?? "")))).join(""))).join("");
       const start = insertionOffset(state, root, operation.afterParagraphId);
-      patch = { start, end: start, text: element(root.namespace, "tbl", {}, element(root.namespace, "tblPr", {}, element(root.namespace, "tblW", { w: cellWidth * columns, type: "dxa" })) + grid + tableRows) };
+      const table = element(root.namespace, "tbl", {}, element(root.namespace, "tblPr", {}, element(root.namespace, "tblW", { w: cellWidth * columns, type: "dxa" })) + grid + tableRows);
+      const { before, after } = adjacentTables(body, start, start);
+      const separator = before || after ? element(root.namespace, "p", {}, textRun(root.namespace, "")) : "";
+      patch = { start, end: start, text: (before ? separator : "") + table + (after ? separator : "") };
       break;
     }
     case "delete-table": {

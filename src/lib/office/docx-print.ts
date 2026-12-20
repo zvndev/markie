@@ -46,7 +46,7 @@ export function canPrintDocx(document: RichDocument): boolean {
   // A preserved header or footer does not prevent editing, but the print
   // projection only contains the body. Never silently omit a separate story.
   if (!document.canEdit || document.revisions.length || document.diagnostics.some((item) =>
-    item.severity === "warning" || item.code === "unrendered-header-footer")) return false;
+    item.severity === "warning" || item.code === "unrendered-header-footer" || item.code === "protected-notes")) return false;
   // Native rich codecs currently expose only paragraphs and page geometry.
   // Do not mistake a forged cross-format image/table projection for support.
   if (document.format !== "docx" && (document.images.length || document.tables.length || document.hyperlinks.length || document.pageBreaks.length)) return false;

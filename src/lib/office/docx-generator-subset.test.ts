@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { applyDocxOperations, createDocx, exportDocx, openDocx, replaceDocxText } from "./docx";
+import { applyDocxOperations, createDocx, exportDocx, openDocx, replaceDocxRange, replaceDocxText } from "./docx";
+import { buildDocxPrintHTML, canPrintDocx } from "./docx-print";
 import { readZip, writeZip } from "./zip";
 
 const encoder = new TextEncoder();
@@ -29,6 +30,8 @@ async function fixture(bodyMarkup: string, options: FixtureOptions = {}): Promis
     rels.push(`<Relationship Id="rId7" Type="${R}/numbering" Target="numbering.xml"/>`);
   }
   if (options.notes) {
+    const types = entries.find((entry) => entry.name === "[Content_Types].xml")!;
+    types.data = encoder.encode(decoder.decode(types.data).replace("</Types>", '<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>'));
     entries.push({ name: "word/footnotes.xml", data: encoder.encode(options.notes === "real" ? REAL_FOOTNOTES : SEPARATOR_FOOTNOTES) });
     entries.push({ name: "word/endnotes.xml", data: encoder.encode(SEPARATOR_ENDNOTES) });
     rels.push(`<Relationship Id="rId8" Type="${R}/footnotes" Target="footnotes.xml"/>`);
@@ -69,6 +72,63 @@ describe("generator-shaped DOCX subset (bookmarks, note separators, VML rules, m
     const bytes = await fixture('<w:p><w:r><w:t>Hello</w:t></w:r></w:p>', { notes: "real" });
     const doc = await openDocx(bytes);
     expect(doc.canEdit).toBe(false);
+    expect(await exportDocx(doc)).toEqual(bytes);
+  });
+
+  it("locks the full note paragraph across typing, reversed ranges, formatting and batch edits", async () => {
+    const locked = '<w:p><w:r><w:t>Anchor</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>';
+    const bytes = await fixture('<w:p><w:r><w:t>Before</w:t></w:r></w:p>' + locked + '<w:p><w:r><w:t>After</w:t></w:r></w:p>', { notes: "real" });
+    const doc = await openDocx(bytes);
+    expect(doc.canEdit).toBe(true);
+    const [before, note, after] = doc.paragraphs;
+    expect(note.runs.every((r) => !r.canEdit)).toBe(true);
+    expect(canPrintDocx(doc)).toBe(false);
+    expect(() => buildDocxPrintHTML(doc)).toThrow();
+    const edit = { runId: before.runs[0].id, text: "Longer prefix" };
+    expect(() => replaceDocxText(doc, [edit, { runId: note.runs[0].id, text: "Lost" }])).toThrow();
+    for (const [a, b] of [[after, before], [note, note], [before, note], [note, after]]) {
+      expect(() => replaceDocxRange(doc, { anchor: { paragraphId: a.id, offset: a.text.length }, focus: { paragraphId: b.id, offset: 0 } }, "\n")).toThrow();
+    }
+    expect(() => applyDocxOperations(doc, [{ type: "format-run", runId: note.runs[0].id, style: { bold: true } }])).toThrow();
+    expect(() => applyDocxOperations(doc, [{ type: "replace-paragraph", paragraphId: before.id, text: "Changed" }, { type: "delete-paragraph", paragraphId: note.id }])).toThrow();
+    const changed = replaceDocxText(doc, [edit, { runId: after.runs[0].id, text: "Suffix" }]);
+    const output = await exportDocx(changed);
+    expect(await partText(output, "word/document.xml")).toContain(locked);
+    for (const part of await readZip(bytes)) if (part.name !== "word/document.xml") {
+      expect((await readZip(output)).find((p) => p.name === part.name)?.data).toEqual(part.data);
+    }
+    const reopened = await openDocx(output);
+    expect(reopened.text).toBe("Longer prefix\nAnchor\nSuffix");
+    expect(reopened.paragraphs[1].runs.every((r) => !r.canEdit)).toBe(true);
+    expect(await exportDocx(doc)).toEqual(bytes);
+  });
+
+  it.each(["2", "1"])("refuses unresolved or duplicate note references (%s)", async (id) => {
+    const bytes = await fixture('<w:p><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:footnoteReference w:id="' + id + '"/></w:r></w:p>', { notes: "real" });
+    expect((await openDocx(bytes)).canEdit).toBe(false);
+  });
+
+  it.each([
+    ["numeric separator alias", REAL_FOOTNOTES.replace("</w:footnotes>", '<w:footnote w:type="separator" w:id="01"><w:p/></w:footnote></w:footnotes>')],
+    ["mixed Word namespaces", REAL_FOOTNOTES.replace("<w:p>", '<w:p xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main">')],
+    ["orphan comment end", REAL_FOOTNOTES.replace("<w:p>", '<w:p><w:commentRangeEnd w:id="3"/>')],
+  ])("keeps a note with %s read-only", async (_, xml) => {
+    const entries = await readZip(await fixture('<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>', { notes: "real" }));
+    entries.find((part) => part.name === "word/footnotes.xml")!.data = encoder.encode(xml);
+    const bytes = writeZip(entries);
+    const doc = await openDocx(bytes);
+    expect(doc.canEdit).toBe(false);
+    expect(doc.diagnostics.some((item) => item.code === "unsupported-note")).toBe(true);
+    expect(await exportDocx(doc)).toEqual(bytes);
+  });
+
+  it("cannot drop a section's note settings by deleting a table", async () => {
+    const cell = "<w:p><w:pPr><w:sectPr><w:footnotePr><w:numRestart w:val=\"eachSect\"/></w:footnotePr></w:sectPr></w:pPr></w:p>";
+    const bytes = await fixture('<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+      + `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:tr><w:tc>${cell}</w:tc></w:tr></w:tbl>`, { notes: "real" });
+    const doc = await openDocx(bytes);
+    expect(doc.canEdit).toBe(false);
+    expect(() => applyDocxOperations(doc, [{ type: "delete-table", tableId: doc.tables[0].id }])).toThrow();
     expect(await exportDocx(doc)).toEqual(bytes);
   });
 

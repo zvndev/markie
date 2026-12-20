@@ -182,6 +182,7 @@ export function WordDocumentEditor<T extends RichDocument>({ document, readOnly 
     catch (failure) { rejectChange(failure); }
   };
   const blocked = readOnly || !document.canEdit;
+  const noteWarning = document.diagnostics.find((item) => item.code === "protected-notes");
   const selectMatch = (match: WordTextMatch) => {
     logicalSelection.current = { anchor: { paragraphId: match.paragraphId, offset: match.start }, focus: { paragraphId: match.paragraphId, offset: match.end } };
     setSelectionSupported(true);
@@ -375,7 +376,8 @@ export function WordDocumentEditor<T extends RichDocument>({ document, readOnly 
     if (!paragraph) return null;
     const images = document.images.filter((image) => image.paragraphId === id);
     const shown = originalView && paragraph.originalRuns ? { ...paragraph, text: paragraph.originalText ?? paragraph.text, runs: paragraph.originalRuns } : paragraph;
-    const field = <WordParagraph key={id} paragraph={shown} index={document.paragraphs.indexOf(paragraph)} selected={selected === id} readOnly={blocked || originalView || !!tool || paletteOpen || (!tracking && paragraph.revisionIds.length > 0)} trackText={tracking} reconcileToken={reconcileToken} pageBackground={pageBackground} fontStack={fontStack}
+    const locked = !!noteWarning && paragraph.runs.length > 0 && paragraph.runs.every((run) => !run.canEdit) && !paragraph.revisionIds.length;
+    const field = <WordParagraph key={id} paragraph={shown} index={document.paragraphs.indexOf(paragraph)} selected={selected === id} readOnly={locked || blocked || originalView || !!tool || paletteOpen || (!tracking && paragraph.revisionIds.length > 0)} trackText={tracking} reconcileToken={reconcileToken} pageBackground={pageBackground} fontStack={fontStack}
       onSelect={(paragraphId, selectedRun) => { if (paragraphId !== selected) { textSelection.current = null; setSelectionSupported(true); } setSelected(paragraphId); setRunId(selectedRun); }}
       onReplace={(paragraphId, text) => apply([tracking ? { type: "track-paragraph-text", paragraphId, text, author: reviewAuthor.trim() } : { type: "replace-paragraph", paragraphId, text }])}
       onRuns={(edits) => {
@@ -578,6 +580,7 @@ export function WordDocumentEditor<T extends RichDocument>({ document, readOnly 
     {originalView ? <div className="docs-tracking-banner" role="status">Original text view. Switch to Final text to edit.</div> : null}
     {!tracking && document.revisions.length > 0 ? <div className="docs-tracking-banner">Paragraphs with pending revisions are read-only until you accept/reject them or enable same-author paragraph tracking.</div> : null}
     {!document.canEdit ? <div className="docs-warning" role="status">Read-only to protect unsupported {isDocx ? "Word" : document.format.toUpperCase()} features. You can export the unchanged original.</div> : null}
+    {document.canEdit && noteWarning ? <div className="docs-warning" role="status">{noteWarning.message}</div> : null}
     {error ? <div className="docs-error" role="alert">{error}</div> : null}
     <div className="docs-word-body">{outline ? <nav className="docs-word-outline" aria-label="Document outline"><strong>Outline</strong>{document.paragraphs.filter((item) => item.styleId && /^(?:heading|title)/i.test(item.styleId)).map((item) => <button type="button" key={item.id} onClick={() => { setSelected(item.id); [...(host.current?.querySelectorAll<HTMLElement>("[data-paragraph-id]") ?? [])].find((node) => node.dataset.paragraphId === item.id)?.focus(); }}>{item.text || "Empty heading"}</button>)}</nav> : null}<div className="docs-word-scroll"><div className={pageView ? "docs-word-paper" : "docs-word-continuous"} style={{
       width: pageView ? `${document.pageLayout.widthPoints * 96 / 72}px` : "100%", minHeight: pageView ? `${document.pageLayout.heightPoints * 96 / 72}px` : "100%",

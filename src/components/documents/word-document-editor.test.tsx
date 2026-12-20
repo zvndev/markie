@@ -31,6 +31,31 @@ function select(start: number, end: number, paragraphNumber = 1) {
   return paragraph;
 }
 describe("Word renderer inside Markie", () => {
+  it("locks endnote paragraphs across keyboard joins, typing, splits and undo", async () => {
+    const parts = await readZip(await exportDocx(await createDocx("Left\nAnchor\nRight")));
+    const encode = (text: string) => new TextEncoder().encode(text);
+    const body = parts.find((p) => p.name === "word/document.xml")!;
+    body.data = encode(new TextDecoder().decode(body.data).replace("Anchor</w:t></w:r>", 'Anchor</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r>'));
+    const types = parts.find((p) => p.name === "[Content_Types].xml")!;
+    types.data = encode(new TextDecoder().decode(types.data).replace("</Types>", '<Override PartName="/word/endnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"/></Types>'));
+    parts.push({ name: "word/_rels/document.xml.rels", data: encode('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/></Relationships>') });
+    parts.push({ name: "word/endnotes.xml", data: encode('<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:endnote></w:endnotes>') });
+    const initial = await openDocx(writeZip(parts)), view = editor(initial);
+    expect(screen.getByText(/Paragraphs with footnotes or endnotes are locked/)).toBeTruthy();
+    expect(select(0, 0, 2).getAttribute("aria-readonly")).toBe("true");
+    fireEvent.keyDown(select(4, 4), { key: "Delete" });
+    fireEvent.keyDown(select(0, 0, 3), { key: "Backspace" });
+    fireEvent.keyDown(select(1, 1, 2), { key: "Enter" });
+    expect(view.state.document).toBe(initial);
+    expect(view.state.target!.enabledCommands).not.toContain("undo");
+    fireEvent(select(0, 0), new InputEvent("beforeinput", { inputType: "insertText", data: "A", bubbles: true, cancelable: true }));
+    expect(view.state.document.text).toBe("ALeft\nAnchor\nRight");
+    fireEvent.keyDown(select(2, 2), { key: "Enter" });
+    expect(view.state.document.text).toBe("AL\neft\nAnchor\nRight");
+    expect(select(0, 0, 3).getAttribute("aria-readonly")).toBe("true");
+    view.execute("undo"); view.execute("undo");
+    expect(view.state.document).toBe(initial);
+  });
   it.each([false, true])("retains logical formatting range after rejected native deletion (backward %s)", async (backward) => {
     const initial = await createDocx("abcd"), view = editor(initial), field = select(1, 3);
     field.focus();

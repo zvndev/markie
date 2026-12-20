@@ -49,7 +49,11 @@ impl Workspace {
     /// untitled buffer goes to the journal, the only copy there will be.
     pub(super) fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if matches!(self.doc.as_ref().map(|d| &d.kind), Some(DocKind::Office(_))) {
-            return self.office_can_leave(window, cx);
+            if !self.office_can_leave(window, cx) { return false; }
+            if self.is_untitled() {
+                self.refresh_pending_office();
+            }
+            return true;
         }
         if self.document_failure.is_some() { return true; }
         // An edit still inside its settle delay: make `dirty` exact first.

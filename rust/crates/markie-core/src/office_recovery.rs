@@ -14,6 +14,7 @@
 //! recovery revisions first and never the one just written.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -131,8 +132,33 @@ impl RecoveryStore {
 
     pub fn read(&self, file: &Path, revision: u64) -> Option<Vec<u8>> {
         let idx = self.index(file)?;
-        idx.revisions.iter().any(|r| r.revision == revision).then_some(())?;
-        fs::read(self.dir(file).join(format!("{revision}.bin"))).ok()
+        let record = idx.revisions.iter().find(|r| r.revision == revision)?;
+        let bytes = Self::read_snapshot(&self.dir(file).join(format!("{revision}.bin")))?;
+        (sha256_hex(&bytes) == record.sha256).then_some(bytes)
+    }
+
+    fn read_snapshot(path: &Path) -> Option<Vec<u8>> {
+        let file = fs::File::open(path).ok()?;
+        if file.metadata().ok()?.len() > MAX_DOCUMENT_BYTES as u64 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_DOCUMENT_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= MAX_DOCUMENT_BYTES).then_some(bytes)
+    }
+
+    // A missing or rolled-back index can point at an occupied slot. Only
+    // retry an interrupted index commit when the bytes already there match.
+    fn next_revision(dir: &Path, idx: &RecoveryIndex, bytes: &[u8]) -> Result<u64, RecoveryError> {
+        let damaged = || RecoveryError::Io("The recovery history is inconsistent. Save a copy before leaving.".into());
+        let next = idx.revision.checked_add(1).ok_or_else(damaged)?;
+        let slot = dir.join(format!("{next}.bin"));
+        if idx.revisions.iter().any(|r| r.revision >= next)
+            || (slot.try_exists()? && Self::read_snapshot(&slot).as_deref() != Some(bytes))
+        {
+            return Err(damaged());
+        }
+        Ok(next)
     }
 
     /// Keep `bytes` as a new revision. Identical bytes to the newest revision
@@ -158,7 +184,7 @@ impl RecoveryStore {
             && last.sha256 == hash
         {
             let bin = dir.join(format!("{}.bin", last.revision));
-            if fs::read(&bin).as_deref().ok() != Some(bytes) {
+            if Self::read_snapshot(&bin).as_deref() != Some(bytes) {
                 crate::save::atomic_write(&bin, bytes)?;
             }
             return Ok(last.clone());
@@ -169,7 +195,7 @@ impl RecoveryStore {
             idx.created_at = now;
         }
         idx.updated_at = now;
-        idx.revision += 1;
+        idx.revision = Self::next_revision(&dir, &idx, bytes)?;
         idx.format = format.into();
         let rev = Revision { revision: idx.revision, saved_at: now, size: bytes.len() as u64, sha256: hash };
         fs::create_dir_all(&dir)?;
@@ -216,10 +242,10 @@ impl RecoveryStore {
         {
             // Same bytes as the newest: give it a fresh number so the list
             // shows the restore, like Electron's planPut.
-            let mut last = idx.revisions.pop().unwrap();
             let dir = self.dir(file);
             let now = (self.now)().max(idx.updated_at);
-            idx.revision += 1;
+            idx.revision = Self::next_revision(&dir, &idx, bytes)?;
+            let mut last = idx.revisions.pop().unwrap();
             idx.updated_at = now;
             let old = dir.join(format!("{}.bin", last.revision));
             last.revision = idx.revision;
@@ -383,6 +409,37 @@ mod tests {
         fs::remove_file(s.dir(path).join(format!("{}.bin", rev.revision))).unwrap();
         let kept = s.put(path, "docx", b"draft").unwrap();
         assert_eq!(s.read(path, kept.revision).as_deref(), Some(&b"draft"[..]));
+    }
+
+    #[test]
+    fn missing_or_regressed_index_never_replaces_a_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = store(dir.path());
+        let path = Path::new("draft.rtf");
+        s.put(path, "rtf", b"keep").unwrap();
+        let mut idx = s.index(path).unwrap();
+        fs::remove_file(s.dir(path).join("index.json")).unwrap();
+        assert!(s.put(path, "rtf", b"new").is_err());
+        idx.revision = 0;
+        s.write_index(path, &idx).unwrap();
+        assert!(s.put(path, "rtf", b"new").is_err());
+        assert_eq!(fs::read(s.dir(path).join("1.bin")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn corrupted_or_oversized_bytes_cannot_be_promoted_to_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = store(dir.path());
+        let path = Path::new("draft.docx");
+        s.put(path, "docx", b"first").unwrap();
+        s.put(path, "docx", b"latest").unwrap();
+        let bin = s.dir(path).join("1.bin");
+        fs::write(&bin, b"wrong").unwrap();
+        assert!(s.restore(path, 1).is_err());
+        fs::File::create(&bin).unwrap().set_len(MAX_DOCUMENT_BYTES as u64 + 1).unwrap();
+        assert!(s.read(path, 1).is_none());
+        assert_eq!(s.list(path)[0].revision, 2);
+        assert_eq!(s.read(path, 2).unwrap(), b"latest");
     }
 
     #[test]

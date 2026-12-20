@@ -416,13 +416,14 @@ describe("Word renderer inside Markie", () => {
       const [dark, red] = [...body.querySelectorAll<HTMLElement>("[data-run-id]")];
       // #222222 from docDefaults is invisible on the dark page; the theme text color stands in.
       expect(dark.style.color).toBe("var(--foreground)");
-      expect(red).toHaveStyle({ color: "#cc0000" });
-      expect(screen.getByRole("textbox", { name: "Paragraph 1" }).querySelector("[data-run-id]")).toHaveStyle({ color: "#336699" });
+      expect(red).toHaveStyle({ color: "#f50000" });
+      expect(screen.getByRole("textbox", { name: "Paragraph 1" }).querySelector("[data-run-id]")).toHaveStyle({ color: "#407fbf" });
       expect(await exportDocx(view.state.document)).toEqual(imported.bytes);
       // Switching theme recolors the same spans in place.
       act(() => applyTheme(MARKIE_LIGHT.tokens));
       expect(body.querySelector("[data-run-id]")).toBe(dark);
       expect(dark).toHaveStyle({ color: "#222222" });
+      expect(red).toHaveStyle({ color: "#cc0000" });
       act(() => applyTheme(MARKIE_DARK.tokens));
       expect(dark.style.color).toBe("var(--foreground)");
       // Typing into an adapted run is accepted, and the authored color is what gets written.

@@ -60,7 +60,7 @@ export async function openIndexedDbLibraryStorage(options: IndexedDbLibraryOptio
   db.onclose = () => { closed = true; };
   return {
     persistence: "indexeddb",
-    execute<T>(mode: "readonly" | "readwrite", limits: LibraryLimits, operation: (snapshot: LibrarySnapshot) => LibraryChange<T>): Promise<T> {
+    execute<T>(mode: "readonly" | "readwrite", limits: LibraryLimits, operation: (snapshot: LibrarySnapshot) => LibraryChange<T>, readId?: string): Promise<T> {
       if (closed) return Promise.reject(new LibraryFailure("closed", "Document storage was closed or upgraded by another tab. Reopen the library."));
       return new Promise<T>((resolve, reject) => {
         let tx: IDBTransaction;
@@ -71,9 +71,14 @@ export async function openIndexedDbLibraryStorage(options: IndexedDbLibraryOptio
         const abort = (error: unknown) => { failure = error; try { tx.abort(); } catch { reject(error); } };
         try {
           const documents = tx.objectStore(DOCUMENTS), recovery = tx.objectStore(RECOVERY);
-          // Bounded row counts: one extra row detects oversize/corrupt stores without an unbounded getAll.
-          const documentRequest = documents.getAll(undefined, limits.maxRecords + 1);
-          const recoveryRequest = recovery.getAll(undefined, limits.maxRecoveryRecords + 1);
+          // Writes always validate the whole library for quota, eviction and revision checks.
+          const id = mode === "readonly" ? readId : undefined;
+          // Use the next string after id, not a numeric revision bound: invalid revision
+          // keys (negative, string, array, etc.) must also reach the integrity checks.
+          const range = id === undefined ? undefined : IDBKeyRange.bound([id], [id + "\0"], false, true);
+          const documentRequest = documents.getAll(id, id === undefined ? limits.maxRecords + 1 : 1);
+          const historyLimit = id === undefined ? limits.maxRecoveryRecords : Math.min(limits.maxRecoveryPerDocument, limits.maxRecoveryRecords);
+          const recoveryRequest = recovery.getAll(range, historyLimit + 1);
           let docs: unknown[] | undefined, revisions: unknown[] | undefined;
           const apply = () => {
             if (!docs || !revisions) return;

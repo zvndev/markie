@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createIndexedDbDocumentLibrary, type LibraryResult } from "./index";
 
 // Scripted events test adapter commit boundaries, not an imitation IndexedDB engine.
@@ -16,6 +16,7 @@ function scriptedFactory() {
   const transactions: ReturnType<typeof transaction>[] = [];
   function transaction() {
     const reads: RequestEvents[] = [], writes: { store: string; method: string; value: unknown }[] = [];
+    const requests: { store: string; query: unknown; count: number }[] = [];
     const tx = {
       oncomplete: null as ((event: Event) => void) | null,
       onabort: null as ((event: Event) => void) | null,
@@ -24,14 +25,17 @@ function scriptedFactory() {
       objectStore(name: string) {
         return {
           keyPath: name === "documents" ? "id" : ["documentId", "revision"],
-          getAll() { const r = request([]); reads.push(r); return r; },
+          getAll(query: unknown, count: number) {
+            requests.push({ store: name, query, count });
+            const r = request([]); reads.push(r); return r;
+          },
           put(value: unknown) { writes.push({ store: name, method: "put", value }); return request(); },
           delete(value: unknown) { writes.push({ store: name, method: "delete", value }); return request(); },
         };
       },
       abort() { tx.aborted = true; tx.onabort?.(new Event("abort")); },
     };
-    return { tx, reads, writes, deliver(documents: unknown[] = [], recovery: unknown[] = []) {
+    return { tx, reads, writes, requests, deliver(documents: unknown[] = [], recovery: unknown[] = []) {
       reads[0].result = documents; reads[0].onsuccess?.(new Event("success"));
       reads[1].result = recovery; reads[1].onsuccess?.(new Event("success"));
     }, complete() { tx.oncomplete?.(new Event("complete")); }, fail(name: string) { tx.error = new DOMException("scripted failure", name); tx.abort(); } };
@@ -51,6 +55,49 @@ function value<T>(result: LibraryResult<T>): T { expect(result.ok).toBe(true); i
 const input = { id: "one", name: "note.txt", format: "text" as const, bytes: new Uint8Array([1, 2, 3]) };
 
 describe("IndexedDB adapter explicit failure and transaction semantics", () => {
+  beforeEach(() => {
+    vi.stubGlobal("IDBKeyRange", { bound: (lower: unknown, upper: unknown, lowerOpen: boolean, upperOpen: boolean) => ({ lower, upper, lowerOpen, upperOpen }) });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("reads only the selected document and its entire revision prefix, with a fresh transaction each time", async () => {
+    const memory = (await import("./index")).createMemoryDocumentLibrary({ now: () => 10 });
+    const existing = value(await memory.put(input, null));
+    const history = value(await memory.listRecovery(input.id));
+    const script = scriptedFactory(), opening = createIndexedDbDocumentLibrary({ indexedDB: script.factory });
+    script.succeedOpen(); const repo = value(await opening);
+    const requests = [
+      { store: "documents", query: "one", count: 1 },
+      { store: "recovery", query: { lower: ["one"], upper: ["one\0"], lowerOpen: false, upperOpen: true }, count: 6 },
+    ];
+    const reading = repo.get(input.id), first = script.transactions.at(-1)!;
+    expect(first.requests).toEqual(requests);
+    first.deliver([existing], history); first.complete();
+    expect(value(await reading)).toEqual(existing);
+    const newer = value(await memory.put({ ...input, name: "new.txt" }, 1));
+    const revisions = value(await memory.listRecovery(input.id));
+    const recovering = repo.listRecovery(input.id), second = script.transactions.at(-1)!;
+    expect(second.requests).toEqual(requests);
+    second.deliver([newer], revisions); second.complete();
+    expect(value(await recovering)).toEqual(revisions);
+    const latest = repo.get(input.id), third = script.transactions.at(-1)!;
+    third.deliver([newer], revisions); third.complete();
+    expect(value(await latest)).toEqual(newer);
+    const bad = repo.get(input.id);
+    script.transactions.at(-1)!.deliver([existing], [{ ...history[0], revision: "invalid" }]);
+    expect(await bad).toMatchObject({ ok: false, error: { code: "corrupt-storage" } });
+    const orphan = repo.listRecovery(input.id);
+    script.transactions.at(-1)!.deliver([], history);
+    expect(await orphan).toMatchObject({ ok: false, error: { code: "corrupt-storage" } });
+    const overflow = repo.listRecovery(input.id);
+    const six = Array.from({ length: 6 }, (_, i) => ({ ...history[0], revision: i + 1, record: { ...existing, revision: i + 1 } }));
+    script.transactions.at(-1)!.deliver([six[5].record], six);
+    expect(await overflow).toMatchObject({ ok: false, error: { code: "limit-exceeded" } });
+    const listing = repo.list(), full = script.transactions.at(-1)!;
+    expect(full.requests.map(({ query, count }) => [query, count])).toEqual([[undefined, 1001], [undefined, 5001]]);
+    full.deliver([existing], [{ ...history[0], record: { ...existing, bytes: "not bytes" } }]);
+    expect(await listing).toMatchObject({ ok: false, error: { code: "corrupt-storage" } });
+  });
   it("validates Darkmown source and recovery in the existing schema without treating them as Markdown", async () => {
     const memory = (await import("./index")).createMemoryDocumentLibrary({ now: () => 10 });
     const bytes = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(":state count = 0\r\n")]);

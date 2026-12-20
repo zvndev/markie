@@ -11,6 +11,7 @@ export interface LibraryChange<T> {
 /** Callback is synchronous, so IndexedDB cannot auto-commit between CAS and writes. */
 export interface LibraryStorageAdapter {
   readonly persistence: "indexeddb" | "memory";
-  execute<T>(mode: "readonly" | "readwrite", limits: LibraryLimits, operation: (snapshot: LibrarySnapshot) => LibraryChange<T>): Promise<T>;
+  /** A readonly operation may request just one document and its complete history. */
+  execute<T>(mode: "readonly" | "readwrite", limits: LibraryLimits, operation: (snapshot: LibrarySnapshot) => LibraryChange<T>, readId?: string): Promise<T>;
   close(): void;
 }

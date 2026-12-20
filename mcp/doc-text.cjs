@@ -372,9 +372,11 @@ async function searchDocuments(rows, query, {
     .filter((row) => row && typeof row.path === "string" && (!allowed || allowed.has(row.format)))
     .sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
   if (!needles.length) {
-    return { results: pool.slice(0, limit).map((row) => ({ path: row.path, name: row.name, dir: row.dir, format: row.format, mtimeMs: row.mtimeMs, nameHit: false })), scanned: 0, total: pool.length, partial: false };
+    return { results: pool.slice(0, limit).map((row) => ({ path: row.path, name: row.name, dir: row.dir, format: row.format, mtimeMs: row.mtimeMs, nameHit: false })), scanned: 0, total: pool.length, partial: pool.length > limit };
   }
   const startedAt = now();
+  const exact = String(query).trim().toLowerCase();
+  const rank = (a, b) => b.score - a.score || (b.mtimeMs || 0) - (a.mtimeMs || 0);
   const results = [];
   let scanned = 0;
   let partial = false;
@@ -391,6 +393,7 @@ async function searchDocuments(rows, query, {
       else {
         body = await extractSearchText(row.path, row.format, { cache });
         scanned += 1;
+        if (mine !== null && mine !== generation) return { superseded: true, results: [], scanned, total: pool.length, partial: true };
         if (body) {
           const lower = body.toLowerCase();
           bodyHit = needles.every((needle) => lower.includes(needle) || name.includes(needle));
@@ -408,11 +411,17 @@ async function searchDocuments(rows, query, {
       nameHit,
       excerpt: match?.text,
       marks: match?.marks,
-      score: (nameHit ? 4 : 0) + (bodyHit ? 2 : 0) + (pathHit ? 1 : 0),
+      score: (nameHit && (name === exact || name.replace(/\.[^.]+$/, "") === exact) ? 8 : 0)
+        + (nameHit ? 4 : 0) + (bodyHit ? 2 : 0) + (pathHit ? 1 : 0),
     });
-    if (results.length >= limit * 3) { partial = true; break; }
+    // Bound body work and retained excerpts, but keep checking every filename.
+    if (results.length >= limit * 3) {
+      partial = true;
+      results.sort(rank).length = limit;
+    }
   }
-  results.sort((a, b) => b.score - a.score || (b.mtimeMs || 0) - (a.mtimeMs || 0));
+  results.sort(rank);
+  partial ||= results.length > limit;
   return { results: results.slice(0, limit).map(({ score, ...rest }) => { void score; return rest; }), scanned, total: pool.length, partial };
 }
 

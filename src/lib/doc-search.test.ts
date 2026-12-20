@@ -8,6 +8,14 @@ import {
 } from "./doc-search";
 
 describe("finding text in a document", () => {
+  it("keeps original UTF-16 offsets across Unicode case folds and boundaries", () => {
+    const text = "İ cat! 😺CAT 𐐀cat cat\u0301 猫cat";
+    const matches = findMatches(text, "cat", { wholeWord: true });
+    expect(matches).toEqual([{ from: 2, to: 5 }, { from: 9, to: 12 }]);
+    expect(applyReplacements(text, matches, "DOG")).toBe("İ DOG! 😺DOG 𐐀cat cat\u0301 猫cat");
+    expect(findMatches("😺𐐀", "𐐨")).toEqual([{ from: 2, to: 4 }]);
+  });
+
   it("finds every occurrence, left to right", () => {
     expect(findMatches("one two one", "one")).toEqual([
       { from: 0, to: 3 },

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getElectronAPI, type DocumentSearchHit, type DocumentSearchResponse } from "@/lib/electron";
 import { compactDir, inferHomePath } from "@/lib/path-display";
+import { findMatches } from "@/lib/doc-search";
 import { updatedAgo, updatedOn } from "@/lib/relative-time";
 import { DocumentFormatMark } from "./document-format-mark";
 import "./global-search.css";
@@ -34,23 +35,16 @@ function rememberedTypes(): string[] {
 }
 
 function terms(query: string): string[] {
-  return query.toLowerCase().split(/\s+/).filter(Boolean);
+  return query.split(/\s+/).filter(Boolean);
 }
 
 // Wrap every occurrence of every term. Overlaps merge, so "plan planning"
 // never produces nested marks.
 export function highlight(text: string, needles: string[]): ReactNode {
   if (!needles.length) return text;
-  const lower = text.toLowerCase();
   const ranges: Array<[number, number]> = [];
   for (const needle of needles) {
-    let from = 0;
-    for (;;) {
-      const at = lower.indexOf(needle, from);
-      if (at < 0) break;
-      ranges.push([at, at + needle.length]);
-      from = at + needle.length;
-    }
+    for (const { from, to } of findMatches(text, needle)) ranges.push([from, to]);
   }
   return marked(text, ranges);
 }
@@ -216,7 +210,7 @@ export function GlobalSearch({ onOpenPath, onClose, initialQuery = "" }: {
           )}
           {available && state.status === "done" && results.length === 0 && (
             <div className="px-5 py-10 text-center">
-              <p className="text-[13.5px] text-foreground">{searching ? "Nothing matches" : "No documents found yet"}</p>
+              <p className="text-[13.5px] text-foreground">{!searching ? "No documents found yet" : state.response.partial ? "No matches in the files checked" : "Nothing matches"}</p>
               <p className="mt-1 text-[12px] text-muted">
                 {searching
                   ? types.length ? "Try another word, or include more document types." : "Try another word or a shorter phrase."
@@ -259,7 +253,7 @@ export function GlobalSearch({ onOpenPath, onClose, initialQuery = "" }: {
               {searching
                 ? `${results.length} ${results.length === 1 ? "match" : "matches"} · read ${state.response.scanned.toLocaleString()} of ${state.response.total.toLocaleString()} documents`
                 : `${state.response.total.toLocaleString()} documents indexed`}
-              {state.response.partial && searching ? " · newest first, keep typing to narrow" : ""}
+              {state.response.partial && searching ? " · Partial results. Narrow your search." : ""}
             </span>
             <span className="hidden gap-3 sm:flex">
               <span><kbd className="font-mono">↑↓</kbd> move</span>

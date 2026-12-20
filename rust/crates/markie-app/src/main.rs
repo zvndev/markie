@@ -342,9 +342,14 @@ fn main() {
             #[cfg(target_os = "ios")]
             ios_windows::init(cx);
             cx.on_action(|_: &Quit, cx| {
-                instance::release(&markie_core::paths::data_dir());
-                reports::mark_clean_exit();
-                cx.quit()
+                // Return the dispatching window before asking it to flush.
+                cx.defer(|cx| {
+                    if workspace::ready_to_quit(cx) {
+                        instance::release(&markie_core::paths::data_dir());
+                        reports::mark_clean_exit();
+                        cx.quit();
+                    }
+                });
             });
             // Every other way to a clean quit (the Dock, logging out).
             cx.on_app_quit(|_| {

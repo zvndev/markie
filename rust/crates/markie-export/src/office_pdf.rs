@@ -1,13 +1,15 @@
 //! Word, RTF and ODT documents to PDF and print: `src/lib/office/docx-print.ts`
 //! moved onto the Typst path (OFFICE.md said printing would land here).
 //!
-//! The gate is the TypeScript's `canPrintDocx`, rule for rule. The page is
+//! The gate also rejects display-only Word content absent from this template. The page is
 //! the document's own size and margins, white paper, Georgia 12pt as the
 //! default face, each paragraph's alignment, spacing and line multiple
 //! (1.4 when unset), list markers, tables with 0.5pt grey rules, pictures at
 //! their own size, and page breaks where the runs hold them.
 
-use markie_office::model::{ImageType, ListKind, Paragraph, RichDocument, Run, RunStyle};
+use std::collections::HashMap;
+
+use markie_office::model::{ImageType, ListKind, Paragraph, RichDocument, Run, RunStyle, Table};
 use markie_office::rich_document::{OfficeDocument, rich_image_bytes};
 
 pub const UNSUPPORTED: &str = "This document contains content or page geometry outside the supported print view.";
@@ -43,32 +45,60 @@ fn valid_paragraph(p: &Paragraph) -> bool {
     {
         return false;
     }
-    p.runs.iter().map(|r| r.text.as_str()).collect::<String>() == p.text
-        && p.runs.iter().all(|r| {
-            if !valid_style(style(r)) {
+    let mut remaining = p.text.as_str();
+    for r in &p.runs {
+        let Some(rest) = remaining.strip_prefix(&r.text) else { return false };
+        remaining = rest;
+        if !valid_style(style(r)) || r.target.as_ref().is_some_and(|t| markie_office::docx::safe_docx_hyperlink_target(t).is_err()) {
+            return false;
+        }
+        let mut prev = 0;
+        for b in &r.page_breaks {
+            if b.offset < prev || !r.text.is_char_boundary(b.offset) {
                 return false;
             }
-            let mut prev = 0;
-            for b in &r.page_breaks {
-                if b.offset < prev || b.offset > r.text.len() {
-                    return false;
-                }
-                prev = b.offset;
-            }
-            r.target.as_ref().is_none_or(|t| markie_office::docx::safe_docx_hyperlink_target(t).is_ok())
-        })
+            prev = b.offset;
+        }
+    }
+    remaining.is_empty()
 }
 
-/// `canPrintDocx`: the cheap capability gate. A locked part (a text box, a
-/// footnote) has no place in the print template, so a file with one is not
-/// printed without it.
 pub fn can_print(doc: &RichDocument) -> bool {
+    print_refusal(doc).is_none()
+}
+
+/// Shared by document details, menus, shortcuts and the final projection.
+pub fn print_refusal(doc: &RichDocument) -> Option<&'static str> {
+    validate(doc).err()
+}
+
+struct PrintIndex<'a> {
+    paragraphs: HashMap<&'a str, &'a Paragraph>,
+    tables: HashMap<&'a str, &'a Table>,
+}
+
+fn validate(doc: &RichDocument) -> Result<PrintIndex<'_>, &'static str> {
     use markie_office::model::{Block, Format, Severity};
-    if !doc.can_edit || !doc.locked.is_empty() || !doc.revisions.is_empty() || doc.diagnostics.iter().any(|d| d.severity == Severity::Warning) {
-        return false;
+    if !doc.revisions.is_empty() {
+        return Err("Review pending revisions before printing.");
+    }
+    if doc.pages.stories.iter().any(|story| story.watermark.is_some()) {
+        return Err("The print view cannot show watermarks.");
+    }
+    if !doc.pages.stories.is_empty() {
+        return Err("The print view cannot show headers, footers or their page numbers.");
+    }
+    if !doc.locked.is_empty() || !doc.floats.is_empty() || !doc.notes.is_empty() {
+        return Err("The print view cannot show protected content, floating objects or notes.");
+    }
+    if doc.pages.sections.len() > 1 || doc.pages.sections.iter().any(|s| s.columns.count > 1 || s.borders.is_some()) || doc.pages.color.is_some() {
+        return Err("The print view cannot reproduce multiple sections, columns, page borders or page colors.");
+    }
+    if !doc.can_edit || doc.diagnostics.iter().any(|d| d.severity == Severity::Warning) {
+        return Err(UNSUPPORTED);
     }
     if doc.format != Format::Docx && (!doc.images.is_empty() || !doc.tables.is_empty() || !doc.hyperlinks.is_empty() || !doc.page_breaks.is_empty()) {
-        return false;
+        return Err(UNSUPPORTED);
     }
     let l = doc.page_layout;
     if ![l.width_points, l.height_points].iter().all(|v| bounded(*v, 72.0, 2000.0))
@@ -76,38 +106,60 @@ pub fn can_print(doc: &RichDocument) -> bool {
         || l.width_points - l.margin_left_points - l.margin_right_points < 36.0
         || l.height_points - l.margin_top_points - l.margin_bottom_points < 36.0
     {
-        return false;
+        return Err(UNSUPPORTED);
     }
-    if doc.paragraphs.len() > 20_000 || doc.images.len() > 100 || doc.text.len() > 4 * 1024 * 1024 || !doc.paragraphs.iter().all(valid_paragraph) {
-        return false;
+    if doc.paragraphs.len() > 20_000 || doc.images.len() > 100 || doc.text.len() > 4 * 1024 * 1024 {
+        return Err(UNSUPPORTED);
     }
-    let mut used = std::collections::HashSet::new();
+    let mut paragraphs = HashMap::with_capacity(doc.paragraphs.len());
+    for p in &doc.paragraphs {
+        for run in &p.runs {
+            let d = &run.display;
+            if d.hidden {
+                return Err("The print view cannot omit hidden text safely.");
+            }
+            if d.strike || d.double_strike {
+                return Err("The print view cannot show strikethrough.");
+            }
+            if d.vertical.is_some() || d.raise_points != 0.0 {
+                return Err("The print view cannot show superscript, subscript or shifted text.");
+            }
+            if d.note_mark.is_some() || d.caps || d.small_caps || d.background.is_some() {
+                return Err("The print view cannot reproduce note marks, capitalization or highlighting.");
+            }
+        }
+        if !valid_paragraph(p) || paragraphs.insert(p.id.as_str(), p).is_some() {
+            return Err(UNSUPPORTED);
+        }
+    }
+    let tables: HashMap<_, _> = doc.tables.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut used = std::collections::HashSet::with_capacity(doc.paragraphs.len());
     let mut used_tables = std::collections::HashSet::new();
     for block in &doc.blocks {
         match block {
             Block::Paragraph(id) => {
-                if doc.paragraph(id).is_none() || !used.insert(id.clone()) {
-                    return false;
+                if !paragraphs.contains_key(id.as_str()) || !used.insert(id.as_str()) {
+                    return Err(UNSUPPORTED);
                 }
             }
             Block::Table(id) => {
-                let Some(t) = doc.tables.iter().find(|t| &t.id == id) else { return false };
-                if !used_tables.insert(id.clone()) || t.rows.is_empty() || t.rows[0].cells.is_empty() {
-                    return false;
+                let Some(t) = tables.get(id.as_str()) else { return Err(UNSUPPORTED) };
+                if !used_tables.insert(id.as_str()) || t.rows.is_empty() || t.rows[0].cells.is_empty() {
+                    return Err(UNSUPPORTED);
                 }
                 let width = t.rows[0].cells.len();
                 for row in &t.rows {
                     if row.cells.len() != width {
-                        return false;
+                        return Err(UNSUPPORTED);
                     }
                     for cell in &row.cells {
                         if cell.paragraph_ids.is_empty() {
-                            return false;
+                            return Err(UNSUPPORTED);
                         }
                         for pid in &cell.paragraph_ids {
-                            let Some(p) = doc.paragraph(pid) else { return false };
-                            if !used.insert(pid.clone()) || p.runs.iter().any(|r| !r.page_breaks.is_empty()) {
-                                return false;
+                            let Some(p) = paragraphs.get(pid.as_str()) else { return Err(UNSUPPORTED) };
+                            if !used.insert(pid.as_str()) || p.runs.iter().any(|r| !r.page_breaks.is_empty()) {
+                                return Err(UNSUPPORTED);
                             }
                         }
                     }
@@ -116,24 +168,24 @@ pub fn can_print(doc: &RichDocument) -> bool {
         }
     }
     if used.len() != doc.paragraphs.len() || used_tables.len() != doc.tables.len() {
-        return false;
+        return Err(UNSUPPORTED);
     }
     let mut image_paragraphs = std::collections::HashSet::new();
     let (cw, ch) = (l.width_points - l.margin_left_points - l.margin_right_points, l.height_points - l.margin_top_points - l.margin_bottom_points);
     for image in &doc.images {
-        let Some(p) = doc.paragraph(&image.paragraph_id) else { return false };
+        let Some(p) = paragraphs.get(image.paragraph_id.as_str()) else { return Err(UNSUPPORTED) };
         if !p.text.is_empty()
             || p.runs.iter().any(|r| !r.page_breaks.is_empty())
             || p.list_kind.is_some()
-            || !image_paragraphs.insert(p.id.clone())
+            || !image_paragraphs.insert(p.id.as_str())
             || !matches!(image.content_type, ImageType::Png | ImageType::Jpeg)
             || !bounded(image.width_points, 1.0, cw)
             || !bounded(image.height_points, 1.0, ch)
         {
-            return false;
+            return Err(UNSUPPORTED);
         }
     }
-    true
+    Ok(PrintIndex { paragraphs, tables })
 }
 
 fn lit(s: &str) -> String {
@@ -303,9 +355,7 @@ fn paragraph_code(p: &Paragraph, image: Option<(&str, f64)>, width: f64) -> Stri
 /// The Typst source and pictures for a printable document.
 pub fn office_source(doc: &OfficeDocument) -> Result<(String, Vec<(String, Vec<u8>)>), String> {
     use markie_office::model::Block;
-    if !can_print(doc) {
-        return Err(UNSUPPORTED.into());
-    }
+    let index = validate(doc)?;
     let mut files = Vec::new();
     let mut images = std::collections::HashMap::new();
     for image in &doc.images {
@@ -322,9 +372,9 @@ pub fn office_source(doc: &OfficeDocument) -> Result<(String, Vec<(String, Vec<u
     let mut body = Vec::new();
     for block in &doc.blocks {
         match block {
-            Block::Paragraph(id) => body.push(render(doc.paragraph(id).unwrap(), width)),
+            Block::Paragraph(id) => body.push(render(index.paragraphs[id.as_str()], width)),
             Block::Table(id) => {
-                let t = doc.tables.iter().find(|t| &t.id == id).unwrap();
+                let t = index.tables[id.as_str()];
                 let cols = t.rows[0].cells.len();
                 // `table-layout: fixed` at 100%: equal columns, 6pt padding and
                 // half of each collapsed 0.5pt rule inside every cell.
@@ -334,7 +384,7 @@ pub fn office_source(doc: &OfficeDocument) -> Result<(String, Vec<(String, Vec<u
                     .iter()
                     .flat_map(|row| row.cells.iter())
                     .map(|c| {
-                        let paras: Vec<&Paragraph> = c.paragraph_ids.iter().map(|pid| doc.paragraph(pid).unwrap()).collect();
+                        let paras: Vec<&Paragraph> = c.paragraph_ids.iter().map(|pid| index.paragraphs[pid.as_str()]).collect();
                         // The cell's padding keeps its first and last margins inside.
                         let first = paras.first().map_or(0.0, |p| p.spacing_before_points.unwrap_or(0.0));
                         let last = paras.last().map_or(0.0, |p| p.spacing_after_points.unwrap_or(8.0));
@@ -394,6 +444,67 @@ mod tests {
     use super::*;
     use markie_office::model::Format;
     use markie_office::rich_document::create_rich_document;
+
+    #[test]
+    fn incomplete_output_is_refused_before_compilation() {
+        for (name, feature) in [
+            ("16-headers-footers", "header"),
+            ("41-headers-odd-even", "header"),
+            ("43-watermark-border-color", "watermark"),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../markie-office/tests/fixtures/word-fidelity").join(format!("{name}.docx"));
+            let doc = markie_office::rich_document::open_rich_document(Format::Docx, &std::fs::read(path).unwrap()).unwrap();
+            assert!(!can_print(&doc), "{name}");
+            assert!(office_source(&doc).unwrap_err().contains(feature), "{name}");
+        }
+    }
+
+    #[test]
+    fn unsupported_run_looks_are_independently_refused() {
+        use markie_office::model::{RunDisplay, VerticalAlign};
+        let doc = create_rich_document(Format::Docx, "Text").unwrap();
+        let mut rich = (*doc).clone();
+        for display in [
+            RunDisplay { hidden: true, ..Default::default() },
+            RunDisplay { strike: true, ..Default::default() },
+            RunDisplay { double_strike: true, ..Default::default() },
+            RunDisplay { vertical: Some(VerticalAlign::Superscript), ..Default::default() },
+            RunDisplay { vertical: Some(VerticalAlign::Subscript), ..Default::default() },
+        ] {
+            rich.paragraphs[0].runs[0].display = display;
+            assert!(!can_print(&rich));
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode eligibility benchmark"]
+    fn eligibility_timing() {
+        for n in [5000, 10000] {
+            let doc = create_rich_document(Format::Docx, &vec!["Sample paragraph."; n].join("\n")).unwrap();
+            assert_eq!(doc.paragraphs.len(), n);
+            assert!(can_print(&doc));
+            let mut times = Vec::new();
+            for _ in 0..41 {
+                let start = std::time::Instant::now();
+                assert!(can_print(std::hint::black_box(&doc)));
+                times.push(start.elapsed());
+            }
+            times.sort();
+            eprintln!("{n} paragraphs: median {:?}, p95 {:?}", times[20], times[38]);
+        }
+    }
+
+    #[test]
+    fn blank_document_and_utf8_break_boundaries() {
+        use markie_office::model::RunPageBreak;
+        assert!(can_print(&create_rich_document(Format::Docx, "").unwrap()));
+        let doc = create_rich_document(Format::Docx, "é").unwrap();
+        let mut rich = (*doc).clone();
+        rich.paragraphs[0].runs[0].page_breaks.push(RunPageBreak { id: "break".into(), offset: 1 });
+        assert!(!can_print(&rich));
+        rich.paragraphs[0].runs[0].page_breaks[0].offset = 2;
+        assert!(can_print(&rich));
+    }
 
     #[test]
     fn plain_documents_print() {

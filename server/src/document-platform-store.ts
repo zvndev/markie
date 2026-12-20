@@ -111,9 +111,23 @@ function decodeInput(value: unknown, limits: PlatformLimits, areasEnabled = fals
   return { name: v.name, format, bytes, sha256: v.sha256, baseVersion: v.baseVersion, areaId: v.areaId as string | undefined };
 }
 interface DocumentRow { id: string; owner_id: string; name: string; format: PlatformFormat; version: number; bytes: Uint8Array; sha256: string; created_at: number; updated_at: number }
+interface DocumentPage { documents: PlatformMetadata[]; nextCursor: string | null }
+function encodeCursor(updatedAt: number, id: string): string {
+  return Buffer.from(`${updatedAt}:${id}`).toString("base64url");
+}
+function decodeCursor(cursor: string): [number, string] {
+  if (cursor.length <= 512 && /^[A-Za-z0-9_-]+$/.test(cursor)) {
+    const [timestamp, id] = Buffer.from(cursor, "base64url").toString("utf8").split(":");
+    const time = Number(timestamp);
+    // Buffer decoding is permissive. Require the canonical spelling as well.
+    if (Number.isSafeInteger(time) && time >= 0 && opaqueId(id) && encodeCursor(time, id) === cursor) return [time, id];
+  }
+  platformFail("invalid-request", 400, "Invalid document list cursor.");
+}
 export interface DocumentPlatformStore {
   readonly limits: Readonly<PlatformLimits>;
   list(userId: string): PlatformMetadata[];
+  listPage(userId: string, limit: number, cursor?: string): DocumentPage;
   create(userId: string, input: unknown): PlatformSnapshot;
   get(userId: string, id: string): PlatformSnapshot;
   update(userId: string, id: string, input: unknown): PlatformSnapshot;
@@ -215,26 +229,34 @@ export function createSqliteDocumentPlatformStore(db: PlatformSqliteDatabase, op
     const total = db.prepare("SELECT COALESCE((SELECT SUM(length(bytes)) FROM dp_documents WHERE owner_id = ?),0) + COALESCE((SELECT SUM(length(h.bytes)) FROM dp_history h JOIN dp_documents d ON d.id = h.doc_id WHERE d.owner_id = ?),0) AS total").get(row.owner_id, row.owner_id) as { total: number };
     if (total.total > limits.maxStoredBytesPerOwner) platformFail("limit-exceeded", 413, "Account document storage limit reached. Remove unneeded cloud copies before retrying.");
   };
+  function listPage(userId: string, requested?: number, cursor?: string): DocumentPage {
+    const limit = requested ?? limits.maxListedDocuments;
+    if (requested !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) platformFail("invalid-request", 400, "limit must be an integer from 1 to 100.");
+    const [time, id] = cursor === undefined ? [null, null] : decodeCursor(cursor);
+    // Mirror getPlacement's ownership check without reading unrelated placements.
+    // Repair missing destinations only for returned rows, never the lookahead.
+    const joins = areas ? `
+      LEFT JOIN cloud_document_placements p ON p.user_uid = ? AND p.kind = 'snapshot' AND p.document_id = d.id
+      LEFT JOIN cloud_areas a ON a.id = p.area_id AND a.owner_uid = p.user_uid` : "";
+    const rows = db.prepare(`
+      SELECT d.id,d.name,d.format,d.version,d.sha256,d.created_at,d.updated_at,length(d.bytes) AS byte_length,
+        CASE WHEN d.owner_id = ? THEN 'owner' ELSE m.role END AS role, ${areas ? "a.id" : "NULL"} AS area_id
+      FROM dp_documents d
+      LEFT JOIN dp_members m ON m.doc_id = d.id AND m.user_id = ? AND ${MEMBER_ACCEPTED}
+      ${joins}
+      WHERE (d.owner_id = ? OR m.user_id = ?)
+        AND (? IS NULL OR d.updated_at < ? OR (d.updated_at = ? AND d.id > ?))
+      ORDER BY d.updated_at DESC,d.id ASC LIMIT ?
+    `).all(userId, userId, ...(areas ? [userId] : []), userId, userId, time, time, time, id, limit + 1) as (Omit<DocumentRow, "bytes"> & { byte_length: number; role: PlatformRole; area_id: string | null })[];
+    if (requested === undefined && rows.length > limit) platformFail("limit-exceeded", 413, "Too many accessible cloud documents to list.");
+    const nextCursor = rows.length > limit ? encodeCursor(rows[limit - 1].updated_at, rows[limit - 1].id) : null;
+    const documents = rows.slice(0, limit).map((row): PlatformMetadata => ({ schemaVersion: 2, id: row.id, name: row.name, format: row.format, version: row.version, sha256: row.sha256, createdAt: row.created_at, updatedAt: row.updated_at, byteLength: row.byte_length, role: row.role, ...(row.area_id ? { areaId: row.area_id } : placement(userId, row.id)) }));
+    return { documents, nextCursor };
+  }
   return {
     limits,
-    list(userId) {
-      // Mirror getPlacement's ownership check without reading unrelated placements.
-      // Missing or stale destinations are repaired only after the ACL and limit checks.
-      const joins = areas ? `
-        LEFT JOIN cloud_document_placements p ON p.user_uid = ? AND p.kind = 'snapshot' AND p.document_id = d.id
-        LEFT JOIN cloud_areas a ON a.id = p.area_id AND a.owner_uid = p.user_uid` : "";
-      const rows = db.prepare(`
-        SELECT d.id,d.name,d.format,d.version,d.sha256,d.created_at,d.updated_at,length(d.bytes) AS byte_length,
-          CASE WHEN d.owner_id = ? THEN 'owner' ELSE m.role END AS role, ${areas ? "a.id" : "NULL"} AS area_id
-        FROM dp_documents d
-        LEFT JOIN dp_members m ON m.doc_id = d.id AND m.user_id = ? AND ${MEMBER_ACCEPTED}
-        ${joins}
-        WHERE d.owner_id = ? OR m.user_id = ?
-        ORDER BY d.updated_at DESC,d.id ASC LIMIT ?
-      `).all(userId, userId, ...(areas ? [userId] : []), userId, userId, limits.maxListedDocuments + 1) as (Omit<DocumentRow, "bytes"> & { byte_length: number; role: PlatformRole; area_id: string | null })[];
-      if (rows.length > limits.maxListedDocuments) platformFail("limit-exceeded", 413, "Too many accessible cloud documents to list.");
-      return rows.map((row) => ({ schemaVersion: 2, id: row.id, name: row.name, format: row.format, version: row.version, sha256: row.sha256, createdAt: row.created_at, updatedAt: row.updated_at, byteLength: row.byte_length, role: row.role, ...(row.area_id ? { areaId: row.area_id } : placement(userId, row.id)) }));
-    },
+    list(userId) { return listPage(userId).documents; },
+    listPage,
     create(userId, input) {
       const decoded = decodeInput(input, limits, !!areas);
       if (decoded.baseVersion !== 0) platformFail("invalid-request", 400, "New cloud documents require baseVersion 0.");

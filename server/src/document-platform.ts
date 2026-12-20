@@ -81,7 +81,15 @@ export function createDocumentPlatform({ store, resolveUser, takeInvite }: Docum
       "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
     } });
   });
-  app.get("/documents", async (c) => c.json({ documents: store.list(await user(c.req.raw)) }));
+  app.get("/documents", async (c) => {
+    const userId = await user(c.req.raw);
+    const limits = c.req.queries("limit"), cursors = c.req.queries("cursor");
+    if (!limits && !cursors) return c.json({ documents: store.list(userId) });
+    if (limits?.length !== 1 || !/^[1-9]\d{0,2}$/.test(limits[0]) || (cursors && cursors.length !== 1)) {
+      platformFail("invalid-request", 400, "Supply one limit from 1 to 100 and at most one cursor.");
+    }
+    return c.json(store.listPage(userId, Number(limits[0]), cursors?.[0]));
+  });
   app.post("/documents", async (c) => {
     const userId = await user(c.req.raw), payload = await jsonBody(c.req.raw, wireLimit);
     return c.json({ document: store.create(userId, payload) }, 201);

@@ -268,7 +268,8 @@ docs.get("/share-contacts", async (c) => {
 
 // The mobile home screen: owned and shared markdown documents, newest first,
 // one page at a time. `before` is the updatedAt of the last item already
-// shown. Office documents (dp_documents) are not in this list yet.
+// shown. Pass its beforeId too to continue within a timestamp tie.
+// Office documents (dp_documents) are not in this list.
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 export const RECENT_DEFAULT_LIMIT = 50;
 export const RECENT_MAX_LIMIT = 100;
@@ -298,6 +299,10 @@ docs.get("/recent", async (c) => {
   if (before !== undefined && (!ISO_INSTANT.test(before) || Number.isNaN(Date.parse(before)))) {
     return c.json({ error: "bad request", message: "before must be an ISO 8601 UTC timestamp, such as an item's updatedAt." }, 400);
   }
+  const beforeId = c.req.query("beforeId");
+  if (beforeId !== undefined && (!before || !beforeId.trim() || beforeId.length > 512 || c.req.queries("beforeId")?.length !== 1 || c.req.queries("before")?.length !== 1)) {
+    return c.json({ error: "bad request", message: "Use beforeId with the last document's before timestamp." }, 400);
+  }
   // The same sweep the full listing does, for the same reason: a phone is
   // somewhere a person signs in, and invites waiting for their proven
   // address are theirs from then on.
@@ -314,20 +319,21 @@ docs.get("/recent", async (c) => {
          SELECT d.id, d.name, d.format, d.created_at, d.updated_at, d.origin_kind, d.origin_agent,
                 'owner' AS role, NULL AS shared_by
          FROM docs d
-         WHERE d.owner_id = ? AND d.deleted_at IS NULL AND (? IS NULL OR d.updated_at < ?)
+         WHERE d.owner_id = ? AND d.deleted_at IS NULL
          UNION ALL
          SELECT d.id, d.name, d.format, d.created_at, d.updated_at, d.origin_kind, d.origin_agent,
                 s.role AS role, COALESCE(NULLIF(inviter.name, ''), inviter.email) AS shared_by
          FROM shares s
          JOIN docs d ON d.id = s.doc_id
          LEFT JOIN user inviter ON inviter.id = s.invited_by
-         WHERE s.user_id = ? AND d.owner_id <> ? AND d.deleted_at IS NULL AND (? IS NULL OR d.updated_at < ?)
+         WHERE s.user_id = ? AND d.owner_id <> ? AND d.deleted_at IS NULL
            -- A share from someone the caller has not accepted is a request,
            -- not a document (share-people-store.ts).
            AND ${acceptedSenderSql("s.user_id", "d.owner_id")}
-       ) ORDER BY updated_at DESC, id ASC LIMIT ?`
+       ) WHERE ? IS NULL OR updated_at < ? OR (updated_at = ? AND id > ?)
+       ORDER BY updated_at DESC, id ASC LIMIT ?`
     )
-    .all(user.id, cursor, cursor, user.id, user.id, cursor, cursor, limit) as RecentRow[];
+    .all(user.id, user.id, user.id, cursor, cursor, cursor, beforeId ?? null, limit) as RecentRow[];
   return c.json({
     docs: rows.map((r) => ({
       id: r.id,

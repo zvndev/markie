@@ -82,7 +82,7 @@ test("shared placement requires ACL, is independent per user, never grants permi
   assert.throws(() => f.store.get("viewer", doc.id), /not found/);
 });
 
-test("placed snapshot lists and history have bounded query counts, including shared files", (t) => {
+test("placed snapshot lists and history have bounded query counts, including shared files", async (t) => {
   const f = fixture({ maxDocumentsPerOwner: 1000 }); t.after(() => f.db.close());
   const shared = f.store.create("owner", payload());
   for (let version = 1; version < 20; version++) f.store.update("owner", shared.id, payload("data", version));
@@ -111,8 +111,31 @@ test("placed snapshot lists and history have bounded query counts, including sha
   assert.equal(prepare.mock.callCount(), 3);
   prepare.mock.restore();
 
-  f.store.create("viewer", input);
+  const last = f.store.create("viewer", input);
   assert.throws(() => f.store.list("viewer"), { status: 413, code: "limit-exceeded" });
+  const path = "/api/document-platform/documents";
+  assert.equal((await f.request(path, "viewer")).status, 413);
+  const expected = [...rows.map((row) => row.id), last.id].sort();
+  f.store.create("stranger", input);
+  f.db.exec("UPDATE dp_documents SET updated_at=1000000");
+  const seen: string[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < 11; page++) {
+    const response = await f.request(path + "?limit=100" + (cursor ? "&cursor=" + cursor : ""), "viewer");
+    assert.equal(response.status, 200);
+    const { documents, nextCursor } = await response.json();
+    assert.equal(documents.length, page === 10 ? 1 : 100);
+    for (const row of documents) {
+      assert.equal(row.data, undefined);
+      assert.equal(row.areaId, row.id === shared.id ? destination.id : personal.id);
+      assert.equal(row.role, row.id === shared.id ? "editor" : "owner");
+      seen.push(row.id);
+    }
+    if (page === 10) assert.equal(nextCursor, null);
+    else assert.match(nextCursor, /^[A-Za-z0-9_-]{1,512}$/);
+    cursor = nextCursor;
+  }
+  assert.deepEqual(seen, expected);
   f.store.removeMember("owner", shared.id, "viewer");
   assert.equal(f.store.list("viewer").length, 1000);
   assert.throws(() => f.store.history("viewer", shared.id), { status: 404 });

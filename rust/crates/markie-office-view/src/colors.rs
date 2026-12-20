@@ -5,9 +5,9 @@
 pub type Rgb = [u8; 3];
 
 /// Below this the authored color is treated as unreadable on the page.
-pub const MIN_RUN_CONTRAST: f64 = 3.0;
+pub const MIN_RUN_CONTRAST: f64 = 4.5;
 /// An adapted color is pushed at least this far, so it reads as body text.
-pub const ADAPTED_RUN_CONTRAST: f64 = 4.5;
+pub const ADAPTED_RUN_CONTRAST: f64 = MIN_RUN_CONTRAST;
 
 /// How a run color is painted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,24 +91,26 @@ fn from_hsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
 
 /// The painted color for an authored run color on a page of `page`.
 ///
-/// - Readable as authored (contrast at least 3:1): keep it exactly.
+/// - Readable as authored (contrast at least 4.5:1): keep it exactly.
+/// - Between 3:1 and 4.5:1: step from the authored lightness without mirroring.
 /// - Near-black or near-white neutral: use the page's text color.
 /// - Anything else: keep hue and saturation, mirror lightness to the page's
 ///   readable side, then step until it reaches 4.5:1.
 pub fn display_run_color(authored: &str, page: Rgb) -> Option<RunColor> {
     let color = parse_hex(authored)?;
-    if contrast_ratio(color, page) >= MIN_RUN_CONTRAST {
+    let contrast = contrast_ratio(color, page);
+    if contrast >= MIN_RUN_CONTRAST {
         return Some(RunColor::Rgb(color));
     }
     let (hue, saturation, lightness) = to_hsl(color);
     let max = *color.iter().max().unwrap() as f64;
     let min = *color.iter().min().unwrap() as f64;
     let chroma = (max - min) / 255.0;
-    if chroma < 0.1 && (lightness <= 0.25 || lightness >= 0.75) {
+    if contrast < 3.0 && chroma < 0.1 && (lightness <= 0.25 || lightness >= 0.75) {
         return Some(RunColor::PageText);
     }
     let dark_page = contrast_ratio([255, 255, 255], page) > contrast_ratio([0, 0, 0], page);
-    let mut next = if dark_page { lightness.max(1.0 - lightness) } else { lightness.min(1.0 - lightness) };
+    let mut next = if contrast >= 3.0 { lightness } else if dark_page { lightness.max(1.0 - lightness) } else { lightness.min(1.0 - lightness) };
     let mut candidate = from_hsl(hue, saturation, next);
     while contrast_ratio(candidate, page) < ADAPTED_RUN_CONTRAST && if dark_page { next < 1.0 } else { next > 0.0 } {
         next = if dark_page { (next + 0.02).min(1.0) } else { (next - 0.02).max(0.0) };
@@ -123,7 +125,7 @@ pub enum ColorRule {
     /// As Word does on its white page: every authored color exactly as the
     /// file sets it, however faint. Used on Light Paper only.
     AsAuthored,
-    /// Darken or lighten a color under 3:1 contrast with the paper
+    /// Darken or lighten a color under 4.5:1 contrast with the paper
     /// (`display_run_color`). Used on every paper but Light Paper, since the
     /// theme's paper can be dark or tinted.
     Readable,
@@ -143,6 +145,18 @@ mod tests {
 
     const WHITE: Rgb = [255, 255, 255];
     const DARK: Rgb = [0x1e, 0x1e, 0x1e];
+
+    #[test]
+    fn borderline_colors_move_only_as_far_as_body_text_needs() {
+        let page = [9, 9, 11];
+        for (hex, expected) in [("cc0000", [245, 0, 0]), ("336699", [64, 127, 191])] {
+            let authored = parse_hex(hex).unwrap();
+            assert!((3.0..4.5).contains(&contrast_ratio(authored, page)));
+            assert_eq!(paint_color(hex, page, ColorRule::Readable), Some(RunColor::Rgb(expected)));
+            assert!(contrast_ratio(expected, page) >= 4.5);
+            assert_eq!(paint_color(hex, WHITE, ColorRule::AsAuthored), Some(RunColor::Rgb(authored)));
+        }
+    }
 
     #[test]
     fn readable_colors_are_kept_exactly() {

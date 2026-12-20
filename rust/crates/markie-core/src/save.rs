@@ -3,7 +3,7 @@
 //! extended attributes such as Finder tags. A port of `electron/atomic-write.js`.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 fn temp_path_for(target: &Path) -> PathBuf {
@@ -18,6 +18,68 @@ fn temp_path_for(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.markie-{nonce}.tmp"))
 }
 
+/// What the Office reader actually opened. The content check is independent
+/// of mtime, which some sync providers preserve across external edits.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SourceVersion {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    size: u64,
+    hash: u64,
+}
+
+impl SourceVersion {
+    fn from_bytes(_meta: &fs::Metadata, bytes: &[u8]) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            #[cfg(unix)]
+            identity: (_meta.dev(), _meta.ino()),
+            size: bytes.len() as u64,
+            hash: crate::disk::content_hash(bytes),
+        }
+    }
+
+    pub fn read(path: &Path) -> std::io::Result<(Vec<u8>, Self)> {
+        crate::storage::reading(path, || Self::read_uncoordinated(path))
+    }
+
+    fn read_uncoordinated(path: &Path) -> std::io::Result<(Vec<u8>, Self)> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        let mut bytes = Vec::new();
+        file.take(crate::document::MAX_DOC_BYTES).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 >= crate::document::MAX_DOC_BYTES {
+            return Err(std::io::Error::other("The document is too large to open."));
+        }
+        let version = Self::from_bytes(&meta, &bytes);
+        Ok((bytes, version))
+    }
+
+    fn check(&self, path: &Path) -> std::io::Result<()> {
+        let changed = || std::io::Error::other("The original changed or is no longer available. Use Save As to keep your edits in a new file.");
+        if fs::metadata(path).map_err(|_| changed())?.len() != self.size
+            || Self::read_uncoordinated(path).map_err(|_| changed())?.1 != *self
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub fn replace(&self, path: &Path, bytes: &[u8]) -> std::io::Result<Self> {
+        crate::storage::writing(path, |reach| {
+            match reach {
+                crate::storage::Reach::Replace => replace(path, bytes, Some(self))?,
+                crate::storage::Reach::Outside => {
+                    self.check(path)?;
+                    crate::storage::outside::save(path, bytes)?;
+                }
+            }
+            Ok(Self::from_bytes(&fs::metadata(path)?, bytes))
+        })
+    }
+}
+
 /// Write `bytes` to `path` so a reader only ever sees the old file or the new one.
 /// Symlinks are followed, so saving through one updates the file it points at.
 ///
@@ -27,12 +89,12 @@ fn temp_path_for(target: &Path) -> PathBuf {
 /// are saved inside a coordinated write (`storage::writing`).
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::storage::writing(path, |reach| match reach {
-        crate::storage::Reach::Replace => replace(path, bytes),
+        crate::storage::Reach::Replace => replace(path, bytes, None),
         crate::storage::Reach::Outside => crate::storage::outside::save(path, bytes),
     })
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn replace(path: &Path, bytes: &[u8], expected: Option<&SourceVersion>) -> std::io::Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let existing = fs::metadata(&target).ok();
     let temp = temp_path_for(&target);
@@ -44,6 +106,9 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             fs::set_permissions(&temp, meta.permissions())?;
             #[cfg(unix)]
             copy_xattrs(&target, &temp);
+        }
+        if let Some(expected) = expected {
+            expected.check(&target)?;
         }
         fs::rename(&temp, &target)?;
         if let Some(dir) = target.parent() {
@@ -75,6 +140,48 @@ fn copy_xattrs(from: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_write_does_not_replace_an_external_edit_or_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.docx");
+        fs::write(&path, b"first").unwrap();
+        let (original, baseline) = SourceVersion::read(&path).unwrap();
+        assert_eq!(original, b"first");
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, b"other").unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        assert!(baseline.replace(&path, b"mine").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        fs::remove_file(&path).unwrap();
+        assert!(baseline.replace(&path, b"mine").is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn checked_write_advances_only_the_successful_writers_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.rtf");
+        fs::write(&path, b"initial").unwrap();
+        let (_, v1) = SourceVersion::read(&path).unwrap();
+        let v2 = v1.replace(&path, b"second").unwrap();
+        assert!(v1.replace(&path, b"stale").is_err());
+        v2.replace(&path, b"third").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_with_identical_bytes_is_a_different_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.odt");
+        fs::write(&path, b"first").unwrap();
+        let (_, version) = SourceVersion::read(&path).unwrap();
+        atomic_write(&path, b"first").unwrap();
+        assert!(version.replace(&path, b"mine").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+    }
 
     #[test]
     fn replaces_contents_and_keeps_permissions() {

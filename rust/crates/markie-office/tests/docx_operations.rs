@@ -68,6 +68,23 @@ fn preserves_signed_top_and_bottom_margins() {
 }
 fn cell_text(d: &DocxDocument, t: usize, r: usize, c: usize) -> &Paragraph { d.paragraph(&d.tables[t].rows[r].cells[c].paragraph_ids[0]).unwrap() }
 #[test]
+fn word_keeps_neighboring_tables_separate_in_either_insertion_order() {
+    for at_end in [false, true] {
+        let original = create("Before");
+        let insert = |text: &str| Operation::InsertTable {
+            after_paragraph_id: if at_end { InsertAt::End } else { after(&original.paragraphs[0].id) },
+            rows: 1, columns: 1, cells: Some(vec![vec![text.into()]]),
+        };
+        let d = reopen(&apply(&original, &[insert("A"), insert("B")]));
+        assert_eq!(d.blocks.iter().map(|b| matches!(b, Block::Table(_))).collect::<Vec<_>>(), [false, true, false, true]);
+        assert_eq!(cell_text(&d, 0, 0, 0).text, if at_end { "A" } else { "B" });
+        let Block::Paragraph(id) = &d.blocks[2] else { panic!("missing separator") };
+        assert!(d.paragraph(id).unwrap().text.is_empty());
+        assert!(apply_err(&d, &[Operation::DeleteParagraph { paragraph_id: id.clone() }]).contains("between tables"));
+    }
+}
+
+#[test]
 fn creates_tables_edits_cells_and_deletes_the_table() {
     let original = create("Before\nAfter");
     let d = apply(&original, &[Operation::InsertTable { after_paragraph_id: after(&original.paragraphs[0].id), rows: 2, columns: 2, cells: Some(vec![vec!["A".into(), "B".into()], vec!["C".into(), "D".into()]]) }]);

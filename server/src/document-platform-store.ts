@@ -218,9 +218,22 @@ export function createSqliteDocumentPlatformStore(db: PlatformSqliteDatabase, op
   return {
     limits,
     list(userId) {
-      const rows = db.prepare(`SELECT d.id,d.name,d.format,d.version,d.sha256,d.created_at,d.updated_at,length(d.bytes) AS byte_length,CASE WHEN d.owner_id = ? THEN 'owner' ELSE m.role END AS role FROM dp_documents d LEFT JOIN dp_members m ON m.doc_id = d.id AND m.user_id = ? AND ${MEMBER_ACCEPTED} WHERE d.owner_id = ? OR m.user_id = ? ORDER BY d.updated_at DESC,d.id ASC LIMIT ?`).all(userId, userId, userId, userId, limits.maxListedDocuments + 1) as (Omit<DocumentRow, "bytes"> & { byte_length: number; role: PlatformRole })[];
+      // Mirror getPlacement's ownership check without reading unrelated placements.
+      // Missing or stale destinations are repaired only after the ACL and limit checks.
+      const joins = areas ? `
+        LEFT JOIN cloud_document_placements p ON p.user_uid = ? AND p.kind = 'snapshot' AND p.document_id = d.id
+        LEFT JOIN cloud_areas a ON a.id = p.area_id AND a.owner_uid = p.user_uid` : "";
+      const rows = db.prepare(`
+        SELECT d.id,d.name,d.format,d.version,d.sha256,d.created_at,d.updated_at,length(d.bytes) AS byte_length,
+          CASE WHEN d.owner_id = ? THEN 'owner' ELSE m.role END AS role, ${areas ? "a.id" : "NULL"} AS area_id
+        FROM dp_documents d
+        LEFT JOIN dp_members m ON m.doc_id = d.id AND m.user_id = ? AND ${MEMBER_ACCEPTED}
+        ${joins}
+        WHERE d.owner_id = ? OR m.user_id = ?
+        ORDER BY d.updated_at DESC,d.id ASC LIMIT ?
+      `).all(userId, userId, ...(areas ? [userId] : []), userId, userId, limits.maxListedDocuments + 1) as (Omit<DocumentRow, "bytes"> & { byte_length: number; role: PlatformRole; area_id: string | null })[];
       if (rows.length > limits.maxListedDocuments) platformFail("limit-exceeded", 413, "Too many accessible cloud documents to list.");
-      return rows.map((row) => ({ schemaVersion: 2, id: row.id, name: row.name, format: row.format, version: row.version, sha256: row.sha256, createdAt: row.created_at, updatedAt: row.updated_at, byteLength: row.byte_length, role: row.role, ...placement(userId, row.id) }));
+      return rows.map((row) => ({ schemaVersion: 2, id: row.id, name: row.name, format: row.format, version: row.version, sha256: row.sha256, createdAt: row.created_at, updatedAt: row.updated_at, byteLength: row.byte_length, role: row.role, ...(row.area_id ? { areaId: row.area_id } : placement(userId, row.id)) }));
     },
     create(userId, input) {
       const decoded = decodeInput(input, limits, !!areas);
@@ -264,7 +277,8 @@ export function createSqliteDocumentPlatformStore(db: PlatformSqliteDatabase, op
     history(userId, id) {
       const { row, role } = access(userId, id, "editor");
       const rows = db.prepare("SELECT version,name,format,sha256,created_at,length(bytes) AS byte_length FROM dp_history WHERE doc_id = ? ORDER BY version DESC LIMIT ?").all(id, limits.maxHistoryVersions) as { version: number; name: string; format: PlatformFormat; sha256: string; created_at: number; byte_length: number }[];
-      return rows.map((r) => ({ schemaVersion: 2, id, name: r.name, format: r.format, version: r.version, sha256: r.sha256, byteLength: r.byte_length, createdAt: row.created_at, updatedAt: r.created_at, role, ...placement(userId, id) }));
+      const destination = rows.length ? placement(userId, id) : {};
+      return rows.map((r) => ({ schemaVersion: 2, id, name: r.name, format: r.format, version: r.version, sha256: r.sha256, byteLength: r.byte_length, createdAt: row.created_at, updatedAt: r.created_at, role, ...destination }));
     },
     historyVersion(userId, id, version) {
       const { row, role } = access(userId, id, "editor"); platformVersion(version);

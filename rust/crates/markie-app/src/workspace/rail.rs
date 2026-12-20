@@ -1468,6 +1468,7 @@ impl Workspace {
         let p = themes::palette(cx);
         let lib = &self.shell.search;
         let typed = !lib.text().trim().is_empty();
+        let partial = typed && lib.body_coverage.is_some_and(|(_, _, partial)| partial);
         let hits: Vec<_> = lib.hits().iter().take(SEARCH_LIMIT).cloned().collect();
         let selected = self.shell.search_selected.min(hits.len().saturating_sub(1));
         let heading = if typed {
@@ -1533,7 +1534,7 @@ impl Workspace {
                         .items_center()
                         .px(px(20.))
                         .py(px(40.))
-                        .child(div().text_size(px(13.5)).child(if typed { "Nothing matches" } else { "No documents found yet" }))
+                        .child(div().text_size(px(13.5)).child(if partial { "No matches in the files checked" } else if typed { "Nothing matches" } else { "No documents found yet" }))
                         .child(div().mt(px(4.)).text_size(px(12.)).text_color(p.muted).child(if typed {
                             SharedString::from(if lib.has_filters() {
                                 "Try another word, or include more document types."
@@ -1599,7 +1600,9 @@ impl Workspace {
             .border_color(p.border.opacity(0.6))
             .text_size(px(11.))
             .text_color(p.muted)
-            .child(if typed {
+            .child(if partial {
+                format!("{} shown · Partial results. Narrow your search.", lib.hits().len().min(SEARCH_LIMIT))
+            } else if typed {
                 format!("{} {} · {} documents indexed", lib.hits().len(), if lib.hits().len() == 1 { "match" } else { "matches" }, lib.total())
             } else {
                 format!("{} documents indexed", lib.total())

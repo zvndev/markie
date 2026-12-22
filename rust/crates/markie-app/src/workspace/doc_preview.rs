@@ -526,6 +526,7 @@ const SAVED_VERSION: u8 = 2;
 pub struct PreviewCache {
     map: HashMap<String, (String, Option<Arc<Preview>>)>,
     pending: HashSet<String>,
+    file_epoch: u64,
 }
 
 /// Past this many entries, ones nobody asked for lately are dropped.
@@ -560,13 +561,28 @@ impl PreviewCache {
         self.map.insert(want.key, (want.stamp, preview.map(Arc::new)));
     }
 
+    /// A queued read may finish after a document has gone private.
+    pub fn file_epoch(&self) -> u64 {
+        self.file_epoch
+    }
+
+    pub fn finish_file(&mut self, epoch: u64, want: Want, preview: Option<Preview>) {
+        if epoch == self.file_epoch && self.pending.contains(&want.key) {
+            self.put(want, preview);
+        }
+    }
+
     /// Forget one document's preview: it became private.
     pub fn forget(&mut self, key: &str) {
         self.map.remove(key);
-        self.pending.remove(key);
+        // A newly requested file may have the same path and stamp. Never
+        // let its predecessor fulfil the new request.
+        self.file_epoch = self.file_epoch.wrapping_add(1);
+        self.pending.retain(|k| k.starts_with(CLOUD_PREFIX));
     }
 
     /// Some previews are still being built.
+    #[cfg(any(feature = "scene", test))]
     pub fn busy(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -574,7 +590,7 @@ impl PreviewCache {
     /// Keep the cache bounded: drop entries outside `keep` once it is large.
     pub fn trim(&mut self, keep: &HashSet<String>) {
         if self.map.len() > MAX_ENTRIES {
-            self.map.retain(|key, _| keep.contains(key));
+            self.map.retain(|key, _| key.starts_with(CLOUD_PREFIX) || keep.contains(key));
         }
     }
 
@@ -848,6 +864,37 @@ mod tests {
         let got = read_file(&path, FormatKind::Text).unwrap();
         assert!(got.blocks.iter().all(|b| *b == Block::Text("0123456789 abcdefghij".into())));
         assert_eq!(read_file(&dir.path().join("gone.md"), FormatKind::Markdown), None);
+    }
+
+    #[test]
+    fn trimming_history_keeps_the_active_window_and_the_cloud_cache() {
+        let mut cache = PreviewCache::default();
+        let cloud = Want { key: cloud_key("alice", "https://a.example", "shared"), stamp: "v1".into() };
+        let file = |i: usize| Want { key: format!("/note-{i}.md"), stamp: "v1".into() };
+        cache.put(cloud.clone(), roadmap());
+        for i in 0..=super::MAX_ENTRIES {
+            cache.put(file(i), None);
+        }
+        cache.trim(&[file(2).key].into_iter().collect());
+        assert_eq!(cache.lookup(&file(1)), Lookup::Owed);
+        assert_eq!(cache.lookup(&file(2)), Lookup::Nothing);
+        assert!(matches!(cache.lookup(&cloud), Lookup::Ready(_)));
+    }
+
+    #[test]
+    fn a_file_read_finishing_after_forget_cannot_restore_its_preview() {
+        let mut cache = PreviewCache::default();
+        let want = Want { key: "/private.md".into(), stamp: "v1".into() };
+        assert_eq!(cache.claim([want.clone()]).len(), 1);
+        let stale = cache.file_epoch();
+        cache.forget(&want.key);
+        assert_eq!(cache.claim([want.clone()]).len(), 1);
+        cache.finish_file(stale, want.clone(), roadmap());
+        assert_eq!(cache.lookup(&want), Lookup::Owed);
+        assert!(cache.busy());
+        cache.finish_file(cache.file_epoch(), want.clone(), None);
+        assert_eq!(cache.lookup(&want), Lookup::Nothing);
+        assert!(!cache.busy());
     }
 
     #[test]

@@ -62,17 +62,37 @@ pub struct Deco {
     pub marks: Vec<(Range<usize>, Hsla)>,
 }
 
+type WrapCache = Rc<RefCell<Option<(Pixels, Rc<Laid>)>>>;
+
+/// Position-independent runs and their most recent wrapping. Neither the
+/// placement store nor transient decorations are held across frames.
+#[derive(Clone)]
+pub(crate) struct PreparedLeaf {
+    thumbnail: bool,
+    pub(crate) spec: Rc<LeafSpec>,
+    cache: WrapCache,
+}
+
+impl PreparedLeaf {
+    pub fn new(spec: LeafSpec, thumbnail: bool) -> Self {
+        Self { thumbnail, spec: Rc::new(spec), cache: Rc::new(RefCell::new(None)) }
+    }
+
+    pub fn element(self, key: LeafKey, deco: Deco, store: SharedStore) -> LeafElement {
+        LeafElement { key, prepared: self, deco, store }
+    }
+}
+
 pub struct LeafElement {
     key: LeafKey,
-    spec: Rc<LeafSpec>,
+    prepared: PreparedLeaf,
     deco: Deco,
     store: SharedStore,
-    cache: Rc<RefCell<Option<(Pixels, Rc<Laid>)>>>,
 }
 
 impl LeafElement {
     pub fn new(key: LeafKey, spec: LeafSpec, deco: Deco, store: SharedStore) -> Self {
-        LeafElement { key, spec: Rc::new(spec), deco, store, cache: Rc::new(RefCell::new(None)) }
+        PreparedLeaf::new(spec, false).element(key, deco, store)
     }
 }
 
@@ -104,17 +124,17 @@ impl Element for LeafElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        let spec = self.spec.clone();
-        let cache = self.cache.clone();
+        let spec = self.prepared.spec.clone();
+        let cache = self.prepared.cache.clone();
         let id = window.request_measured_layout(style, move |known, available, window, _cx| {
             let width = known.width.unwrap_or(match available.width {
                 AvailableSpace::Definite(w) => w,
                 _ => px(600.),
             });
-            if let Some((w, laid)) = cache.borrow().as_ref() {
-                if (*w - width).abs() < px(0.5) {
-                    return size(width, laid.height);
-                }
+            if let Some((w, laid)) = cache.borrow().as_ref()
+                && (*w - width).abs() < px(0.5)
+            {
+                return size(width, laid.height);
             }
             let laid = Rc::new(layout(&spec, width, window));
             let h = laid.height;
@@ -134,8 +154,8 @@ impl Element for LeafElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let cached = self.cache.borrow().as_ref().filter(|(w, _)| (*w - bounds.size.width).abs() < px(0.5)).map(|(_, l)| l.clone());
-        let laid = cached.unwrap_or_else(|| Rc::new(layout(&self.spec, bounds.size.width, window)));
+        let cached = self.prepared.cache.borrow().as_ref().filter(|(w, _)| (*w - bounds.size.width).abs() < px(0.5)).map(|(_, l)| l.clone());
+        let laid = cached.unwrap_or_else(|| Rc::new(layout(&self.prepared.spec, bounds.size.width, window)));
         self.store.borrow_mut().leaves.insert(self.key, Placement { bounds, laid: laid.clone() });
         Some(laid)
     }
@@ -151,6 +171,14 @@ impl Element for LeafElement {
         cx: &mut App,
     ) {
         let Some(laid) = laid.take() else { return };
+        // A clipped card can still need measurement, but none of the text
+        // outside its mask needs glyphs. Allow ink just beyond a line box.
+        if self.prepared.thumbnail {
+            let mask = window.content_mask().bounds;
+            if bounds.bottom() + px(8.) < mask.top() || bounds.top() > mask.bottom() + px(8.) {
+                return;
+            }
+        }
         let o = bounds.origin;
         let at = |b: Bounds<Pixels>| Bounds::new(point(o.x + b.origin.x, o.y + b.origin.y), b.size);
         for (r, current) in &self.deco.finds {

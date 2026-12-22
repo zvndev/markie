@@ -26,7 +26,7 @@ use markie_core::registry::Registry;
 use markie_core::{outline, paths, stats};
 
 use crate::actions::*;
-use crate::library::{Library, PreparedSnapshot};
+use crate::library::{Library, PreparedSnapshot, RecentRows};
 
 pub(crate) mod account;
 mod account_slot;
@@ -574,33 +574,72 @@ impl Workspace {
             self.shell.lists_loaded = true;
             return;
         };
-        let rows = reg.recent(200).unwrap_or_default();
-        self.shell.recent.set_opened_at(rows.iter().map(|r| (r.path.clone(), r.last_opened_at.clone())));
-        let recent: Vec<PathBuf> = rows.into_iter().map(|r| r.path).collect();
+        // First paint need not wait on every historical file. On refresh
+        // keep the current list intact until its replacement is ready, so a
+        // star or rename deep in history doesn't snap the page back up.
+        const BATCH: usize = 200;
+        let first_load = !self.shell.lists_loaded || self.shell.recent.total() == 0;
+        let db_path = paths::data_dir().join("registry.db");
         let starred = reg.stars().unwrap_or_default();
         self.shell.stars = starred.iter().cloned().collect();
         self.lists_generation += 1;
         let generation = self.lists_generation;
         cx.spawn(async move |this, cx| {
-            let (recent, starred, created) = cx
+            let result = cx
                 .background_spawn(async move {
-                    let recent = Library::recent_rows_for(recent);
-                    let created = Library::created_for(&recent.0);
-                    (recent, Library::rows_for(starred), created)
+                    Registry::recent_history(&db_path).map(|rows| {
+                        let mut files = rows.into_iter();
+                        let recent = RecentRows::read(files.by_ref().take(BATCH));
+                        (recent, Library::rows_for(starred), files)
+                    })
                 })
                 .await;
-            this.update(cx, |this, cx| {
-                if this.lists_generation == generation {
-                    this.library.set_rows(Vec::new(), Default::default(), starred.clone());
-                    let (recent, missing) = recent;
-                    this.shell.recent.set_rows(recent, missing, starred);
-                    this.shell.recent.set_created_at(created);
-                    this.shell.lists_loaded = true;
-                    this.shell.invalidate_browse();
-                    cx.notify();
+            let (mut batch, starred, mut older) = match result {
+                Ok(data) => data,
+                Err(error) => {
+                    eprintln!("markie-rs: could not refresh Recent: {error:#}");
+                    // Keep the last successful snapshot even if the reader
+                    // connection is temporarily unavailable.
+                    let _ = this.update(cx, |this, cx| {
+                        if this.lists_generation == generation {
+                            this.shell.lists_loaded = true;
+                            cx.notify();
+                        }
+                    });
+                    return;
                 }
-            })
-            .ok();
+            };
+            let mut stars = Some(starred);
+            loop {
+                if !matches!(this.read_with(cx, |ws, _| ws.lists_generation == generation), Ok(true)) {
+                    return;
+                }
+                let done = older.len() == 0;
+                if done || (first_load && stars.is_some()) {
+                    // Publish at most twice: never re-sort the accumulated
+                    // history for every chunk of filesystem checks.
+                    let page = std::mem::take(&mut batch);
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(stars) = stars.take() {
+                            this.library.set_rows(Vec::new(), Default::default(), stars.clone());
+                            this.shell.recent.set_history(page, stars);
+                            this.shell.lists_loaded = true;
+                            this.shell.invalidate_browse();
+                        } else {
+                            this.shell.recent.append_history(page);
+                        }
+                        cx.notify();
+                    });
+                }
+                if done {
+                    break;
+                }
+                // Superseded work stops after at most one more batch.
+                (batch, older) = cx.background_spawn(async move {
+                    batch.extend(older.by_ref().take(BATCH));
+                    (batch, older)
+                }).await;
+            }
         })
         .detach();
     }

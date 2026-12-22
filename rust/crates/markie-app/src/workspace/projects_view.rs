@@ -177,7 +177,7 @@ impl Workspace {
                                 }
                             }))
                             .on_drop(cx.listener(|this, d: &DragItems, window, cx| {
-                                this.drop_items(d.items.clone(), Target::TopEnd, window, cx);
+                                this.drop_items(d.items.to_vec(), Target::TopEnd, window, cx);
                             })),
                     ),
             )
@@ -455,7 +455,7 @@ impl Workspace {
             .on_drop(cx.listener(move |this, d: &DragItems, window, cx| {
                 let Some((at, _, target)) = this.projects.drop.clone() else { return };
                 if at == ix {
-                    this.drop_items(d.items.clone(), target, window, cx);
+                    this.drop_items(d.items.to_vec(), target, window, cx);
                 }
             }));
 

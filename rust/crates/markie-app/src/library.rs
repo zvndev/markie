@@ -9,6 +9,7 @@ use std::sync::Arc;
 use markie_core::doc_text::{SearchResponse, SearchRow, search_pool};
 use markie_core::formats::FormatKind;
 use markie_core::index::{IndexSnapshot, IndexedDoc, Truncation};
+use markie_core::registry::RecentFile;
 use markie_core::search::{Hit, LibraryQuery, SearchIndex};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +83,7 @@ pub struct Library {
     docs_index: Rc<SearchIndex>,
     query: LibraryQuery,
     hits: Vec<Hit>,
+    revision: u64,
     pub scanning: bool,
     pub truncated: bool,
     /// Why the last walk stopped early, when it did.
@@ -103,9 +105,50 @@ pub struct Library {
 /// A file's creation time (birth time on macOS), in ms; None when the file
 /// system does not keep one or the file is gone.
 pub fn birth_ms(path: &std::path::Path) -> Option<f64> {
-    let made = std::fs::metadata(path).ok()?.created().ok()?;
+    created_ms(&std::fs::metadata(path).ok()?)
+}
+
+fn created_ms(meta: &std::fs::Metadata) -> Option<f64> {
+    let made = meta.created().ok()?;
     let ms = made.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as f64;
     (ms > 0.).then_some(ms)
+}
+
+/// A batch of registry rows ready for the UI. Reuse each file's stat for
+/// both its row and its creation time; never read its contents here.
+#[derive(Default)]
+pub struct RecentRows {
+    rows: Vec<IndexedDoc>,
+    missing: std::collections::HashSet<PathBuf>,
+    opened: HashMap<PathBuf, f64>,
+    created: HashMap<PathBuf, f64>,
+}
+
+impl RecentRows {
+    pub fn read(files: impl IntoIterator<Item = RecentFile>) -> Self {
+        let mut batch = Self::default();
+        batch.extend(files);
+        batch
+    }
+
+    pub fn extend(&mut self, files: impl IntoIterator<Item = RecentFile>) {
+        for RecentFile { path, last_opened_at, .. } in files {
+            self.push(&path);
+            self.opened.insert(path, markie_core::clock::parse_iso(&last_opened_at).map_or(0., |ms| ms as f64));
+        }
+    }
+
+    fn push(&mut self, path: &std::path::Path) {
+        if let Some((row, created)) = row_for(path) {
+            if let Some(time) = created {
+                self.created.insert(path.to_path_buf(), time);
+            }
+            self.rows.push(row);
+        } else {
+            self.missing.insert(path.to_path_buf());
+            self.rows.push(missing_row(path));
+        }
+    }
 }
 
 impl Library {
@@ -186,49 +229,42 @@ impl Library {
     }
 
     /// The registry's `last_opened_at` per path, for "Most recent".
+    #[cfg(test)]
     pub fn set_opened_at(&mut self, opened: impl IntoIterator<Item = (PathBuf, String)>) {
         self.opened_at = opened.into_iter().map(|(p, at)| (p, markie_core::clock::parse_iso(&at).map_or(0., |ms| ms as f64))).collect();
     }
 
     /// Recent and starred lists come from the registry as paths.
     /// Both lists at once, stat on the calling thread. The window uses
-    /// [`Self::recent_rows_for`] off the main thread instead.
+    /// [`RecentRows::read`] off the main thread instead.
     #[cfg(test)]
     pub fn set_lists(&mut self, recent: Vec<std::path::PathBuf>, starred: Vec<std::path::PathBuf>) {
-        let (recent, missing) = Self::recent_rows_for(recent);
-        self.set_rows(recent, missing, Self::rows_for(starred));
+        let mut batch = RecentRows::default();
+        for path in recent {
+            batch.push(&path);
+        }
+        self.set_rows(batch.rows, batch.missing, Self::rows_for(starred));
     }
 
     /// Rows for registry paths. Each needs a stat, so the window calls this
     /// off the main thread and hands the result to [`Self::set_rows`].
     pub fn rows_for(paths: Vec<std::path::PathBuf>) -> Vec<IndexedDoc> {
-        paths.into_iter().filter_map(|p| row_for(&p)).collect()
+        paths.into_iter().filter_map(|p| row_for(&p).map(|(row, _)| row)).collect()
     }
 
-    /// Recent's rows: a file that is gone stays listed, and is reported as
-    /// missing ("Missing on disk"), as Electron does.
-    pub fn recent_rows_for(paths: Vec<std::path::PathBuf>) -> (Vec<IndexedDoc>, std::collections::HashSet<PathBuf>) {
-        let mut missing = std::collections::HashSet::new();
-        let rows = paths
-            .into_iter()
-            .map(|p| {
-                row_for(&p).unwrap_or_else(|| {
-                    missing.insert(p.clone());
-                    missing_row(&p)
-                })
-            })
-            .collect();
-        (rows, missing)
+    pub fn set_history(&mut self, batch: RecentRows, starred: Vec<IndexedDoc>) {
+        self.opened_at = batch.opened;
+        self.created_at = batch.created;
+        self.set_rows(batch.rows, batch.missing, starred);
     }
 
-    /// Birth times for these rows, each a stat: call it off the main thread.
-    pub fn created_for(rows: &[IndexedDoc]) -> HashMap<PathBuf, f64> {
-        rows.iter().filter_map(|r| Some((r.path.clone(), birth_ms(&r.path)?))).collect()
-    }
-
-    pub fn set_created_at(&mut self, created: HashMap<PathBuf, f64>) {
-        self.created_at = created;
-        if self.sort == SortOrder::Created && self.tab != LibraryTab::All {
+    /// The filter or sort may have changed while older files were checked.
+    pub fn append_history(&mut self, batch: RecentRows) {
+        self.recent.extend(batch.rows);
+        self.missing.extend(batch.missing);
+        self.opened_at.extend(batch.opened);
+        self.created_at.extend(batch.created);
+        if self.tab != LibraryTab::All {
             self.refresh();
         }
     }
@@ -335,6 +371,11 @@ impl Library {
         &self.hits
     }
 
+    /// Invalidates derived layouts even when a new query has the same count.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn doc(&self, hit: &Hit) -> &IndexedDoc {
         match self.current_body() {
             Some(b) => &b.docs[hit.index],
@@ -348,6 +389,7 @@ impl Library {
     }
 
     fn refresh(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.body_coverage = self.current_body().map(|b| b.coverage);
         if self.tab != LibraryTab::All {
             // The Library panel's lists filter and sort like Electron's
@@ -493,12 +535,12 @@ impl From<IndexSnapshot> for PreparedSnapshot {
 }
 
 /// A Library row for a path that is not necessarily in the device index.
-fn row_for(path: &std::path::Path) -> Option<IndexedDoc> {
+fn row_for(path: &std::path::Path) -> Option<(IndexedDoc, Option<f64>)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
-    Some(IndexedDoc {
+    let row = IndexedDoc {
         path: path.to_path_buf(),
         name: path.file_name()?.to_string_lossy().into_owned(),
         dir: path.parent()?.to_path_buf(),
@@ -510,7 +552,8 @@ fn row_for(path: &std::path::Path) -> Option<IndexedDoc> {
         size: meta.len(),
         format: markie_core::formats::classify(&path.to_string_lossy()),
         snippet: None,
-    })
+    };
+    Some((row, created_ms(&meta)))
 }
 
 #[cfg(test)]
@@ -661,6 +704,38 @@ mod tests {
             let want: Vec<String> = case["paths"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
             assert_eq!(got, want, "{case}");
         }
+    }
+
+    #[test]
+    fn older_history_refreshes_an_active_filter_and_retains_missing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old notes.txt");
+        std::fs::write(&old, "notes").unwrap();
+        let gone = dir.path().join("old missing.txt");
+        let entry = |path| markie_core::registry::RecentFile {
+            path,
+            name: String::new(),
+            last_opened_at: "2026-11-23T08:00:00Z".into(),
+        };
+        let mut lib = Library::default();
+        lib.set_tab(LibraryTab::Recent);
+        let first = (0..200).map(|i| entry(dir.path().join(format!("{i}.md"))));
+        lib.set_history(RecentRows::read(first), vec![]);
+        lib.set_text("old");
+        lib.set_only_format(Some(FormatKind::Text));
+        let before = lib.revision();
+        assert!(lib.hits().is_empty());
+        lib.append_history(RecentRows::read([entry(old.clone()), entry(gone.clone())]));
+        assert_ne!(before, lib.revision());
+        assert_eq!(lib.total(), 202);
+        assert_eq!(lib.hits().len(), 2);
+        assert_eq!(lib.doc(&lib.hits()[0]).path, old);
+        assert!(lib.opened_ms(&gone) > 0.);
+        assert!(lib.is_missing(&gone) && !lib.is_missing(&old));
+        assert_eq!(lib.created_ms(&old), birth_ms(&old));
+        assert_eq!(lib.created_ms(&gone), None);
+        lib.set_sort(SortOrder::Name);
+        assert_eq!(lib.doc(&lib.hits()[0]).path, gone);
     }
 
     #[test]

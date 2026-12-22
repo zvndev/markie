@@ -434,7 +434,8 @@ pub fn drop_allowed(items: &[Item], target: &Target, tree: &[FolderNode]) -> boo
 /// leaves the window.
 #[derive(Clone, Debug)]
 pub struct DragItems {
-    pub items: Vec<Item>,
+    /// A multi-selection shares one payload across its visible drag handles.
+    pub items: std::rc::Rc<[Item]>,
     pub label: String,
 }
 
@@ -444,7 +445,7 @@ impl DragItems {
             [one] => names(one),
             many => format!("{} items", many.len()),
         };
-        Self { items, label }
+        Self { items: items.into(), label }
     }
 }
 

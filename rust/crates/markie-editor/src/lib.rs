@@ -375,6 +375,7 @@ pub struct RichView {
     /// in that window are drawn, and its size is given rather than read from
     /// where it was last drawn.
     pub thumbnail: Option<Size<Pixels>>,
+    thumbnail_leaves: Option<Box<render::ThumbnailLeaves>>,
     pub thumb_offset: f32,
     /// The link under the pointer: its leaf and its units (`a:hover`).
     pub(crate) hovered_link: Option<((usize, usize), std::ops::Range<usize>)>,
@@ -488,6 +489,7 @@ impl RichView {
             outline: (u64::MAX, Vec::new()),
             sample: None,
             thumbnail: None,
+            thumbnail_leaves: None,
             thumb_offset: 0.,
             hovered_link: None,
             heading_counts: (u64::MAX, Vec::new()),
@@ -517,6 +519,7 @@ impl RichView {
     /// pictures.
     pub fn load(&mut self, markdown: &str, base_dir: Option<PathBuf>, cx: &mut Context<Self>) {
         self.editor = Editor::parse(markdown);
+        self.thumbnail_leaves = None;
         self.video = None;
         self.inline_video = None;
         self.heights.clear();
@@ -535,6 +538,7 @@ impl RichView {
     /// collab binding replaced `editor`): redraw without reporting a local
     /// edit, so the change is not sent back.
     pub fn remote_changed(&mut self, cx: &mut Context<Self>) {
+        self.thumbnail_leaves = None;
         if self.heights.len() != self.editor.block_count() {
             self.heights.clear();
         }

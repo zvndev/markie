@@ -122,6 +122,9 @@ pub(super) struct Shell {
     lib_tab: LibTab,
     /// The Recent page's grid, and the Cloud page's (`doc_grid.rs`).
     pub recent_grid: super::doc_grid::DocGridState,
+    pub recent_order: super::recent_page::RecentOrder,
+    /// Variable-height rows: a missing file has an extra line.
+    recent_list: ListState,
     pub cloud_grid: super::doc_grid::DocGridState,
     /// Card thumbnails, built off the main thread (`doc_preview.rs`).
     pub previews: super::doc_preview::PreviewCache,
@@ -222,6 +225,8 @@ impl Shell {
             resizer_hover: false,
             lib_tab: LibTab::Recent,
             recent_grid: super::doc_grid::DocGridState::new(Default::default(), cx),
+            recent_order: Default::default(),
+            recent_list: ListState::new(0, ListAlignment::Top, px(120.)),
             cloud_grid: super::doc_grid::DocGridState::new(Default::default(), cx),
             previews: Default::default(),
             recent_minis: Default::default(),
@@ -1062,7 +1067,7 @@ impl Workspace {
             );
         }
         let current = self.doc.as_ref().map(|d| d.path.clone());
-        let mut list = v_flex().id("lib-list").flex_1().min_h_0().overflow_y_scroll().px(px(6.)).py(px(8.));
+        let mut list = v_flex().id("lib-list").flex_1().min_h_0().px(px(6.)).py(px(8.));
         if total == 0 {
             list = list.child(
                 div().px(px(8.)).py(px(12.)).child(
@@ -1114,31 +1119,29 @@ impl Workspace {
         } else if shown == 0 {
             list = list.child(div().px(px(8.)).py(px(8.)).text_size(px(12.)).text_color(p.muted).child("No documents match this filter."));
         } else {
-            if recent.sort == SortOrder::Default {
-                list = list.child(
-                    h_flex()
-                        .justify_between()
-                        .px(px(8.))
-                        .pt(px(12.))
-                        .pb(px(4.))
-                        .child(div().text_size(px(9.)).text_color(p.muted).child("ON THIS DEVICE"))
-                        .child(
-                            div()
-                                .px(px(4.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(p.border.opacity(0.7))
-                                .text_size(px(9.))
-                                .text_color(p.muted)
-                                .child(shown.to_string()),
-                        ),
-                );
+            let state = &s.recent_list;
+            let n = state.item_count();
+            if n < shown {
+                state.splice(n..n, shown - n);
+            } else if n > shown {
+                state.reset(shown);
             }
-            for hit in recent.hits() {
+            list = list.child(gpui_kit::list(state.clone(), cx.processor(move |this, i: usize, _, cx| {
+                let recent = &this.shell.recent;
+                let Some(hit) = recent.hits().get(i) else { return div().into_any_element() };
                 let doc = recent.doc(hit);
                 let active = current.as_deref() == Some(doc.path.as_path());
-                list = list.child(self.file_row(doc, active, &p, cx));
-            }
+                let row = this.file_row(doc, active, &p, cx);
+                if i != 0 || recent.sort != SortOrder::Default {
+                    return row.into_any_element();
+                }
+                v_flex().w_full().child(
+                    h_flex().w_full().justify_between().px(px(8.)).pt(px(12.)).pb(px(4.))
+                        .child(div().text_size(px(9.)).text_color(p.muted).child("ON THIS DEVICE"))
+                        .child(div().px(px(4.)).rounded(px(4.)).border_1().border_color(p.border.opacity(0.7))
+                            .text_size(px(9.)).text_color(p.muted).child(shown.to_string())),
+                ).child(row).into_any_element()
+            })).flex_1().min_h_0());
         }
         col.child(list).when_some(self.shell.filter_menu, |el, menu| match menu {
             FilterMenu::RecentType | FilterMenu::RecentSort => el.child(self.render_filter_menu(menu, &p, cx)),
@@ -1158,6 +1161,7 @@ impl Workspace {
         let fg = p.foreground;
         div()
             .id(SharedString::from(format!("row-{}", doc.path.display())))
+            .w_full()
             .group(group.clone())
             .rounded(px(6.))
             .px(px(8.))

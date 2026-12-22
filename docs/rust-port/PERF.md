@@ -525,3 +525,34 @@ SCENE_HOME=$S/home MARKIE_RS_SCENE_SIZE=1440x1000 rust/scripts/screen/scene.sh r
   "$(python3 -c "import json;d=json.load(open('$S/many.json'));print(json.dumps({'recents':d['recents'],'bench':True}))")"
 grep markie-recent-bench $S/home/scene-recent.log
 ```
+
+### 2026-12-21: scrolling beyond 200 documents
+
+The Mac Recent page now reads the full ordered history. The first 200 rows
+can appear before the remaining file metadata checks finish. Only the
+nearby cards request file previews, and list mode requests none. Whole
+off-screen rows are replaced by their height. The keyboard, selection and
+filters still use the complete order. Moving a Markdown card reuses its
+prepared text, with a fresh position and clipping mask on each draw.
+
+Compared with `303b651e` on the same Mac, using the release scene above
+in dark mode, five columns, requested 1900×1140 (macOS constrained the
+window to 1728×1084 points). Make a fresh scratch home for each run.
+These are main-thread draw timings, excluding GPU presentation.
+
+| 600 wheel events per run | Page frame p95, ms | Frames over 16.7 ms | End RSS |
+|---|---|---|---|
+| Before, 200 documents | 15.205, 15.702, 15.364 | 42 / 1,800 | 237–239 MB |
+| After, 200 documents | 10.677, 10.461, 10.321 | 0 / 1,800 | 222–226 MB |
+| After, 1,250 documents | 10.684 | 0 / 600 | 229 MB |
+
+The median p95 fell 32%. In each run the page gesture moved no preview,
+and the preview gesture handed off to the page at its end. The 200-file
+page reached its end at 9,037 points; the longer history continued through
+the entire 12,000-point gesture. The scene wrapper reported physical pointer
+movement during some runs; the hidden window completed its own dispatched
+events and recorded all frames before the wrapper's post-run check.
+
+For the longer case pass `1250` to `many-fixture.py`. With the same rows,
+replace `bench: true` in the scene arguments with `"scroll_y": 9450` to
+check the old cutoff or `"scroll_y": 999999` to check the final partial row.

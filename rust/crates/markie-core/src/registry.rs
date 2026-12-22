@@ -202,12 +202,23 @@ impl Registry {
     }
 
     pub fn recent(&self, limit: usize) -> Result<Vec<RecentFile>> {
+        self.read_recent(limit as i64)
+    }
+
+    /// One ordered snapshot for Recent. Other consumers can still request
+    /// a bounded prefix. SQLite treats a negative LIMIT as unlimited.
+    pub fn recent_history(path: &Path) -> Result<Vec<RecentFile>> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self { db }.read_recent(-1)
+    }
+
+    fn read_recent(&self, limit: i64) -> Result<Vec<RecentFile>> {
         let mut stmt = self.db.prepare(
             "SELECT path, name, last_opened_at FROM files
              WHERE last_opened_at IS NOT NULL ORDER BY last_opened_at DESC, rowid DESC LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map([limit as i64], |r| {
+            .query_map([limit], |r| {
                 Ok(RecentFile {
                     path: PathBuf::from(r.get::<_, String>(0)?),
                     name: r.get(1)?,
@@ -390,6 +401,21 @@ mod tests {
         assert!(crate::projects::store::pins_all(reg.conn()).unwrap().is_empty());
         assert!(reg.cloud_record::<serde_json::Value>(doc).unwrap().is_none());
         assert_eq!(reg.roots().unwrap(), vec![PathBuf::from("/fixture")]);
+    }
+
+    #[test]
+    fn full_history_keeps_the_order_across_the_first_page_even_when_times_tie() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("registry.db");
+        let reg = Registry::open(&db).unwrap();
+        for i in 0..205 {
+            reg.track_opened_at(Path::new(&format!("/a/{i}.md")), "2026-11-23T08:00:00Z").unwrap();
+        }
+        let rows = Registry::recent_history(&db).unwrap();
+        assert_eq!(rows.len(), 205);
+        assert_eq!(rows[..200], reg.recent(200).unwrap());
+        assert_eq!(rows[200].name, "4.md");
+        assert_eq!(rows[204].name, "0.md");
     }
 
     #[test]

@@ -8,6 +8,31 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.4] - Early access
+
+Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
+0.10.3.
+
+### Changed
+
+- **Recent goes past 200 documents.** Keep scrolling to see older files,
+  or filter by name, folder or type to find them directly. Markie loads
+  previews near the visible rows to keep scrolling smooth.
+- **Word documents open and edit faster.** Page view shows section headers,
+  footers and page numbers. Typing in a long document updates the affected
+  text without laying out every page again.
+- **Edit more Word files.** A footnote or text box that Markie can't edit
+  can stay protected while you make changes to the rest of the document.
+
+### Fixed
+
+- Search finds older exact filename matches and can look inside Word 97
+  files.
+- A damaged Word, RTF or OpenDocument file is less likely to interrupt
+  work on your other documents.
+- The Markie MCP connector reconnects after an app restart and works with
+  older supported Node versions.
+
 ## [0.10.3] - 2026-12-08
 
 Every platform: Apple Silicon Macs, Intel Macs, Windows and Linux.
@@ -1167,6 +1192,7 @@ Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
   carry the correct native modules.
 
 [Unreleased]: https://github.com/zvndev/markie/compare/v0.10.3...HEAD
+[0.10.4]: https://github.com/zvndev/markie/compare/74194dcaaf74773f50ee55cecbb7bbf59fa9fd97...e179a6c52523c75cb17e446252dce90450130a91
 [0.10.3]: https://github.com/zvndev/markie/compare/v0.10.0...v0.10.3
 [0.10.2]: https://github.com/zvndev/markie/releases/tag/v0.10.2
 [0.10.1]: https://github.com/zvndev/markie/releases/tag/v0.10.1

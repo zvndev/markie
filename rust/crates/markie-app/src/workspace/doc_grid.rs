@@ -296,14 +296,13 @@ pub struct DocGridState {
     pub scroll: ScrollHandle,
     /// Where the grid was last painted, to scroll the cursor into view.
     painted: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Where the grid's top was taken to be when the cards were last built,
-    /// to build them again once it has moved far from there.
-    built_at: Rc<Cell<f32>>,
+    /// Padding and any content preceding the grid, excluding scroll offset.
+    inset: Rc<Cell<f32>>,
     /// The cards picked with ⌘-click, ⇧-click, ⌘A or their checkboxes.
     /// Kept when the view switches between grid and list.
     pub selection: super::projects::Selection<SharedString>,
     /// Every card in drawn order, as last drawn: ranges and ⌘A use it.
-    order: Rc<std::cell::RefCell<Vec<SharedString>>>,
+    order: RefCell<Rc<Layout>>,
     /// The Markdown previews that scroll, how far each is, and which of
     /// them and the page the wheel gesture under way belongs to.
     pub scrolls: Rc<RefCell<Scrolls>>,
@@ -320,7 +319,7 @@ impl DocGridState {
             cursor: None,
             scroll: ScrollHandle::new(),
             painted: Rc::new(Cell::new(None)),
-            built_at: Rc::new(Cell::new(0.)),
+            inset: Rc::new(Cell::new(0.)),
             selection: Default::default(),
             order: Default::default(),
             scrolls: Default::default(),
@@ -330,17 +329,37 @@ impl DocGridState {
 
     /// The selected cards that are on show, in drawn order.
     pub fn selected(&self) -> Vec<SharedString> {
-        self.order.borrow().iter().filter(|id| self.selection.contains(id)).cloned().collect()
+        if self.selection.items.is_empty() {
+            return Vec::new();
+        }
+        let picked: std::collections::HashSet<_> = self.selection.items.iter().collect();
+        self.order.borrow().sections.iter().flatten().filter(|id| picked.contains(id)).cloned().collect()
+    }
+
+    fn ordered_ids(&self) -> Vec<SharedString> {
+        self.order.borrow().sections.iter().flatten().cloned().collect()
+    }
+
+    pub fn set_order(&self, layout: Rc<Layout>) {
+        *self.order.borrow_mut() = layout;
+    }
+
+    pub fn viewport(&self, window: &Window) -> Viewport {
+        let height = self.scroll.bounds().size.height;
+        Viewport {
+            top: -f32::from(self.scroll.offset().y) - self.inset.get(),
+            height: f32::from(if height > px(0.) { height } else { window.viewport_size().height }),
+        }
     }
 
     pub fn select_all(&mut self) {
-        let order = self.order.borrow().clone();
+        let order = self.ordered_ids();
         self.selection.select_all(&order);
     }
 
     /// A ⌘- or ⇧-press on a card, or its checkbox (a ⌘-press).
     pub fn press(&mut self, id: &SharedString, cmd: bool, shift: bool) {
-        let order = self.order.borrow().clone();
+        let order = if shift { self.ordered_ids() } else { Vec::new() };
         self.selection.press(id, cmd, shift, &order);
         self.cursor = Some(id.clone());
     }
@@ -354,6 +373,31 @@ pub struct Layout {
     pub columns: usize,
     /// The sections have headings (an unheaded grid draws none).
     pub headed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Viewport {
+    pub top: f32,
+    pub height: f32,
+}
+
+/// Skip whole rows only, so neither a section's last partial row nor its
+/// column widths change as the window advances.
+pub struct RowWindow {
+    pub range: std::ops::Range<usize>,
+    before: f32,
+    after: f32,
+}
+
+pub const DRAW_AHEAD: f32 = 80.;
+
+impl GridView {
+    fn row_metrics(self) -> (f32, f32) {
+        match self {
+            Self::Grid => (CARD_H, GAP),
+            Self::List => (LIST_ROW_H, 0.),
+        }
+    }
 }
 
 impl Layout {
@@ -422,22 +466,43 @@ impl Layout {
         }
     }
 
-    /// The top and bottom of a card inside the grid, in points from its top.
-    pub fn span(&self, id: &SharedString, view: GridView) -> Option<(f32, f32)> {
-        let (s, i) = self.locate(id)?;
+    fn section_top(&self, s: usize, view: GridView) -> f32 {
         let columns = self.columns.max(1);
-        let (row_h, gap) = match view {
-            GridView::Grid => (CARD_H, GAP),
-            GridView::List => (LIST_ROW_H, 0.),
-        };
+        let (row_h, gap) = view.row_metrics();
         let header = if self.headed { HEADER_H } else { 0. };
         let mut top = 0.;
         for ids in self.sections.iter().take(s) {
             let rows = ids.len().div_ceil(columns);
             top += header + rows as f32 * row_h + rows.saturating_sub(1) as f32 * gap + SECTION_GAP;
         }
-        top += header + (i / columns) as f32 * (row_h + gap);
+        top + header
+    }
+
+    /// The top and bottom of a card inside the grid, in points from its top.
+    pub fn span(&self, id: &SharedString, view: GridView) -> Option<(f32, f32)> {
+        let (s, i) = self.locate(id)?;
+        let (row_h, gap) = view.row_metrics();
+        let top = self.section_top(s, view) + (i / self.columns.max(1)) as f32 * (row_h + gap);
         Some((top, top + row_h))
+    }
+
+    /// The same geometry drives drawing, preview prefetch and keyboard reveal.
+    pub fn window(&self, s: usize, view: GridView, port: Viewport, margin: f32) -> RowWindow {
+        let n = self.sections[s].len();
+        let cols = self.columns.max(1);
+        let rows = n.div_ceil(cols);
+        let (h, gap) = view.row_metrics();
+        let stride = h + gap;
+        let y = port.top - self.section_top(s, view);
+        let first = (((y - margin + gap) / stride).floor() as usize).min(rows);
+        let end = (((y + port.height + margin) / stride).ceil() as usize).clamp(first, rows);
+        let height = |count: usize| (count as f32 * stride - gap).max(0.);
+        let before = (first as f32 * stride).min(height(rows));
+        RowWindow {
+            range: (first * cols).min(n)..(end * cols).min(n),
+            before,
+            after: height(rows) - before - height(end - first),
+        }
     }
 }
 
@@ -473,45 +538,53 @@ struct LiveThumb {
 
 /// Draw the sections as a grid or a list, as `state.view` says.
 pub fn render<V: 'static>(grid: Grid<V>, state: &DocGridState, window: &Window, p: &Palette, cx: &mut Context<V>) -> AnyElement {
-    let Grid { id, sections, width, state: state_of, on_event, mini } = grid;
-    let view = state.view;
-    let cols = if view == GridView::Grid { columns(width) } else { 1 };
+    let sections = &grid.sections;
+    let cols = if state.view == GridView::Grid { columns(grid.width) } else { 1 };
     let headed = sections.iter().any(|s| s.label.is_some() || s.trailing.is_some());
     let layout = Rc::new(Layout { sections: sections.iter().map(|s| s.cards.iter().map(|c| c.id.clone()).collect()).collect(), columns: cols, headed });
+    let selectable = sections.iter().flat_map(|s| s.cards.iter().filter(|c| c.selectable).map(|c| c.id.clone())).collect();
+    let two_columns = state.view == GridView::List && sections.iter().flat_map(|s| &s.cards).any(|c| c.lines().len() > 1);
+    let mut grid = grid;
+    let port = state.viewport(window);
+    for (s, section) in grid.sections.iter_mut().enumerate() {
+        let range = layout.window(s, state.view, port, DRAW_AHEAD).range;
+        section.cards = section.cards.drain(range).collect();
+    }
+    render_windowed(grid, Cells { layout, selectable: Some(selectable), two_columns }, state, window, p, cx)
+}
+
+/// The complete keyboard/selection model, independent of the short slice
+/// of cards passed to the renderer. None means all cards are selectable.
+pub struct Cells {
+    pub layout: Rc<Layout>,
+    pub selectable: Option<std::collections::HashSet<SharedString>>,
+    pub two_columns: bool,
+}
+
+pub fn render_windowed<V: 'static>(grid: Grid<V>, cells: Cells, state: &DocGridState, window: &Window, p: &Palette, cx: &mut Context<V>) -> AnyElement {
+    let Grid { id, sections, width, state: state_of, on_event, mini } = grid;
+    let Cells { layout, selectable, two_columns } = cells;
+    let view = state.view;
+    let cols = layout.columns;
+    let headed = layout.headed;
     let focused = state.focus.is_focused(window);
     let cursor = state.cursor.clone().filter(|_| focused);
     let p = *p;
-    *state.order.borrow_mut() = layout.sections.iter().flatten().cloned().collect();
+    state.set_order(layout.clone());
     // With anything selected, every card shows its checkbox.
-    let selecting = layout.sections.iter().flatten().any(|id| state.selection.contains(id));
-
-    let selectable: std::collections::HashSet<SharedString> =
-        sections.iter().flat_map(|s| s.cards.iter().filter(|c| c.selectable).map(|c| c.id.clone())).collect();
-    // Which cards are on screen or a screen away from it, from where the
-    // grid was last painted: only those are built whole, and only those get
-    // a live preview. The page's offset is not read here: a page whose
-    // content does not depend on it scrolls from its cached layer.
-    let port = state.scroll.bounds();
-    let (port_top, port_h) = if port.size.height > px(0.) { (f32::from(port.top()), f32::from(port.size.height)) } else { (0., f32::from(window.viewport_size().height)) };
-    let grid_top = state.painted.get().map_or(port_top, |b| f32::from(b.top()));
-    state.built_at.set(grid_top);
-    let within = |id: &SharedString, margin: f32| layout.span(id, view).is_some_and(|(top, bottom)| grid_top + bottom > port_top - margin && grid_top + top < port_top + port_h + margin);
-    let near = |id: &SharedString| within(id, port_h);
-    // Where the page was last drawn plus a little: a card about to show
-    // draws its preview one frame early rather than one late.
-    let on_screen = |id: &SharedString| within(id, port_h / 4.);
+    let selecting = !state.selected().is_empty();
+    let port = state.viewport(window);
     let card_w = card_width(width);
-    // In the list every row keeps a second column when any row has one, so
-    // the columns line up.
-    let two_columns = sections.iter().flat_map(|s| s.cards.iter()).any(|c| c.lines().len() > 1);
     state.scrolls.borrow_mut().cards.clear();
     if let Some(mini) = &mini {
         mini.pool.borrow_mut().begin_frame();
     }
     let mut body = v_flex().gap(px(SECTION_GAP));
-    for section in sections {
-        let count = section.count.clone().unwrap_or_else(|| section.cards.len().to_string());
-        let vacant = section.cards.is_empty();
+    for (s, section) in sections.into_iter().enumerate() {
+        let slice = layout.window(s, view, port, DRAW_AHEAD);
+        debug_assert_eq!(section.cards.len(), slice.range.len());
+        let count = section.count.unwrap_or_else(|| layout.sections[s].len().to_string());
+        let vacant = layout.sections[s].is_empty();
         let header = h_flex()
             .h(px(HEADER_H))
             .flex_none()
@@ -526,14 +599,9 @@ pub fn render<V: 'static>(grid: Grid<V>, state: &DocGridState, window: &Window, 
             let at_cursor = cursor.as_ref() == Some(&card.id);
             card.selected = card.selectable && state.selection.contains(&card.id);
             let hovered = state.hovered.as_ref() == Some(&card.id);
-            // Far from the screen a card is only its outline: 200 cards
-            // build in the time of a screenful.
-            if !near(&card.id) && !at_cursor {
-                return far_card(view, &p);
-            }
             match view {
                 GridView::Grid => {
-                    let live = mini.as_ref().and_then(|mini| live_thumb(&card, mini, card_w, on_screen(&card.id), &state.scrolls, cx));
+                    let live = mini.as_ref().and_then(|mini| live_thumb(&card, mini, card_w, &state.scrolls, cx));
                     render_card(card, at_cursor, hovered, selecting, live, &state.scrolls, state_of, on_event.clone(), &p, cx)
                 }
                 GridView::List => render_row(card, at_cursor, two_columns, selecting, state_of, on_event.clone(), &p, cx),
@@ -543,7 +611,8 @@ pub fn render<V: 'static>(grid: Grid<V>, state: &DocGridState, window: &Window, 
             GridView::Grid => div().grid().grid_cols(cols as u16).gap(px(GAP)).children(cards),
             GridView::List => v_flex().children(cards),
         };
-        body = body.child(v_flex().child(header).children(section.empty.filter(|_| vacant)).child(items));
+        body = body.child(v_flex().child(header).children(section.empty.filter(|_| vacant))
+            .child(div().pt(px(slice.before)).pb(px(slice.after)).child(items)));
     }
 
     // Views still owed: another frame makes the next few.
@@ -551,9 +620,10 @@ pub fn render<V: 'static>(grid: Grid<V>, state: &DocGridState, window: &Window, 
         window.request_animation_frame();
     }
     let painted = state.painted.clone();
-    let built_at = state.built_at.clone();
+    let inset = state.inset.clone();
+    let scroll = state.scroll.clone();
     let keys = layout.clone();
-    let selectable_ids: Rc<std::collections::HashSet<SharedString>> = Rc::new(selectable);
+    let selectable = move |id: &SharedString| selectable.as_ref().is_none_or(|ids| ids.contains(id));
     let handler = on_event.clone();
     let (scrolls, page, view_id) = (state.scrolls.clone(), state.scroll.clone(), cx.entity_id());
     div()
@@ -568,10 +638,11 @@ pub fn render<V: 'static>(grid: Grid<V>, state: &DocGridState, window: &Window, 
             canvas(
                 move |bounds, _, cx| {
                     painted.set(Some(bounds));
-                    // Half a screen from where the cards were built: build
-                    // them again, before the ones coming into view are needed.
-                    if (f32::from(bounds.top()) - built_at.get()).abs() > port_h / 2. {
-                        built_at.set(f32::from(bounds.top()));
+                    // A filter, resize or jump can clamp the offset during layout.
+                    let actual = f32::from(scroll.bounds().top() - bounds.top());
+                    inset.set(-actual - f32::from(scroll.offset().y));
+                    let actual_height = f32::from(scroll.bounds().size.height);
+                    if (actual - port.top).abs() > DRAW_AHEAD / 2. || (actual_height > 0. && (actual_height - port.height).abs() > 0.5) {
                         cx.notify(view_id);
                     }
                 },
@@ -614,7 +685,7 @@ pub fn render<V: 'static>(grid: Grid<V>, state: &DocGridState, window: &Window, 
                 cx.notify();
                 return;
             }
-            if key == "space" && selectable_ids.contains(&state.cursor.clone().unwrap_or_default()) {
+            if key == "space" && state.cursor.as_ref().is_some_and(|id| selectable(id) && keys.locate(id).is_some()) {
                 if let Some(id) = state.cursor.clone() {
                     cx.stop_propagation();
                     state.press(&id, true, false);
@@ -633,7 +704,7 @@ pub fn render<V: 'static>(grid: Grid<V>, state: &DocGridState, window: &Window, 
             cx.stop_propagation();
             reveal(state, &keys, &next);
             // ⇧ with an arrow extends the selection, as in Finder.
-            if mods.shift && selectable_ids.contains(&next) {
+            if mods.shift && selectable(&next) {
                 if state.selection.anchor.is_none()
                     && let Some(from) = state.cursor.clone()
                 {
@@ -652,9 +723,7 @@ fn now_ms() -> f64 {
 }
 
 /// The live preview of a Markdown card, if it has a head to draw.
-/// A card near the screen has its view made and loaded, ready; one on
-/// screen (`on_screen`) draws it.
-fn live_thumb<V: 'static>(card: &DocCard, mini: &Mini, card_w: f32, on_screen: bool, scrolls: &Rc<RefCell<Scrolls>>, cx: &mut Context<V>) -> Option<LiveThumb> {
+fn live_thumb<V: 'static>(card: &DocCard, mini: &Mini, card_w: f32, scrolls: &Rc<RefCell<Scrolls>>, cx: &mut Context<V>) -> Option<LiveThumb> {
     let Thumb::Page(preview) = &card.thumb else { return None };
     let head = preview.head.as_deref()?;
     let mut pool = mini.pool.borrow_mut();
@@ -667,9 +736,6 @@ fn live_thumb<V: 'static>(card: &DocCard, mini: &Mini, card_w: f32, on_screen: b
     // The view shows the card's window of the page and moves itself.
     let size = gpui_kit::size(px(card_w), px(THUMB_H));
     let view = pool.view(&card.id, preview, head, card.base_dir.clone(), doc_mini::zoom_for(card_w), size, offset, &mini.style, cx)?;
-    if !on_screen {
-        return None;
-    }
     Some(LiveThumb { view: view.into(), offset, max, extent })
 }
 
@@ -847,14 +913,6 @@ fn check_box<V: 'static>(card: &DocCard, group: &SharedString, selecting: bool, 
 
 const CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>"#;
 
-/// A card or row far from the screen: its place and outline, nothing more.
-fn far_card(view: GridView, p: &Palette) -> AnyElement {
-    match view {
-        GridView::Grid => div().min_w_0().h(px(CARD_H)).rounded(px(10.)).border_1().border_color(p.border).bg(if p.dark { p.surface } else { p.background }).into_any_element(),
-        GridView::List => div().h(px(LIST_ROW_H)).into_any_element(),
-    }
-}
-
 /// A line under a card's name: the meta line, or a labelled date.
 fn line_el(line: &Line, missing: bool, p: &Palette) -> AnyElement {
     match line {
@@ -916,8 +974,8 @@ fn render_card<V: 'static>(
         .rounded_t(px(10.))
         .bg(if markdown { paper } else { tray })
         .child(match (&live, &card.thumb) {
-            // Cached: drawn again from its last frame unless it changed, so
-            // moving the page or the preview never builds the document again.
+            // GPUI can reuse a stationary view. When it moves the reader
+            // reuses its prepared text at the new screen position.
             (Some(l), _) => div().absolute().inset_0().child(l.view.clone().cached(StyleRefinement::default().size_full())).into_any_element(),
             // A page off screen, or not read yet: the blank page it will be.
             _ if markdown => div().into_any_element(),
@@ -1327,6 +1385,49 @@ mod tests {
             at = layout.step(at.as_ref(), key);
         }
         at.map(|s| s.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_long_grid_draws_only_whole_rows_near_the_viewport_without_changing_geometry() {
+        let layout = layout(&[19, 181, 10_003], 5);
+        for origin in [-8., 720., 9_400., 48_000., 486_000., 600_000.] {
+            let port = super::Viewport { top: origin, height: 1000. };
+            let mut drawn = 0;
+            for (s, ids) in layout.sections.iter().enumerate() {
+                let slice = layout.window(s, GridView::Grid, port, 96.);
+                drawn += slice.range.len();
+                if slice.range.start == ids.len() {
+                    assert!(slice.range.is_empty(), "fully skipped partial last row");
+                    assert_eq!(slice.after, 0.);
+                } else {
+                    assert_eq!(slice.range.start % 5, 0);
+                }
+                assert!(slice.range.end == ids.len() || slice.range.end.is_multiple_of(5));
+                let height = |n: usize| (n.div_ceil(5) as f32 * (CARD_H + GAP) - GAP).max(0.);
+                assert_eq!(slice.before + height(slice.range.len()) + slice.after, height(ids.len()));
+                for i in [0, 1, 200, 800, 10_002] {
+                    if let Some(id) = ids.get(i) {
+                        let (top, bottom) = layout.span(id, GridView::Grid).unwrap();
+                        if bottom > origin && top < origin + port.height {
+                            assert!(slice.range.contains(&i));
+                        }
+                    }
+                }
+            }
+            assert!(drawn <= 35, "{drawn} cards drawn");
+        }
+    }
+
+    #[test]
+    fn a_list_can_jump_past_the_old_limit_and_back_without_losing_its_place() {
+        let mut layout = layout(&[1250], 1);
+        layout.headed = false;
+        let port = super::Viewport { top: 1200. * 36., height: 360. };
+        let slice = layout.window(0, GridView::List, port, 0.);
+        assert_eq!(slice.range, 1200..1210);
+        assert_eq!((slice.before, slice.after), (1200. * 36., 40. * 36.));
+        assert_eq!(walk(&layout, "d1201", &["end", "up"]), "d1249");
+        assert_eq!(walk(&layout, "d1201", &["home"]), "d1");
     }
 
     #[test]

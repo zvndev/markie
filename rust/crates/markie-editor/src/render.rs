@@ -6,7 +6,7 @@ use gpui_kit::component::{ActiveTheme, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::element::{Deco, LeafElement, LeafKey};
+use super::element::{Deco, LeafKey, PreparedLeaf};
 use super::layout::{Align, LeafSpec, Seg, SegKind, SegStyle};
 use super::media::{self, Source};
 use super::{CONTEXT, RichView};
@@ -14,13 +14,13 @@ use markie_rich::edit::Unit;
 use markie_rich::editor::Pos;
 use markie_core::markdown_style::Resolved;
 use markie_rich::model::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::md::{self, Bullet, HeadingRule};
 
 /// Sizes and colours for one frame: the `.markdown-body` rules of
 /// `globals.css`, with the template's typography (`style.rs`).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Look {
     /// The body size, zoom included (`--doc-font-size`).
     pub size: f32,
@@ -80,6 +80,32 @@ const QUOTE_RULE: u32 = 0xc084fc;
 /// Unmeasured blocks away from the screen drawn per frame while a document
 /// is still being measured.
 const UNMEASURED_PER_FRAME: usize = 48;
+
+/// A moving card misses GPUI's absolute-bounds cache. Keep just the text
+/// work for its first leaves, not any frame's elements or hit coordinates.
+pub(super) struct ThumbnailLeaves {
+    version: u64,
+    look: Look,
+    width: Pixels,
+    entries: HashMap<LeafKey, PreparedLeaf>,
+}
+
+impl ThumbnailLeaves {
+    const LIMIT: usize = 24;
+
+    fn prepare<'a>(slot: &'a mut Option<Box<Self>>, version: u64, look: &Look, width: Pixels) -> &'a mut Self {
+        if slot.as_ref().is_some_and(|c| c.version != version || c.width != width || c.look != *look) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| Box::new(Self { version, look: look.clone(), width, entries: HashMap::new() }))
+    }
+
+    fn remember(&mut self, key: LeafKey, leaf: &PreparedLeaf) {
+        if self.entries.len() < Self::LIMIT {
+            self.entries.insert(key, leaf.clone());
+        }
+    }
+}
 
 impl Look {
     pub(crate) fn base(&self, size: f32) -> SegStyle {
@@ -436,6 +462,11 @@ impl RichView {
         }
         let theme = cx.theme().clone();
         let look = self.look(&theme, window);
+        if self.read_only && self.thumbnail.is_some() {
+            ThumbnailLeaves::prepare(&mut self.thumbnail_leaves, self.editor.version, &look, viewport.size.width);
+        } else {
+            self.thumbnail_leaves = None;
+        }
         if look.md.choice("headingNumbers") == "outline" {
             self.count_sections();
         }
@@ -495,6 +526,18 @@ impl RichView {
             let height = self.heights.get(b).copied().flatten();
             let near = match height {
                 Some(ht) => y + ht >= lo && y <= hi,
+                // A card is a small window, not a request to lay out its
+                // entire document. Measure through the window plus two
+                // estimated blocks, including a skipped prefix on a jump.
+                // Later blocks are measured when the preview itself moves.
+                None if self.thumbnail.is_some() => {
+                    let measure = y <= hi + px(60.);
+                    // Incorporate the real heights on the next frame even
+                    // when the page is stationary. Short blocks may expose
+                    // more lines. Do not wake for the rest of the document.
+                    more_to_measure |= measure;
+                    measure
+                }
                 None if y + px(30.) >= lo && y <= hi => true,
                 None if unmeasured_budget > 0 => {
                     unmeasured_budget -= 1;
@@ -1830,9 +1873,18 @@ impl RichView {
         d
     }
 
+    fn thumbnail_leaf(&self, key: LeafKey, look: &Look, cx: &App) -> Option<AnyElement> {
+        let leaf = self.thumbnail_leaves.as_ref()?.entries.get(&key)?;
+        let deco = self.deco(key, leaf.spec.len, look, cx);
+        Some(div().w_full().child(leaf.clone().element(key, deco, self.store.clone())).into_any_element())
+    }
+
     /// A paragraph, heading or cell: styled runs, inline formulas, breaks.
     #[allow(clippy::too_many_arguments)]
     fn rich_leaf(&mut self, key: LeafKey, look: &Look, base: SegStyle, line_height: f32, align: Align, extras: LeafExtras, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(el) = self.thumbnail_leaf(key, look, cx) {
+            return el;
+        }
         let units = self.editor.units(key.0, key.1);
         let mut segs = self.leaf_segs(&units, look, &base);
         let len = units.len();
@@ -1853,12 +1905,16 @@ impl RichView {
             }
         }
         let spec = LeafSpec { segs, base, line_height, align, len, indent: px(extras.indent), prefix: extras.prefix, snap: look.snap };
-        let el = LeafElement::new(key, spec, deco, self.store.clone());
+        let leaf = PreparedLeaf::new(spec, self.thumbnail.is_some());
         // Inline formulas open their source on a click.
         let math_at: Vec<usize> = units.iter().enumerate().filter(|(_, u)| matches!(u, Unit::Atom(Inline::Math { .. }))).map(|(i, _)| i).collect();
         if math_at.is_empty() {
-            return div().w_full().child(el).into_any_element();
+            if let Some(cache) = &mut self.thumbnail_leaves {
+                cache.remember(key, &leaf);
+            }
+            return div().w_full().child(leaf.element(key, deco, self.store.clone())).into_any_element();
         }
+        let el = leaf.element(key, deco, self.store.clone());
         let pos = Pos::new(key.0, key.1, 0);
         div()
             .w_full()
@@ -1947,6 +2003,9 @@ impl RichView {
     /// other text; the formula field turns it off (`rich-math.ts`).
     #[allow(clippy::too_many_arguments)]
     fn plain_leaf(&mut self, key: LeafKey, look: &Look, size: f32, line_height: f32, color: Hsla, spell: bool, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(el) = self.thumbnail_leaf(key, look, cx) {
+            return el;
+        }
         let units = self.editor.units(key.0, key.1);
         let text: String = units.iter().map(|u| u.display()).collect();
         let mut base = look.base(size);
@@ -1975,7 +2034,11 @@ impl RichView {
             deco.misspelled = self.misspelled(key, &units, cx);
         }
         let spec = LeafSpec { segs, base, line_height, align: Align::Left, len, indent: px(0.), prefix: None, snap: look.snap };
-        div().w_full().child(LeafElement::new(key, spec, deco, self.store.clone())).into_any_element()
+        let leaf = PreparedLeaf::new(spec, self.thumbnail.is_some());
+        if let Some(cache) = &mut self.thumbnail_leaves {
+            cache.remember(key, &leaf);
+        }
+        div().w_full().child(leaf.element(key, deco, self.store.clone())).into_any_element()
     }
 }
 
@@ -2170,6 +2233,38 @@ mod tests {
             scale: 2.,
             unshared_links: Default::default(),
         }
+    }
+
+    #[test]
+    fn thumbnail_reuses_leaves_only_for_the_same_text_and_appearance() {
+        use super::{Align, LeafSpec, PreparedLeaf, ThumbnailLeaves};
+        use gpui_kit::px;
+        let mut l = look("compact");
+        let leaf = PreparedLeaf::new(LeafSpec {
+            segs: vec![], base: l.base(l.size), line_height: l.line_height, align: Align::Left,
+            len: 0, indent: px(0.), prefix: None, snap: l.snap,
+        }, true);
+        let mut cache = None;
+        let mut prepare = |version, look: &Look, width| {
+            let leaves = ThumbnailLeaves::prepare(&mut cache, version, look, px(width));
+            let hit = leaves.entries.contains_key(&(0, 0));
+            for i in 0..200 {
+                leaves.remember((i, 0), &leaf);
+            }
+            assert_eq!(leaves.entries.len(), ThumbnailLeaves::LIMIT);
+            hit
+        };
+        assert!(!prepare(1, &l, 200.));
+        assert!(prepare(1, &l, 200.), "page translation does not affect wrapping");
+        assert!(!prepare(2, &l, 200.));
+        assert!(!prepare(2, &l, 220.));
+        l.scale = 1.;
+        assert!(!prepare(2, &l, 220.));
+        l.zoom = 0.4;
+        assert!(!prepare(2, &l, 220.));
+        l.fg = l.muted;
+        assert!(!prepare(2, &l, 220.));
+        assert!(!prepare(2, &look("spacious"), 220.));
     }
 
     #[test]

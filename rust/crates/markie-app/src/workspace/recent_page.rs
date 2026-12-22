@@ -35,7 +35,7 @@ use super::projects::DragItems;
 use super::source::{EditSelectAll, EditUndo};
 use crate::actions::{NewDocument, Open};
 use markie_core::projects::folders::Item;
-use crate::library::{LibraryTab, SortOrder};
+use crate::library::{Library, LibraryTab, SortOrder};
 use crate::themes::{self, Palette};
 
 /// The registry settings that remember grid or list on each page.
@@ -101,11 +101,51 @@ pub(super) fn group_of(opened_ms: f64, now: chrono::DateTime<chrono::Local>) -> 
 
 /// Rows in their groups, the order inside each kept. Empty groups are left out.
 pub(super) fn grouped(times: &[f64], now: chrono::DateTime<chrono::Local>) -> Vec<(Group, Vec<usize>)> {
-    Group::ALL
-        .into_iter()
-        .map(|g| (g, (0..times.len()).filter(|i| group_of(times[*i], now) == g).collect::<Vec<_>>()))
-        .filter(|(_, rows)| !rows.is_empty())
-        .collect()
+    let mut groups = Group::ALL.map(|g| (g, Vec::new()));
+    for (i, time) in times.iter().enumerate() {
+        groups[group_of(*time, now) as usize].1.push(i);
+    }
+    groups.into_iter().filter(|(_, rows)| !rows.is_empty()).collect()
+}
+
+/// The whole filtered history stays navigable. Only regroup on a data,
+/// query, column-count or day change, never for a scroll tick.
+#[derive(Default)]
+pub(super) struct RecentOrder {
+    revision: u64,
+    day: chrono::NaiveDate,
+    groups: Vec<(Option<Group>, Vec<usize>)>,
+    layout: Rc<doc_grid::Layout>,
+    has_created: bool,
+}
+
+impl RecentOrder {
+    fn sync(&mut self, recent: &Library, columns: usize, now: chrono::DateTime<chrono::Local>) {
+        if self.revision == recent.revision() && self.day == now.date_naive() && self.layout.columns == columns {
+            return;
+        }
+        let doc = |i: usize| recent.doc(&recent.hits()[i]);
+        let headed = groups_by_time(recent.tab, recent.sort);
+        let groups: Vec<_> = if headed {
+            let times: Vec<_> = recent.hits().iter().map(|hit| recent.opened_ms(&recent.doc(hit).path)).collect();
+            grouped(&times, now).into_iter().map(|(g, rows)| (Some(g), rows)).collect()
+        } else {
+            vec![(None, (0..recent.hits().len()).collect())]
+        };
+        let sections = groups.iter().map(|(_, rows)| {
+            rows.iter().map(|&i| SharedString::from(doc(i).path.to_string_lossy().into_owned())).collect()
+        }).collect();
+        let has_created = recent.hits().iter().any(|hit| recent.created_ms(&recent.doc(hit).path).is_some());
+        *self = Self { revision: recent.revision(), day: now.date_naive(), groups,
+            layout: Rc::new(doc_grid::Layout { sections, columns, headed }), has_created };
+    }
+
+    fn previews(&self, port: doc_grid::Viewport) -> impl Iterator<Item = usize> + '_ {
+        self.groups.iter().enumerate().flat_map(move |(s, (_, rows))| {
+            let slice = self.layout.window(s, GridView::Grid, port, port.height);
+            rows[slice.range].iter().copied()
+        })
+    }
 }
 
 /// Whether the list is in time order, so grouping by time reads right: the
@@ -219,12 +259,20 @@ impl Workspace {
             self.sync_cloud_previews(cx);
         }
         if open && self.shell.view == LeftView::Recent {
+            let grid = &self.shell.recent_grid;
+            let width = page_width(f32::from(window.viewport_size().width));
+            let cols = if grid.view == GridView::List { 1 } else { doc_grid::columns(width) };
+            self.shell.recent_order.sync(&self.shell.recent, cols, chrono::Local::now());
+            // With no hits the empty state replaces the grid. Range and
+            // select-all must still see the new (empty) order.
+            grid.set_order(self.shell.recent_order.layout.clone());
+            if grid.view == GridView::List {
+                return;
+            }
             let wants: Vec<(Want, PathBuf, markie_core::formats::FormatKind)> = {
                 let recent = &self.shell.recent;
-                recent
-                    .hits()
-                    .iter()
-                    .map(|hit| recent.doc(hit))
+                self.shell.recent_order.previews(grid.viewport(window))
+                    .map(|i| recent.doc(&recent.hits()[i]))
                     .filter(|doc| !recent.is_missing(&doc.path))
                     .map(|doc| (Want::file(&doc.path, doc.mtime_ms, doc.size), doc.path.clone(), doc.format))
                     .collect()
@@ -245,14 +293,16 @@ impl Workspace {
         }
         let keep: std::collections::HashSet<String> = wants.iter().map(|(want, ..)| want.key.clone()).collect();
         self.shell.previews.trim(&keep);
-        let jobs: Vec<_> = wants.into_iter().filter(|(want, ..)| owed.contains(want)).collect();
+        let owed: std::collections::HashSet<_> = owed.into_iter().map(|w| w.key).collect();
+        let jobs: Vec<_> = wants.into_iter().filter(|(want, ..)| owed.contains(&want.key)).collect();
+        let epoch = self.shell.previews.file_epoch();
         cx.spawn(async move |this, cx| {
             for chunk in jobs.chunks(24) {
                 let chunk = chunk.to_vec();
                 let built = cx.background_spawn(async move { doc_preview::build_files(chunk) }).await;
                 let landed = this.update(cx, |this, cx| {
                     for (want, preview) in built {
-                        this.shell.previews.put(want, preview);
+                        this.shell.previews.finish_file(epoch, want, preview);
                     }
                     cx.notify();
                 });
@@ -315,6 +365,7 @@ impl Workspace {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(NewDocument), cx)),
             );
 
+        let selected = self.shell.recent_grid.selected();
         let body: AnyElement = if !self.shell.lists_loaded {
             doc_grid::skeleton(width, doc_grid::columns(width) * 2, &p).into_any_element()
         } else if shown == 0 {
@@ -336,9 +387,14 @@ impl Workspace {
                 .into_any_element()
         } else {
             let current = self.doc.as_ref().filter(|d| !d.untitled).map(|d| d.path.clone());
-            let docs: Vec<_> = recent.hits().iter().map(|hit| recent.doc(hit)).collect();
+            let order = &self.shell.recent_order;
+            let grid = &self.shell.recent_grid;
+            let port = grid.viewport(window);
+            let multi_drag = (selected.len() > 1).then(|| {
+                DragItems::new(selected.iter().map(|id| Item::File(id.to_string())).collect(), &|_| String::new())
+            });
             let card = |i: usize| {
-                let doc = docs[i];
+                let doc = recent.doc(&recent.hits()[i]);
                 let missing = recent.is_missing(&doc.path);
                 let mut card = DocCard::new(doc.path.to_string_lossy().into_owned(), doc.name.clone(), doc.format);
                 card.meta = if missing { "Missing on disk".into() } else { SharedString::default() };
@@ -346,23 +402,21 @@ impl Workspace {
                 if !shows_created(self.shell.recent_grid.view, width) {
                     card.dates.truncate(1);
                 }
-                card.base_dir = doc.path.parent().map(Path::to_path_buf);
-                card.thumb = if missing { Thumb::Tile } else { self.file_thumb(&doc.path, doc.mtime_ms, doc.size) };
+                if !missing && grid.view == GridView::Grid {
+                    card.base_dir = doc.path.parent().map(Path::to_path_buf);
+                    card.thumb = self.file_thumb(&doc.path, doc.mtime_ms, doc.size);
+                }
                 card.missing = missing;
                 card.openable = !missing;
                 card.current = current.as_deref() == Some(doc.path.as_path());
                 card.menu_open = self.shell.row_menu.as_ref().is_some_and(|(open, _)| *open == doc.path);
                 card.action = missing.then(|| "Remove".into());
                 card.selectable = true;
-                let carried: Vec<Item> = if self.shell.recent_grid.selection.contains(&card.id) && self.shell.recent_grid.selection.items.len() > 1 {
-                    self.shell.recent_grid.selected().into_iter().map(|id| Item::File(id.to_string())).collect()
-                } else {
-                    vec![Item::File(doc.path.to_string_lossy().into_owned())]
-                };
-                card.drag = (!missing).then(|| DragItems::new(carried, &|i| match i {
-                    Item::File(p) => Path::new(p).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    Item::Folder(_) => String::new(),
-                }));
+                if !missing {
+                    let drag = multi_drag.as_ref().filter(|_| grid.selection.contains(&card.id)).cloned()
+                        .unwrap_or_else(|| DragItems::new(vec![Item::File(card.id.to_string())], &|_| doc.name.clone()));
+                    card.drag = Some(drag);
+                }
                 if self.shell.stars.contains(&doc.path) {
                     card.marks.push(Mark::new("markie/star.svg", MarkTone::Yellow, "Starred"));
                 }
@@ -372,13 +426,11 @@ impl Workspace {
                 }
                 card
             };
-            let sections = if groups_by_time(recent.tab, recent.sort) {
-                let times: Vec<f64> = docs.iter().map(|d| recent.opened_ms(&d.path)).collect();
-                grouped(&times, now).into_iter().map(|(group, rows)| Section::new(Some(group.label()), rows.into_iter().map(card).collect())).collect()
-            } else {
-                vec![Section::new(None, (0..docs.len()).map(card).collect())]
-            };
-            doc_grid::render(
+            let sections = order.groups.iter().enumerate().map(|(s, (group, rows))| {
+                let slice = order.layout.window(s, grid.view, port, doc_grid::DRAW_AHEAD);
+                Section::new(group.map(Group::label), rows[slice.range].iter().copied().map(card).collect())
+            }).collect();
+            doc_grid::render_windowed(
                 Grid {
                     id: "recent-grid",
                     sections,
@@ -387,14 +439,14 @@ impl Workspace {
                     on_event: Rc::new(|this: &mut Self, id, event, window, cx| this.recent_card_event(id, event, window, cx)),
                     mini: Some(doc_grid::Mini { pool: self.shell.recent_minis.clone(), style: super::rich::doc_style(cx) }),
                 },
-                &self.shell.recent_grid,
+                doc_grid::Cells { layout: order.layout.clone(), selectable: None, two_columns: order.has_created && shows_created(grid.view, width) },
+                grid,
                 window,
                 &p,
                 cx,
             )
         };
 
-        let selected = self.shell.recent_grid.selected();
         v_flex()
             .id("recent-page")
             .size_full()
@@ -628,7 +680,7 @@ impl Workspace {
 impl Workspace {
     /// The Recent page for a scene. `{recents, tab?: "starred", view?: "list",
     /// filter?, type?: "markdown", sort?: "name", cursor?: n, menu?: "type" |
-    /// "sort" | "row"}`. Ready once the rows and their thumbnails are in.
+    /// "sort" | "row", scroll_y?: points}`. Wait for nearby previews only.
     pub(super) fn scene_recent(&mut self, args: &serde_json::Value, step: &mut usize, launch: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let text = |key: &str| args.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
         let wanted = args.get("recents").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
@@ -677,13 +729,13 @@ impl Workspace {
             return false;
         }
         let recent = &self.shell.recent;
-        let owed = recent.hits().iter().map(|hit| recent.doc(hit)).any(|doc| {
-            !recent.is_missing(&doc.path) && self.shell.previews.lookup(&Want::file(&doc.path, doc.mtime_ms, doc.size)) == Lookup::Owed
-        });
-        if owed {
+        if !self.scene_bench_settled() {
             return false;
         }
         if *step == 2 {
+            if let Some(y) = args.get("scroll_y").and_then(serde_json::Value::as_f64) {
+                self.shell.recent_grid.scroll.set_offset(point(px(0.), px(-y.max(0.) as f32)));
+            }
             let ids: Vec<SharedString> = recent.hits().iter().map(|hit| SharedString::from(recent.doc(hit).path.to_string_lossy().into_owned())).collect();
             if let Some(n) = args.get("cursor").and_then(serde_json::Value::as_u64) {
                 self.shell.recent_grid.cursor = ids.get(n as usize).cloned();
@@ -732,8 +784,7 @@ impl Workspace {
 
     /// Whether every card on screen has its thumbnail.
     pub(super) fn scene_bench_settled(&self) -> bool {
-        let recent = &self.shell.recent;
-        !self.shell.recent_minis.borrow().owed() && recent.hits().iter().take(24).map(|hit| recent.doc(hit)).all(|doc| recent.is_missing(&doc.path) || self.shell.previews.lookup(&Want::file(&doc.path, doc.mtime_ms, doc.size)) != Lookup::Owed)
+        self.shell.recent_grid.view == GridView::List || (!self.shell.recent_minis.borrow().owed() && !self.shell.previews.busy())
     }
 }
 
@@ -916,6 +967,30 @@ mod tests {
         assert_eq!(names(&lib), ["notes.md"]);
         lib.set_tab(LibraryTab::Recent);
         assert_eq!(lib.total(), 4);
+    }
+
+    #[test]
+    fn only_nearby_history_requests_previews_even_after_a_jump_or_an_equal_size_filter_change() {
+        use crate::library::Library;
+        use super::{RecentOrder, doc_grid::Viewport};
+        let mut lib = Library::default();
+        lib.set_tab(LibraryTab::Recent);
+        let dir = tempfile::tempdir().unwrap();
+        lib.set_lists((0..1250).map(|n| dir.path().join(format!("note-{n}.md"))).collect(), vec![]);
+        let now = at(2026, 11, 23, 15, 0);
+        let mut order = RecentOrder::default();
+        order.sync(&lib, 5, now);
+        let window = |top| Viewport { top, height: 1000. };
+        assert!(order.previews(window(0.)).count() < 50);
+        let tail: Vec<_> = order.previews(window(59_100.)).collect();
+        assert!(tail.len() < 50);
+        assert_eq!(tail.last(), Some(&1249));
+        lib.set_text("note-1249.md");
+        order.sync(&lib, 5, now);
+        assert!(order.layout.sections[0][0].ends_with("note-1249.md"));
+        lib.set_text("note-1248.md");
+        order.sync(&lib, 5, now);
+        assert!(order.layout.sections[0][0].ends_with("note-1248.md"));
     }
 
     #[test]

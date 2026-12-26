@@ -93,6 +93,7 @@ test("real composition links mailbox, claims canonical shares, signs into canoni
   const flow = await aliasStart.json();
   const alias = await request("/api/account/identities/sign-in/verify", undefined, { ...flow, expiresInSeconds: undefined, code: sent.at(-1)!.code });
   assert.equal(alias.status, 200); const { token } = await alias.json();
+  assert.equal(alias.headers.get("set-cookie"), null, "a bearer client must not replace a browser session");
   assert.equal((await (await request("/api/me", token)).json()).user.id, owner.id);
   const areas = (await (await request("/api/account/cloud-areas", owner.token)).json()).areas;
   assert.ok(areas.some((area: { identityId?: string }) => area.identityId === identity.id));
@@ -100,6 +101,103 @@ test("real composition links mailbox, claims canonical shares, signs into canoni
   assert.equal((await (await request("/api/me", token)).json()).user, null);
   assert.equal((await (await request("/api/me", owner.token)).json()).user.id, owner.id);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM "user"').get().n, 1);
+});
+
+test("the hosted sign-in form uses the verified email flow without putting its proof in the URL", async () => {
+  const page = await app.request("/auth/web-signin?next=%2Fd%2Fexample");
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /\/api\/account\/identities\/sign-in\/start/);
+  assert.match(html, /\/api\/account\/identities\/sign-in\/verify/);
+  assert.match(html, /location\.replace\(next\)/);
+  assert.doesNotMatch(html, /localStorage|sessionStorage|location\.hash|\.token\b/);
+});
+
+test("only same-origin web verification sets a cookie, including the first sign-in", async () => {
+  const email = "cookie-flow@example.test", origin = process.env.BETTER_AUTH_URL!;
+  const verify = async (headers: Record<string, string>, wrongCode = false) => {
+    const start = await request("/api/account/identities/sign-in/start", undefined, { email });
+    assert.equal(start.status, 200);
+    const { challengeId, flowId } = await start.json();
+    const actual = sent.at(-1)!.code;
+    const code = wrongCode ? (actual === "123456" ? "654321" : "123456") : actual;
+    return app.request(origin + "/api/account/identities/sign-in/verify", {
+      method: "POST", headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ challengeId, flowId, code }),
+    });
+  };
+  const fresh = await verify({ origin, "sec-fetch-site": "same-origin" });
+  assert.equal(fresh.status, 200);
+  const cookie = fresh.headers.get("set-cookie")?.split(";")[0];
+  assert.ok(cookie);
+  const session = await app.request("/api/auth/get-session", { headers: { cookie } });
+  assert.equal((await session.json()).user.email, email);
+  const bad = await verify({ origin }, true);
+  assert.equal(bad.status, 400);
+  assert.equal(bad.headers.get("set-cookie"), null);
+  for (const headers of [{}, { origin, "sec-fetch-site": "cross-site" }, { origin, authorization: "Bearer native" }] as Record<string, string>[]) {
+    const result = await verify(headers);
+    assert.equal(result.status, 200);
+    assert.ok((await result.json()).token);
+    assert.equal(result.headers.get("set-cookie"), null);
+  }
+});
+
+test("web sign-in with either verified email opens the same private links from independent browsers", async () => {
+  const primary = await signUpVerified(app, { name: "Reader", email: "reader-main@example.test" });
+  const alias = await addAlias(primary.token, "reader-other@example.test");
+  const sender = await signUpVerified(app, { name: "Sender", email: "web-sender@example.test" });
+  const origin = process.env.BETTER_AUTH_URL!;
+  const browser = (path: string, cookie: string) => app.request(origin + path, { headers: { cookie } });
+  const login = async (email: string) => {
+    const start = await request("/api/account/identities/sign-in/start", undefined, { email });
+    assert.equal(start.status, 200);
+    const { challengeId, flowId } = await start.json();
+    const verify = () => app.request(origin + "/api/account/identities/sign-in/verify", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin, "sec-fetch-site": "same-origin" },
+      body: JSON.stringify({ challengeId, flowId, code: sent.at(-1)!.code }),
+    });
+    const result = await verify();
+    assert.equal(result.status, 200);
+    const set = result.headers.get("set-cookie");
+    assert.ok(set, "web verification must persist the session on the API origin");
+    assert.match(set, /HttpOnly/i);
+    assert.match(set, /SameSite=Lax/i);
+    assert.doesNotMatch(set, /Domain=/i);
+    assert.match(set, /Path=\//i);
+    const replay = await verify();
+    assert.equal(replay.status, 400);
+    assert.equal(replay.headers.get("set-cookie"), null);
+    return set.split(";")[0];
+  };
+  const one = await login(primary.email);
+  const two = await login(alias.email);
+  assert.notEqual(one, two);
+  for (const [email, cookie] of [[alias.email, one], [primary.email, two]]) {
+    const docId = randomUUID(), content = "# Only the intended recipient";
+    const created = await request(`/api/docs/${docId}`, sender.token, {
+      name: "Shared.md", content, hash: createHash("sha256").update(content).digest("hex"), baseVersion: 0,
+    }, "PUT");
+    assert.equal(created.status, 200);
+    assert.equal((await request(`/api/docs/${docId}/shares`, sender.token, { email, role: "viewer" })).status, 200);
+    if (email === alias.email) {
+      assert.equal((await browser(`/api/docs/${docId}`, cookie)).status, 404, "sender must still be accepted");
+      assert.equal((await request(`/api/people/${sender.id}/accept`, primary.token, {})).status, 200);
+    }
+    const session = await (await browser("/api/auth/get-session", cookie)).json();
+    assert.equal(session.user.id, primary.id);
+    const onward = await browser(`/auth/web-signin?next=/d/${docId}`, cookie);
+    assert.equal(onward.headers.get("location"), `/d/${docId}`);
+    assert.equal((await browser(`/d/${docId}`, cookie)).status, 200);
+    const loaded = await (await browser(`/api/docs/${docId}`, cookie)).json();
+    assert.equal(loaded.doc.content, content);
+    assert.equal(loaded.doc.role, "viewer");
+  }
+  const unlink = await request(`/api/account/identities/${alias.id}`, primary.token, { proofId: await proof(primary.token, "email-remove") }, "DELETE");
+  assert.equal(unlink.status, 200);
+  assert.equal(await (await browser("/api/auth/get-session", two)).json(), null);
+  assert.equal((await (await browser("/api/auth/get-session", one)).json()).user.id, primary.id);
 });
 
 test("new verification mail fails closed without logging when delivery is unavailable", async () => {

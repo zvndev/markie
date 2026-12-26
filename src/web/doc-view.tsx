@@ -14,7 +14,7 @@
 import "./doc-view.css";
 import "@/components/documents/document-workspace.css";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { getAuthToken } from "@/lib/auth-client";
+import { getAuthToken, peopleClient, type ShareRequest } from "@/lib/auth-client";
 import { compileDarkmownPreview } from "@/lib/darkmown/preview";
 import { darkmownFrameSandbox, projectDarkmownTheme } from "@/lib/darkmown/frame";
 import { exportRichDocument, type RichDocument } from "@/lib/office/rich-document";
@@ -34,7 +34,7 @@ import { useBarVisibility } from "./bar-visibility";
 import { loadDocLinks, loadDocLook, SessionEndedError, type EditorKind } from "./cloud";
 import { pinnedTypeVars } from "./view-theme";
 import { viewSignInHref, type ViewRoute } from "./routes";
-import type { WebSessionUser } from "./session";
+import { checkReaderSession, readerSessionChannel, type WebSessionUser } from "./session";
 import { memberAssetUrl, parseViewLinks, publicAssetUrl, viewHtml, type AssetUrl, type ViewLinks } from "./view-content";
 import { loadDoc } from "./web-document";
 import { WebExportMenu, type WebExportSource } from "./web-export";
@@ -61,6 +61,7 @@ type ViewState =
   | { state: "loading" }
   | { state: "signed-out" }
   | { state: "no-access" }
+  | { state: "pending"; sender: ShareRequest["sender"] }
   | { state: "gone" }
   | { state: "error"; message: string }
   | { state: "ready"; doc: ViewDoc };
@@ -78,11 +79,19 @@ export function publicKind(format: string): EditorKind {
 async function loadMember(id: string, apiOrigin: string, user: WebSessionUser | null): Promise<ViewState> {
   if (!user) return { state: "signed-out" };
   try {
-    // Asked alongside the document rather than after it; it never throws.
-    const links = loadDocLinks(id);
-    const look = loadDocLook(id);
     const doc = await loadDoc(id);
-    if (!doc) return { state: "no-access" };
+    if (!doc) {
+      // Only this recipient's own requests may identify the sender. An
+      // unknown ID and a document shared with someone else still look alike.
+      const list = await peopleClient.requests(id);
+      if (!list) return { state: "error", message: "Couldn't check your sharing requests. Try again." };
+      const pending = list.requests.find((r) => r.docId === id);
+      return pending ? { state: "pending", sender: pending.sender } : { state: "no-access" };
+    }
+    // The first read can claim an invitation. Links and the pinned look
+    // must see that grant, not race it and silently disappear until reload.
+    const [links, look] = doc.store === "docs" && doc.kind === "markdown"
+      ? await Promise.all([loadDocLinks(id), loadDocLook(id)]) : [null, null];
     // A Word, RTF or ODT file Markie keeps read-only to protect what it can't
     // edit (a table in an RTF, say) opens read-only in the editor too, so it
     // is not offered for editing here.
@@ -95,8 +104,7 @@ async function loadMember(id: string, apiOrigin: string, user: WebSessionUser | 
         // Only the text store has per-document assets (server/src/assets.ts)
         // and links to other documents (server/src/doc-links.ts).
         assetUrl: doc.store === "docs" ? memberAssetUrl(apiOrigin, id) : null,
-        links: doc.store === "docs" && doc.kind === "markdown" ? await links : null,
-        look: doc.store === "docs" && doc.kind === "markdown" ? await look : null,
+        links, look,
       },
     };
   } catch (error) {
@@ -198,6 +206,7 @@ export const VIEW_TITLES: Record<ViewState["state"], string> = {
   loading: "Opening document",
   "signed-out": "Sign in to read this",
   "no-access": "Can't open this document",
+  pending: "Share request",
   gone: "Link no longer available",
   error: "Couldn't open this document",
   ready: "Document",
@@ -227,9 +236,12 @@ export interface DocViewProps {
   user: WebSessionUser | null;
   /** Opens the editor on this id, in place. */
   onEdit: (id: string) => void;
+  onSessionChange?: () => void;
 }
 
-export function DocView({ route, apiOrigin, user, onEdit }: DocViewProps) {
+const reloadSession = () => window.location.reload();
+
+export function DocView({ route, apiOrigin, user, onEdit, onSessionChange = reloadSession }: DocViewProps) {
   const [view, setView] = useState<ViewState>({ state: "loading" });
   const [reload, setReload] = useState(0);
   const bar = useBarVisibility("view");
@@ -286,21 +298,78 @@ export function DocView({ route, apiOrigin, user, onEdit }: DocViewProps) {
       </nav>
     </header>}
 
-    <ViewBody view={view} html={html} markdownStyle={pinnedStyle} type={lookType} signIn={signIn} user={user} apiOrigin={apiOrigin} route={route} onRetry={() => setReload((n) => n + 1)} />
+    {view.state === "signed-out" || view.state === "no-access" || view.state === "pending"
+      ? route.kind === "member" && <BlockedMember key={routeKey} id={route.id} view={view} apiOrigin={apiOrigin} user={user} onSessionChange={onSessionChange} onRetry={() => setReload((n) => n + 1)} />
+      : <ViewBody view={view} html={html} markdownStyle={pinnedStyle} type={lookType} onRetry={() => setReload((n) => n + 1)} />}
   </div>;
 }
 
-function ViewBody({ view, html, markdownStyle, type, signIn, user, apiOrigin, route, onRetry }: {
-  view: ViewState; html: string | null; markdownStyle: unknown; type: Record<string, string> | null; signIn: string | null; user: WebSessionUser | null; apiOrigin: string; route: ViewRoute; onRetry: () => void;
+type BlockedView = Extract<ViewState, { state: "signed-out" | "no-access" | "pending" }>;
+
+function BlockedMember({ id, view, user, apiOrigin, onSessionChange, onRetry }: {
+  id: string; view: BlockedView; user: WebSessionUser | null; apiOrigin: string; onSessionChange: () => void; onRetry: () => void;
 }) {
-  if (view.state === "loading") return <p role="status" className="markie-view-notice">Opening document…</p>;
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const active = useRef(false);
+  const checking = useRef(false);
+  const check = useCallback(async (action: "return" | "retry" | "accept" | "session") => {
+    if (checking.current || !active.current || document.hidden) return;
+    const path = window.location.pathname;
+    const current = () => active.current && path === window.location.pathname;
+    checking.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const session = await checkReaderSession(apiOrigin, user);
+      if (!current()) return;
+      if (session === "changed") return onSessionChange();
+      if (action === "session") return;
+      if (session === "signed-out") {
+        if (action === "retry") setError("No sign-in found in this browser.");
+        return;
+      }
+      if (action === "accept" && view.state === "pending" && !await peopleClient.accept(view.sender.id)) {
+        if (current()) setError("Couldn't accept this sender. Try again.");
+        return;
+      }
+      if (current()) onRetry();
+    } catch {
+      if (current() && (action === "retry" || action === "accept")) setError("Can't reach Markie. Try again.");
+    } finally {
+      checking.current = false;
+      if (current()) setBusy(false);
+    }
+  }, [apiOrigin, user, view, onRetry, onSessionChange]);
+
+  useEffect(() => {
+    active.current = true;
+    const channel = readerSessionChannel();
+    if (channel) channel.onmessage = (e) => { if (e.data === "check") void check("session"); };
+    const returned = () => void check("return");
+    window.addEventListener("focus", returned);
+    window.addEventListener("pageshow", returned);
+    document.addEventListener("visibilitychange", returned);
+    return () => {
+      active.current = false;
+      channel?.close();
+      window.removeEventListener("focus", returned);
+      window.removeEventListener("pageshow", returned);
+      document.removeEventListener("visibilitychange", returned);
+    };
+  }, [check]);
+
+  const retry = <button type="button" className="markie-view-btn ghost" disabled={busy} onClick={() => void check("retry")}>Check again</button>;
+  const problem = error && <p role="alert">{error}</p>;
   if (view.state === "signed-out") {
     // The same notice for every id, existing or not: it names nothing.
     return <main className="markie-view-notice" data-web-view-notice="signed-out">
       <h1>Sign in to read this document</h1>
-      <p>Markie documents are never public. Sign in with the account it was shared with, or open the link from your invite email.</p>
+      <p>Use a Markie account with access. If you signed in on another tab, check again.</p>
+      {problem}
       <div className="markie-view-actions">
-        {signIn ? <a className="markie-view-btn primary" href={signIn}>Sign in</a> : null}
+        <a className="markie-view-btn primary" href={viewSignInHref(id, apiOrigin)}>Sign in</a>
+        {retry}
         <a className="markie-view-btn ghost" href="/download">Get Markie</a>
       </div>
     </main>;
@@ -308,16 +377,34 @@ function ViewBody({ view, html, markdownStyle, type, signIn, user, apiOrigin, ro
   if (view.state === "no-access") {
     // Names who is signed in, which this browser already knows, and nothing
     // about the document: the same answer for an id that does not exist.
-    const other = route.kind === "member" ? viewSignInHref(route.id, apiOrigin, { switchAccount: true }) : null;
     return <main className="markie-view-notice" data-web-view-notice="no-access">
       <h1>This account can&apos;t open this document</h1>
-      <p>You&apos;re signed in as <strong>{user?.email}</strong>. If it was shared with a different address, sign in with that one.</p>
+      <p>You&apos;re signed in as <strong>{user?.email}</strong>. Check your sharing requests or try another account with access.</p>
+      {problem}
       <div className="markie-view-actions">
-        {other ? <a className="markie-view-btn primary" href={other}>Sign in with a different account</a> : null}
+        <a className="markie-view-btn primary" href={viewSignInHref(id, apiOrigin, { switchAccount: true })}>Sign in with a different account</a>
+        {retry}
         <a className="markie-view-btn ghost" href="/app">Your documents</a>
       </div>
     </main>;
   }
+  return <main className="markie-view-notice" data-web-view-notice="pending">
+    <h1>Accept this sender to read the document</h1>
+    <p><strong>{view.sender.email}</strong> wants to share with <strong>{user?.email}</strong>.</p>
+    <p>Accepting adds all documents from this sender to your library, including future shares.</p>
+    {problem}
+    <div className="markie-view-actions">
+      <button type="button" className="markie-view-btn primary" disabled={busy} onClick={() => void check("accept")}>Accept sender</button>
+      {retry}
+      <a className="markie-view-btn ghost" href="/app">Your documents</a>
+    </div>
+  </main>;
+}
+
+function ViewBody({ view, html, markdownStyle, type, onRetry }: {
+  view: Exclude<ViewState, BlockedView>; html: string | null; markdownStyle: unknown; type: Record<string, string> | null; onRetry: () => void;
+}) {
+  if (view.state === "loading") return <p role="status" className="markie-view-notice">Opening document…</p>;
   if (view.state === "gone") {
     return <main className="markie-view-notice" data-web-view-notice="gone">
       <h1>This link is no longer available</h1>

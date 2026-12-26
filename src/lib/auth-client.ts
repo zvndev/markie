@@ -800,8 +800,9 @@ export function makePeopleClient(request: ApiRequest) {
   return {
     // null when the request failed, so a blip never reads as "no requests".
     // The server lists the newest few; `count` is how many wait in all.
-    requests: async (): Promise<{ requests: ShareRequest[]; count: number } | null> => {
-      const res = await request<{ requests: ShareRequest[]; count?: number }>("/api/people/requests");
+    requests: async (docId?: string): Promise<{ requests: ShareRequest[]; count: number } | null> => {
+      const query = docId === undefined ? "" : `?docId=${encodeURIComponent(docId)}`;
+      const res = await request<{ requests: ShareRequest[]; count?: number }>("/api/people/requests" + query);
       if (!res.ok) return null;
       const requests = res.data?.requests ?? [];
       return { requests, count: typeof res.data?.count === "number" ? res.data.count : requests.length };

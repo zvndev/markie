@@ -182,6 +182,9 @@ test("Google sign-in for the web app returns to the app page on this server's ow
   // The page offers Google for the web app: its callback and the session it
   // sets are both on this origin, where the app asks for the session.
   const page = renderWebSignInPage({ next: "/app/d/doc-1", google: true, failed: false });
+  assert.match(page, /\/api\/auth\/email-otp\/send-verification-otp/);
+  assert.match(page, /\/api\/auth\/sign-in\/email-otp/);
+  assert.doesNotMatch(page, /\/api\/account\/identities\/sign-in/);
   assert.ok(page.includes("Continue with Google"));
   assert.ok(page.includes("/auth/web-google?next=%2Fapp%2Fd%2Fdoc-1"));
   // Without Google configured, its route sends the browser back to the code.

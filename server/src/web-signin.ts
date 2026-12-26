@@ -10,10 +10,9 @@
 //   GET /auth/web-google?next=/d/<id>   starts Google with the callback on next
 //   GET /auth/web-apple?next=/d/<id>    starts Apple the same way, when configured
 //
-// The emailed code uses better-auth's primary-email OTP routes, which set the
-// session cookie themselves. A linked (non-primary) address is refused there
-// on purpose (account-context.ts), so the page says to use the primary
-// address or Google.
+// With linked sign-ins, use the same verified mailbox challenge as the
+// desktop. On a same-origin web sign-in, the server also sets the session
+// cookie. Without identities, keep better-auth's original OTP routes.
 //
 // `next` is only ever a /d/<id> path, a web app page (/app, /app/new,
 // /app/d/<id>) on this origin, or the pass route a hosted Live Doc sends a
@@ -115,12 +114,14 @@ const NOT_LINKED = "This email already has a Markie account. Sign in with an ema
 // A new account needs an address the provider verified (signup.ts).
 const UNVERIFIED = "That Google or Apple account's email isn't verified. Verify it with the provider, or sign in with an email code.";
 
-export function renderWebSignInPage({ next, google, apple = false, failed, notLinked = false, unverified = false }: {
-  next: string; google: boolean; apple?: boolean; failed: boolean; notLinked?: boolean; unverified?: boolean;
+export function renderWebSignInPage({ next, google, apple = false, failed, notLinked = false, unverified = false, linkedEmails = false }: {
+  next: string; google: boolean; apple?: boolean; failed: boolean; notLinked?: boolean; unverified?: boolean; linkedEmails?: boolean;
 }): string {
   const googleHref = `/auth/web-google?next=${encodeURIComponent(next)}`;
   const appleHref = `/auth/web-apple?next=${encodeURIComponent(next)}`;
   const provider = google || apple;
+  const sendPath = linkedEmails ? "/api/account/identities/sign-in/start" : "/api/auth/email-otp/send-verification-otp";
+  const verifyPath = linkedEmails ? "/api/account/identities/sign-in/verify" : "/api/auth/sign-in/email-otp";
   return `<!doctype html>
 <html lang="en"><head>
   <meta charset="utf-8">
@@ -133,7 +134,7 @@ export function renderWebSignInPage({ next, google, apple = false, failed, notLi
   <main>
     <div class="m">${brandLogoSvg(160)}</div>
     <h1>Sign in to Markie</h1>
-    <p>${next.startsWith("/app") ? "Sign in to open your documents." : "Use the account this document belongs to."}</p>
+    <p>${next.startsWith("/app") ? "Sign in to open your documents." : "Use the account this document belongs to."}${linkedEmails ? " Any verified email linked to that account works." : ""}</p>
     ${[
       google ? `<a class="btn primary" href="${esc(googleHref)}">Continue with Google</a>` : "",
       apple ? `<a class="btn${google ? " second" : " primary"}" href="${esc(appleHref)}">Continue with Apple</a>` : "",
@@ -153,33 +154,45 @@ export function renderWebSignInPage({ next, google, apple = false, failed, notLi
   <script>
     (function () {
       var next = ${JSON.stringify(next)};
+      var linked = ${JSON.stringify(linkedEmails)}, address, challenge;
       var send = document.getElementById("send"), verify = document.getElementById("verify");
       var err = document.getElementById("err"), email = document.getElementById("email"), code = document.getElementById("code");
       function post(path, body) {
-        return fetch(path, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        return fetch(path, { method: "POST", credentials: "same-origin", redirect: "error", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       }
-      send.addEventListener("submit", function (e) {
+      send.addEventListener("submit", async function (e) {
         e.preventDefault(); err.textContent = "";
-        post("/api/auth/email-otp/send-verification-otp", { email: email.value.trim(), type: "sign-in" }).then(function (r) {
+        if (email.disabled) return;
+        email.disabled = true;
+        address = email.value.trim();
+        try {
+          var r = await post("${sendPath}", linked ? { email: address } : { email: address, type: "sign-in" });
           if (!r.ok) { err.textContent = r.status === 429 ? "Too many tries. Wait a minute." : "Couldn't send a code to that address."; return; }
-          document.getElementById("sent").textContent = "We sent a code to " + email.value.trim() + ".";
+          if (linked) {
+            challenge = await r.json();
+            if (!challenge || !challenge.challengeId || !challenge.flowId) throw Error();
+          }
+          document.getElementById("sent").textContent = "We sent a code to " + address + ".";
           send.hidden = true; verify.hidden = false; code.focus();
-        }, function () { err.textContent = "Couldn't reach Markie."; });
+        } catch { err.textContent = "Couldn't reach Markie."; }
+        finally { email.disabled = false; }
       });
-      verify.addEventListener("submit", function (e) {
+      verify.addEventListener("submit", async function (e) {
         e.preventDefault(); err.textContent = "";
-        post("/api/auth/sign-in/email-otp", { email: email.value.trim(), otp: code.value.trim() }).then(function (r) {
+        if (code.disabled || !address || (linked && !challenge)) return;
+        code.disabled = true;
+        try {
+          var r = await post("${verifyPath}", linked
+            ? { challengeId: challenge.challengeId, flowId: challenge.flowId, code: code.value.trim() }
+            : { email: address, otp: code.value.trim() });
           if (r.ok) { location.replace(next); return; }
           err.textContent = r.status === 403
-            ? ${JSON.stringify(
-              google && apple ? "Use the main email on your account, or sign in with Google or Apple."
-                : google ? "Use the main email on your account, or sign in with Google."
-                  : apple ? "Use the main email on your account, or sign in with Apple."
-                    : "Use the main email on your account.")}
+            ? "Sign-in isn't available for this address."
             : r.status === 429
               ? "Too many tries. Wait a minute, then try the code again."
               : "That code isn't right, or it expired.";
-        }, function () { err.textContent = "Couldn't reach Markie."; });
+        } catch { err.textContent = "Couldn't reach Markie."; }
+        finally { code.disabled = false; }
       });
     })();
   </script>
@@ -192,7 +205,7 @@ export function renderWebSignInPage({ next, google, apple = false, failed, notLi
  * (index.ts), so Google's or Apple's callback and the emailed code all set
  * the session cookie here, where the app asks for it.
  */
-export function createWebSignIn({ authBase, google, apple = false }: { authBase: string; google: boolean; apple?: boolean }) {
+export function createWebSignIn({ authBase, google, apple = false, linkedEmails = false }: { authBase: string; google: boolean; apple?: boolean; linkedEmails?: boolean }) {
   const app = new Hono();
   app.get("/auth/web-signin", async (c) => {
     c.header("Cache-Control", "private, no-store");
@@ -212,7 +225,7 @@ export function createWebSignIn({ authBase, google, apple = false }: { authBase:
       const session = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
       if (session?.user?.id) return c.redirect(next, 302);
     }
-    return c.html(renderWebSignInPage({ next, google, apple, failed, notLinked, unverified }));
+    return c.html(renderWebSignInPage({ next, google, apple, failed, notLinked, unverified, linkedEmails }));
   });
   const start = (provider: "google" | "apple", label: string) => async (c: Context) => {
     const next = safeNext(c.req.query("next"));

@@ -381,8 +381,14 @@ const toRequest = (r: RequestRow): ShareRequest => ({
   sender: { id: r.sender_id, name: r.sender_name ? plainEmailText(r.sender_name, PERSON_LIMIT) || null : null, email: r.sender_email },
 });
 
-/** The newest REQUESTS_LISTED requests, and how many there are in all. */
-export function requestsFor(db: PeopleDatabase, recipientId: string): { requests: ShareRequest[]; total: number } {
+/** The newest REQUESTS_LISTED requests and total, or only the one a hosted link needs. */
+export function requestsFor(db: PeopleDatabase, recipientId: string, docId?: string): { requests: ShareRequest[]; total: number } {
+  if (docId !== undefined) {
+    // A link can be older than the first page. Use the same visibility
+    // rules, including the recipient and blocked-sender checks.
+    const request = requestFor(db, recipientId, docId);
+    return { requests: request ? [request] : [], total: request ? 1 : 0 };
+  }
   const total = (db.prepare(`SELECT COUNT(*) AS n FROM (${visibleRequestsSql(db, "")})`).get(recipientId) as { n: number }).n;
   const rows = db
     .prepare(`${visibleRequestsSql(db, "")} ORDER BY r.created_at DESC, r.doc_id LIMIT ?`)

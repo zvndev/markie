@@ -7,7 +7,7 @@
 // answers with the session, token included; the token goes into the auth
 // client in memory only (startWebSession), so the share dialog, comments and
 // collab tickets reuse the clients the desktop already has, unchanged.
-import { startWebSession } from "@/lib/auth-client";
+import { getAuthToken, startWebSession } from "@/lib/auth-client";
 
 const TOKEN_SHAPE = /^[\x21-\x7e]{16,1024}$/;
 // The server's own websocket, named by the page (server/src/web-app.ts):
@@ -60,8 +60,10 @@ export function apiOriginFrom(doc: Pick<Document, "querySelector">, fallback: st
   return fallback;
 }
 
-/** Ask the API origin who this browser is signed in as. */
-export async function bootWebSession(apiOrigin: string, collabBase: string | null, fetcher: typeof fetch = fetch): Promise<WebBoot> {
+/** A probe must not replace an editor's in-memory session if the reader has since closed. */
+async function readWebSession(apiOrigin: string, fetcher: typeof fetch): Promise<
+  Exclude<WebBoot, { kind: "signed-in" }> | { kind: "signed-in"; user: WebSessionUser; token: string }
+> {
   const response = await fetcher(`${apiOrigin}/api/auth/get-session`, { credentials: "include", cache: "no-store" });
   if (response.status === 401) return { kind: "signed-out" };
   if (!response.ok) return { kind: "error", status: response.status };
@@ -76,8 +78,36 @@ export async function bootWebSession(apiOrigin: string, collabBase: string | nul
   if (typeof token !== "string" || !TOKEN_SHAPE.test(token) || !user || typeof user.id !== "string" || typeof user.email !== "string") {
     return { kind: "error", status: response.status };
   }
-  startWebSession(apiOrigin, token, collabBase);
-  return { kind: "signed-in", user: { id: user.id, email: user.email, name: typeof user.name === "string" ? user.name : "" } };
+  return { kind: "signed-in", token, user: { id: user.id, email: user.email, name: typeof user.name === "string" ? user.name : "" } };
+}
+
+// Two browser windows can both be visible, without a visibilitychange on
+// return. A newly signed-in page only asks other readers to check their own
+// API cookie; never put a token, account or document on the channel.
+export function readerSessionChannel(): BroadcastChannel | null {
+  try {
+    return typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("markie-reader-session");
+  } catch {
+    return null; // Storage partitioning: focus and manual retry still work.
+  }
+}
+
+export async function bootWebSession(apiOrigin: string, collabBase: string | null, fetcher: typeof fetch = fetch): Promise<WebBoot> {
+  const session = await readWebSession(apiOrigin, fetcher);
+  if (session.kind !== "signed-in") return session;
+  startWebSession(apiOrigin, session.token, collabBase);
+  const channel = readerSessionChannel();
+  channel?.postMessage("check");
+  channel?.close();
+  return { kind: "signed-in", user: session.user };
+}
+
+/** A different token, even for the same account, needs a fresh page boot. */
+export async function checkReaderSession(apiOrigin: string, user: WebSessionUser | null) {
+  const session = await readWebSession(apiOrigin, fetch);
+  if (session.kind === "error") throw new Error("Could not check the session");
+  if (session.kind === "signed-out") return user ? "changed" : "signed-out";
+  return session.user.id === user?.id && session.token === getAuthToken() ? "current" : "changed";
 }
 
 const SIGN_IN_MARK = "markie-web-sign-in-sent";

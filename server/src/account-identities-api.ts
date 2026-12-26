@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { randomBytes } from "node:crypto";
 import { IDENTITY_SCOPES, IdentityError, type IdentityActor, type IdentityDelivery, type IdentityScope, type IdentityStore } from "./account-identities.ts";
 import { reportRouteFault } from "./little-friend.ts";
@@ -9,6 +9,8 @@ export interface IdentityApiOptions {
   sendCode(input: { email: string; code: string; purpose: "step-up" | "email-add" | "alias-sign-in" }): Promise<void>;
   /** Existing canonical UID only. Must never invoke signup or change the user's email. */
   mintSession(userId: string, identity: { identityId: string; email: string }): Promise<{ token: string; id?: string }>;
+  /** Opt in to a browser cookie only after verification and session finalization. */
+  browserCookie?: (req: Request, token: string) => Promise<string | null>;
   revokeSession?: (sessionId: string, userId: string) => Promise<void> | void;
   onIdentityVerified?: (userId: string, email: string, identityId: string) => Promise<void> | void;
   onSessionsRevoked?: (sessionIds: string[]) => Promise<void> | void;
@@ -107,6 +109,11 @@ export function createAccountIdentitiesApi(options: IdentityApiOptions): Hono {
     // Same shape whether or not an account owns the address.
     return c.json({ ...await deliver(challenge, "alias-sign-in"), flowId });
   });
+  async function signedIn(c: Context, token: string) {
+    const cookie = await options.browserCookie?.(c.req.raw, token);
+    if (cookie) c.header("Set-Cookie", cookie, { append: true });
+    return c.json({ token });
+  }
   app.post("/identities/sign-in/verify", async (c) => {
     const body = await payload(c.req.raw, ["challengeId", "flowId", "code"]);
     const unclaimed = options.unclaimedSignIn && store.takeUnclaimedSignIn(field(body, "challengeId"), field(body, "flowId", 43));
@@ -114,7 +121,7 @@ export function createAccountIdentitiesApi(options: IdentityApiOptions): Hono {
       const session = await options.unclaimedSignIn!.verify(unclaimed, field(body, "code", 6));
       if (!session?.token) throw new IdentityError("invalid-verification", 400);
       store.cancelChallenge(field(body, "challengeId"));
-      return c.json({ token: session.token });
+      return signedIn(c, session.token);
     }
     const identity = store.verifyAliasSignIn(field(body, "challengeId"), field(body, "code", 6), field(body, "flowId", 43));
     const session = await options.mintSession(identity.userId, { identityId: identity.identityId, email: identity.email });
@@ -127,7 +134,7 @@ export function createAccountIdentitiesApi(options: IdentityApiOptions): Hono {
       }
     }
     if (!finalized || !session.token) throw new IdentityError("invalid-verification", 400);
-    return c.json({ token: session.token });
+    return signedIn(c, session.token);
   });
   return app;
 }

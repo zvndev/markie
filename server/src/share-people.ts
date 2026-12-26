@@ -73,7 +73,9 @@ people.get("/requests", async (c) => {
   c.header("Cache-Control", "private, no-store");
   const user = await requireUser(c);
   if (!user) return c.json({ error: "unauthorized" }, 401);
-  const { requests, total } = requestsFor(db, user.id);
+  const docId = c.req.query("docId");
+  if (docId !== undefined && !validId(docId)) return c.json({ requests: [], count: 0 });
+  const { requests, total } = requestsFor(db, user.id, docId);
   return c.json({ requests, count: total });
 });
 

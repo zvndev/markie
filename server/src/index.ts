@@ -367,7 +367,7 @@ const AUTH_ISSUER = desktopAuthIssuer(AUTH_BASE);
 // web app (web-signin.ts). Always on this server's own origin, where the
 // session cookie belongs; the web app on the docs host calls this origin
 // directly, so Google and the emailed code both work for it.
-app.route("/", createWebSignIn({ authBase: AUTH_BASE, google: googleConfigured, apple: appleConfigured }));
+app.route("/", createWebSignIn({ authBase: AUTH_BASE, google: googleConfigured, apple: appleConfigured, linkedEmails: !!accountPlatform }));
 
 // The web app at /app, when this image carries its build (web-app.ts).
 app.route("/", createWebApp({ apiOrigin: DEPLOYMENT.origin }));

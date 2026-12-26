@@ -31,11 +31,13 @@ import { openDatabase } from "./db.ts";
 import { auth } from "./auth.ts";
 import {
   accessLevel,
+  accessOnOpen,
   canEditLevel,
   canReadLevel,
   memberForToken,
 } from "./shares.ts";
-import { claimPendingInvites, listPendingForDoc, pendingForToken } from "./pending.ts";
+import { pendingForToken } from "./pending.ts";
+import { accountIdentitiesEnabled } from "./account-context.ts";
 import { sharedPageLinkFor } from "./doc-links.ts";
 import { assetRefsFor, assetVersion, serveAsset } from "./assets.ts";
 import { deployment } from "./deployment.ts";
@@ -43,7 +45,8 @@ import { renderAccessRequiredPage, renderSharedDocPage } from "./render.ts";
 import { renderSignInNotice, webSignInHref } from "./web-signin.ts";
 import { downloadFilename } from "./doc-meta.ts";
 import { privateShell, webAppAvailable, webAppShell } from "./web-app.ts";
-import { docsHostConfig, onApiHost } from "./docs-host.ts";
+import { docsHostConfig, isNavigation, onApiHost } from "./docs-host.ts";
+import { hostOf } from "./canonical-host.ts";
 import { platformAccessLevel } from "./document-platform-store.ts";
 import { requestFor } from "./share-people-store.ts";
 
@@ -147,20 +150,7 @@ export async function resolveViewer(
   const session = await auth.api.getSession({ headers });
   const user = session?.user;
   if (user?.id) {
-    let level = accessLevel(docId, user.id);
-    // An invite becomes a share only for an account that has proven the
-    // address it was sent to: the same gate, and the same call, as the Library
-    // listing in docs.ts. The token plays no part, so a forwarded invite claims
-    // nothing for whoever is signed in. Checked against the doc's pending rows
-    // first so a refused read does not take a write lock.
-    if (!canReadLevel(level) && user.email && user.emailVerified && listPendingForDoc(docId).length > 0) {
-      try {
-        claimPendingInvites(user.email, user.id);
-      } catch (err) {
-        console.error("claim-on-view failed:", err);
-      }
-      level = accessLevel(docId, user.id);
-    }
+    const level = accessOnOpen(docId, user);
     if (canReadLevel(level)) return { kind: "reader", canEdit: canEditLevel(level), userId: user.id };
     const platform = platformAccessLevel(db, docId, user.id);
     if (platform) return { kind: "reader", canEdit: platform !== "viewer", userId: user.id };
@@ -205,7 +195,9 @@ function invitePage(docId: string, doc: DocRow, email: string): string {
     heading: "Sign in to open this document",
     lines: [
       [sharedBy ? `${sharedBy} wants to share "${doc.name}" with ` : `Someone wants to share "${doc.name}" with `, { strong: email }, "."],
-      ["Sign in with that address, or make your Markie account with it. We'll email you a code to prove it's yours."],
+      [accountIdentitiesEnabled
+        ? "Sign in to the Markie account that has verified this email. If you already use Markie, you can link the address in Settings instead of creating another account."
+        : "Sign in with that address, or make your Markie account with it. We'll email you a code to prove it's yours."],
       ["Then accept them in Markie's Requests to open it. Nothing they share reaches you until you do."],
     ],
     action: href ? { href, label: "Sign in or create your account" } : null,
@@ -223,8 +215,8 @@ function wrongAccountPage(docId: string, signedInAs: string, invitedEmail: strin
     lines: [
       signedInAs ? ["You're signed in as ", { strong: signedInAs }, "."] : ["You're signed in to Markie."],
       invitedEmail
-        ? ["It was shared with ", { strong: invitedEmail }, ". Sign in with that address to open it."]
-        : ["If it was shared with a different address, sign in with that one."],
+        ? ["It was shared with ", { strong: invitedEmail }, ". Sign in to the account that has verified this address."]
+        : ["If another Markie account has access, sign in to that account."],
     ],
     action: href ? { href, label: "Sign in with a different account" } : null,
   });
@@ -248,7 +240,8 @@ function requestPage(access: Extract<DocAccess, { kind: "request" }>): string {
 docView.get("/d/:id", async (c) => {
   keepPrivate(c);
   const docId = c.req.param("id");
-  const access = await resolveViewer(docId, c.req.query("k") ?? null, c.req.raw.headers);
+  const token = c.req.query("k") ?? null;
+  const access = await resolveViewer(docId, token, c.req.raw.headers);
   // The sign-in link names only the id the browser already asked for, and is
   // offered whether or not the document exists, so it reveals nothing.
   const signIn = webSignInHref(AUTH_BASE, docId);
@@ -256,6 +249,10 @@ docView.get("/d/:id", async (c) => {
   // turn this route into a way to enumerate document ids.
   const accessRequired = () => c.html(renderAccessRequiredPage(MARKIE_SITE, signIn), 403);
   const webApp = webAppAvailable();
+  const scriptless = c.req.query("view") === "1";
+  const hosts = docsHostConfig();
+  const docsHost = hosts.docsOrigin ? new URL(hosts.docsOrigin) : null;
+  const separateHost = docsHost && !hosts.apiOrigins.some(o => new URL(o).host === docsHost.host);
   // The read view: the web app's shell, which renders the document in the
   // browser with what the API origin gives this browser's own session
   // (src/web/doc-view.tsx). The shell is the same public bundle for every
@@ -265,9 +262,7 @@ docView.get("/d/:id", async (c) => {
   // view on the docs host when there is one. That URL names only the id,
   // never the ?k= token: the view reads with the session.
   const readView = () => {
-    const hosts = docsHostConfig();
-    const docsHost = hosts.docsOrigin ? new URL(hosts.docsOrigin) : null;
-    if (docsHost && onApiHost(c.req.raw, hosts) && !hosts.apiOrigins.some((o) => new URL(o).host === docsHost.host)) {
+    if (separateHost && onApiHost(c.req.raw, hosts)) {
       return c.redirect(`${docsHost.origin}/d/${encodeURIComponent(docId)}`, 302);
     }
     return privateShell(webAppShell({ apiOrigin: AUTH_BASE }));
@@ -277,13 +272,28 @@ docView.get("/d/:id", async (c) => {
   // Signing in on this origin brings the browser back to /d/<id> with a
   // session, and the claim in resolveViewer makes it a reader.
   if (access.kind === "invite") {
+    // The docs proxy cannot see the API's host-only cookie. Let the API
+    // check it before showing a sign-in notice. Keep only the validated
+    // invitation on this hop; a reader returns via readView without it.
+    // The marker prevents a second hop even if a proxy keeps reporting
+    // the docs host on a direct request. It never influences access.
+    const host = hostOf(c.req.header("x-forwarded-host")) ?? hostOf(c.req.header("host")) ?? new URL(c.req.url).host;
+    if (token && signIn && webApp && !scriptless && isNavigation(c.req.raw) && separateHost &&
+        (host === docsHost.host || c.req.header("x-vercel-id") !== undefined) && c.req.query("checked") !== "1") {
+      return c.redirect(`${AUTH_BASE}/d/${encodeURIComponent(docId)}?k=${encodeURIComponent(token)}&checked=1`, 302);
+    }
     const doc = loadDoc(docId);
     return doc ? c.html(invitePage(docId, doc, access.email), 401) : accessRequired();
   }
   if (access.kind === "wrong-account") {
     return c.html(wrongAccountPage(docId, access.signedInAs, access.invitedEmail), 403);
   }
-  if (access.kind === "request") return c.html(requestPage(access), 403);
+  if (access.kind === "request") {
+    // After sign-in, the browser lands on the API host first. Let the
+    // reader offer acceptance there too; the shell contains no document.
+    if (webApp && !scriptless && signIn && isNavigation(c.req.raw)) return readView();
+    return c.html(requestPage(access), 403);
+  }
   // Nobody signed in that this request carries. Through the docs host's proxy
   // that is every request, since the session cookie is on this server's own
   // origin. With the web app here, the read view decides: it asks this origin
@@ -292,7 +302,6 @@ docView.get("/d/:id", async (c) => {
   // tells nobody anything. Without it, the old refusals.
   // ?view=1 asks for the server's own pages throughout, with no script: the
   // static document for a reader, the old refusals for anyone else.
-  const scriptless = c.req.query("view") === "1";
   if (access.kind === "member-link" || access.kind === "none") {
     if (webApp && !scriptless) return readView();
     if (access.kind === "member-link") return signIn ? c.redirect(signIn, 302) : accessRequired();

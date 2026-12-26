@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { openDatabase } from "./db.ts";
 import { auth } from "./auth.ts";
+import { accountIdentitiesEnabled } from "./account-context.ts";
 import { sendEmail } from "./email.ts";
 import { createPendingShareStore } from "./pending.ts";
 export { configureShareIdentities } from "./pending.ts";
@@ -180,6 +181,16 @@ export function accessLevel(
 
 export function canReadLevel(level: ShareAccessLevel): boolean {
   return level !== null;
+}
+
+// The hosted page and its credentialed API read arrive on different hosts.
+// Either may be the first request with the reader's verified session. Only
+// the canonical account's current grant counts, never the emailed token.
+export function accessOnOpen(docId: string, user: { id: string; email: string; emailVerified: boolean }): ShareAccessLevel {
+  const level = accessLevel(docId, user.id);
+  if (canReadLevel(level) || !user.email || !user.emailVerified) return level;
+  // A failed proof lookup is a server error, not an account mismatch.
+  return pendingStore.claimOnOpen(docId, user.email, user.id) ? accessLevel(docId, user.id) : level;
 }
 
 export function canEditLevel(level: ShareAccessLevel): boolean {
@@ -599,10 +610,12 @@ function appLink(docId: string): string {
 // What the reader has to do before a share link opens. One wording for the
 // text and html bodies, so the two never promise different things.
 function memberSignInLine(email: string): string {
+  if (accountIdentitiesEnabled) return `Only the Markie account for ${email} can open this link. You can sign in with any verified email linked to that account.`;
   return `Sign in to Markie as ${email} to open it. The link does not work for anyone else.`;
 }
 
 function inviteSignInLine(email: string): string {
+  if (accountIdentitiesEnabled) return `Sign in to a Markie account with ${email} as a verified email. If you already use Markie, you can link that address in Settings instead of creating a second account.`;
   return `First create your Markie account with this email address, ${email}. If you already have an account with it, sign in.`;
 }
 

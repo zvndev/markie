@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 process.env.DB_PATH = join(mkdtempSync(join(tmpdir(), "markie-alias-pending-")), "module.db");
 const { createPendingShareStore } = await import("./pending.ts");
+const { MAX_REQUESTS_PER_SENDER } = await import("./share-people-store.ts");
 function fixture() {
   const db = new Database(":memory:");
   db.exec(`CREATE TABLE user(id TEXT PRIMARY KEY,email TEXT,emailVerified INTEGER,name TEXT);
@@ -27,6 +28,24 @@ function fixture() {
   const replay = (snapshot: Record<string, string | number>) => db.prepare("INSERT INTO pending_shares(doc_id,email,role,invited_by,token,created_at,decision_revision) VALUES(@doc_id,@email,@role,@invited_by,@token,@created_at,@decision_revision)").run(snapshot);
   return { db, active, store, member, row, replay };
 }
+
+test("opening an invite with a full sender queue keeps it until the sender is accepted", () => {
+  const f = fixture();
+  f.db.prepare("DELETE FROM share_people").run();
+  for (let i = 0; i < MAX_REQUESTS_PER_SENDER; i++) {
+    f.store.grantMember("waiting-" + i, "member", "editor", "owner");
+  }
+  const token = f.store.addPending("doc", "alias@example.test", "viewer", "owner");
+  assert.equal(f.store.claimOnOpen("doc", "main@example.test", "member"), 0);
+  assert.equal(f.store.claimPendingInvitesForUser("member"), 0);
+  assert.ok(f.store.pendingForToken(token));
+  assert.equal(f.db.prepare("SELECT 1 FROM share_invite_tokens WHERE token=?").get(token), undefined);
+  assert.equal(f.member(), undefined);
+  f.db.prepare("INSERT INTO share_people(recipient_id,sender_id,state,updated_at) VALUES('member','owner','accepted','2026-01-01')").run();
+  assert.equal(f.store.claimOnOpen("doc", "main@example.test", "member"), 1);
+  assert.deepEqual(f.member(), { role: "viewer", token });
+  assert.equal(f.store.pendingForToken(token), null);
+});
 
 test("verified aliases resolve on the transaction's own handle without modifying the primary identity", () => {
   const f = fixture();

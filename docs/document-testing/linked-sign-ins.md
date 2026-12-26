@@ -35,6 +35,15 @@ With the feature on, email-code sign-in for an address that no verified account 
 
 An address belonging to a different existing account is refused, even if that other account is not verified. No accounts are merged. The primary address cannot be removed through these controls. An incorrect, expired, replayed, cross-session or replaced code must fail without changing the account.
 
+## Hosted links in two browsers
+
+Use two isolated browser profiles and the web build, with the docs host and API on separate origins of the same site. Each browser needs its own Markie session. Signing in to a mail provider alone is not a Markie session.
+
+1. Send a private viewer link to the verified second address. In the first browser, sign in with the primary address. A new sender needs explicit approval; no document text should appear until you accept. The link should then open without Edit.
+2. In the second browser, sign in by code with the second address. Open a link shared to the primary address. Both profiles should now open either link without another sign-in. An emailed invitation should end on the docs host without its invite token.
+3. Open a private link before signing in, then sign in to Markie in another tab of that profile. Return to the first tab. It should pick up the session without another code.
+4. Check an unrelated account, a revoked share and a blocked sender. None should show the document. A separate account must not inherit access just because a provider displays the invited address.
+
 ## Google and Apple sign-ins
 
 Confirm the primary mailbox, then choose **Link Google sign-in** or **Link Apple sign-in** and finish the explicit link in the default browser. A provider's email claim does not automatically become an additional verified recipient mailbox; use the email flow above for that address too.

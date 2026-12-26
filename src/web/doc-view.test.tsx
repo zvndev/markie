@@ -15,9 +15,13 @@ vi.mock("./cloud", async (original) => ({
 }));
 
 const { DocView } = await import("./doc-view");
+const auth = await import("@/lib/auth-client");
+const { SessionEndedError } = await import("./cloud");
 
 const API = "https://api.example.test";
 const USER = { id: "u1", email: "reader@example.test", name: "Reader" };
+const SESSION = "tok_abcdefghijklmnop";
+const PENDING = { docId: "doc-1", name: "Plan.md", sender: { id: "sender", name: "Olive", email: "olive@example.test" }, kind: "doc", role: "viewer", createdAt: "" } as const;
 const TOKEN = "b".repeat(64);
 const MD = "# Plan\n\nShip it.\n\n![Chart](data:image/png;base64,iVBORw0KGgo=)\n\n## Two\n\nMore.\n";
 
@@ -27,6 +31,9 @@ function doc(role: "owner" | "editor" | "viewer") {
 
 beforeEach(() => {
   localStorage.clear();
+  auth.startWebSession(API, SESSION);
+  vi.spyOn(auth.peopleClient, "requests").mockResolvedValue({ requests: [], count: 0 });
+  vi.spyOn(auth.peopleClient, "accept").mockResolvedValue(true);
   loadDoc.mockReset();
   loadDocLinks.mockReset();
   loadDocLinks.mockResolvedValue(new Map());
@@ -34,7 +41,175 @@ beforeEach(() => {
   loadDocLook.mockResolvedValue(null);
   document.head.innerHTML = "";
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+describe("returning to a blocked private link", () => {
+  const route = { kind: "member", id: "doc-1" } as const;
+  const answer = (token = SESSION) => Response.json({ session: { token }, user: USER });
+
+  it("rechecks a blocked window after sign-in in another tab, sharing no credentials", async () => {
+    const { bootWebSession } = await import("./session");
+    const messages: unknown[] = [];
+    const channels = new Set<Channel>();
+    class Channel {
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      constructor(readonly name: string) { channels.add(this); }
+      postMessage(data: unknown) {
+        messages.push(data);
+        for (const other of channels) {
+          if (other !== this && other.name === this.name) other.onmessage?.(new MessageEvent("message", { data }));
+        }
+      }
+      close() { channels.delete(this); }
+    }
+    vi.stubGlobal("BroadcastChannel", Channel);
+    const reload = vi.fn();
+    const fetcher = vi.fn(async () => answer());
+    vi.stubGlobal("fetch", fetcher);
+    const blocked = render(<DocView route={route} apiOrigin={API} user={null} onEdit={vi.fn()} onSessionChange={reload} />);
+    await screen.findByText("Sign in to read this document");
+    await act(async () => { await bootWebSession(API, null, async () => answer()); });
+    expect(messages).toEqual(["check"]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledOnce();
+    blocked.unmount();
+    expect(channels.size).toBe(0);
+  });
+
+  it("rechecks a new sign-in on focus only once and never replaces the session itself", async () => {
+    const reload = vi.fn();
+    const fetcher = vi.fn(async () => answer("tok_a_different_account"));
+    vi.stubGlobal("fetch", fetcher);
+    render(<DocView route={route} apiOrigin={API} user={null} onEdit={vi.fn()} onSessionChange={reload} />);
+    await screen.findByRole("heading", { name: "Sign in to read this document" });
+    fireEvent.focus(window);
+    fireEvent(document, new Event("visibilitychange"));
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledWith(API + "/api/auth/get-session", { credentials: "include", cache: "no-store" });
+    expect(auth.getAuthToken()).toBe(SESSION);
+    expect(loadDoc).not.toHaveBeenCalled();
+  });
+
+  it("ignores a delayed session answer after leaving the blocked view", async () => {
+    const reload = vi.fn();
+    let finish!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { finish = resolve; })));
+    const view = render(<DocView route={route} apiOrigin={API} user={null} onEdit={vi.fn()} onSessionChange={reload} />);
+    await screen.findByText("Sign in to read this document");
+    fireEvent.focus(window);
+    view.unmount();
+    await act(async () => finish(answer("tok_a_different_account")));
+    expect(reload).not.toHaveBeenCalled();
+    expect(auth.getAuthToken()).toBe(SESSION);
+  });
+
+  it("recovers after the session ended without turning an outage into a sign-in loop", async () => {
+    const reload = vi.fn();
+    loadDoc.mockRejectedValueOnce(new SessionEndedError());
+    const fetcher = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(answer("tok_renewed_by_signin"));
+    vi.stubGlobal("fetch", fetcher);
+    render(<DocView route={route} apiOrigin={API} user={USER} onEdit={vi.fn()} onSessionChange={reload} />);
+    await screen.findByText("Sign in to read this document");
+    await act(async () => fireEvent.focus(window));
+    expect(reload).not.toHaveBeenCalled();
+    fireEvent(window, new Event("pageshow"));
+    await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+  });
+
+  it("retries a previously refused read after permission changes, but never reloads a ready document", async () => {
+    loadDoc.mockResolvedValueOnce(null).mockResolvedValueOnce(doc("viewer"));
+    const fetcher = vi.fn(async () => answer());
+    vi.stubGlobal("fetch", fetcher);
+    render(<DocView route={route} apiOrigin={API} user={USER} onEdit={vi.fn()} />);
+    await screen.findByText("This account can't open this document");
+    fireEvent.focus(window);
+    await screen.findByRole("heading", { name: "Plan" });
+    fireEvent.focus(window);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(loadDoc).toHaveBeenCalledTimes(2);
+  });
+
+  it("only shows a matching pending request and requires an explicit acceptance before reading again", async () => {
+    loadDoc.mockResolvedValueOnce(null).mockResolvedValueOnce(doc("viewer"));
+    vi.mocked(auth.peopleClient.requests).mockResolvedValue({ requests: [PENDING], count: 1 });
+    vi.stubGlobal("fetch", vi.fn(async () => answer()));
+    render(<DocView route={route} apiOrigin={API} user={USER} onEdit={vi.fn()} />);
+    const accept = await screen.findByRole("button", { name: "Accept sender" });
+    expect(auth.peopleClient.requests).toHaveBeenCalledWith("doc-1");
+    expect(loadDocLinks).not.toHaveBeenCalled();
+    expect(loadDocLook).not.toHaveBeenCalled();
+    expect(screen.getByText(/olive@example.test/)).toBeTruthy();
+    expect(screen.getByText(/future shares/)).toBeTruthy();
+    expect(screen.queryByText(/different account/)).toBeNull();
+    expect(screen.queryByText(/Ship it/)).toBeNull();
+    expect(auth.peopleClient.accept).not.toHaveBeenCalled();
+    fireEvent.click(accept);
+    await screen.findByRole("heading", { name: "Plan" });
+    expect(auth.peopleClient.accept).toHaveBeenCalledWith("sender");
+    expect(loadDocLinks).toHaveBeenCalledOnce();
+    expect(loadDocLook).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
+  it("offers retry instead of blaming the account if a sharing request lookup fails", async () => {
+    loadDoc.mockResolvedValue(null);
+    vi.mocked(auth.peopleClient.requests).mockResolvedValueOnce(null).mockResolvedValueOnce({ requests: [PENDING], count: 1 });
+    render(<DocView route={route} apiOrigin={API} user={USER} onEdit={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't check your sharing requests");
+    expect(screen.queryByText(/different account/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Accept sender" })).toBeTruthy();
+    expect(auth.peopleClient.accept).not.toHaveBeenCalled();
+  });
+
+  it("does not accept a sender after a different account signs in", async () => {
+    loadDoc.mockResolvedValueOnce(null);
+    vi.mocked(auth.peopleClient.requests).mockResolvedValue({ requests: [PENDING], count: 1 });
+    vi.stubGlobal("fetch", vi.fn(async () => answer("tok_a_different_account")));
+    const reload = vi.fn();
+    render(<DocView route={route} apiOrigin={API} user={USER} onEdit={vi.fn()} onSessionChange={reload} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept sender" }));
+    await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(auth.peopleClient.accept).not.toHaveBeenCalled();
+  });
+
+  it("keeps unrelated invitations private and does not offer an acceptance", async () => {
+    loadDoc.mockResolvedValueOnce(null);
+    vi.mocked(auth.peopleClient.requests).mockResolvedValue({ requests: [{ ...PENDING, docId: "other" }], count: 1 });
+    render(<DocView route={route} apiOrigin={API} user={USER} onEdit={vi.fn()} />);
+    await screen.findByText("This account can't open this document");
+    expect(document.body.textContent).not.toContain(PENDING.sender.email);
+    expect(document.body.textContent).not.toContain(PENDING.name);
+    expect(screen.queryByRole("button", { name: "Accept sender" })).toBeNull();
+  });
+
+  it("keeps content hidden on an unsuccessful acceptance and lets the user retry", async () => {
+    loadDoc.mockResolvedValueOnce(null).mockResolvedValueOnce(doc("viewer"));
+    vi.mocked(auth.peopleClient.requests).mockResolvedValue({ requests: [PENDING], count: 1 });
+    vi.mocked(auth.peopleClient.accept).mockResolvedValueOnce(false);
+    vi.stubGlobal("fetch", vi.fn(async () => answer()));
+    render(<DocView route={route} apiOrigin={API} user={USER} onEdit={vi.fn()} />);
+    const accept = await screen.findByRole("button", { name: "Accept sender" });
+    fireEvent.click(accept);
+    await screen.findByRole("alert");
+    expect(loadDoc).toHaveBeenCalledOnce();
+    expect(screen.queryByText(/Ship it/)).toBeNull();
+    fireEvent.click(accept);
+    await screen.findByRole("heading", { name: "Plan" });
+  });
+
+  it("does not redirect a still-signed-out browser on retry", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(null)));
+    render(<DocView route={route} apiOrigin={API} user={null} onEdit={vi.fn()} onSessionChange={reload} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Check again" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("No sign-in found");
+    expect(reload).not.toHaveBeenCalled();
+    expect(loadDoc).not.toHaveBeenCalled();
+    expect(auth.peopleClient.requests).not.toHaveBeenCalled();
+  });
+});
 
 describe("the read view", () => {
   it("draws a member's document with Copy all, Export and Edit for an editor", async () => {

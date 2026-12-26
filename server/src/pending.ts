@@ -73,11 +73,14 @@ export function createPendingShareStore(db: Database.Database, options: { identi
     }
     return { tokens, pendingRemoved };
   };
-  const claim = (userId: string, requestedEmail?: string): number => db.transaction(() => {
+  const claim = (userId: string, requestedEmail?: string, onlyDoc?: string): number => db.transaction(() => {
     if (requestedEmail !== undefined && verifiedUserForEmail(requestedEmail) !== userId) return 0;
-    const pending = activeEmailsForUser(userId).flatMap(email => db.prepare("SELECT * FROM pending_shares WHERE email=?").all(email) as Pending[]);
+    const pending = activeEmailsForUser(userId).flatMap(email => (onlyDoc === undefined
+      ? db.prepare("SELECT * FROM pending_shares WHERE email=?").all(email)
+      : db.prepare("SELECT * FROM pending_shares WHERE doc_id=? AND email=?").all(onlyDoc, email)) as Pending[]);
     const groups = new Map<string, Pending[]>();
     for (const row of pending) { const group = groups.get(row.doc_id) ?? []; group.push(row); groups.set(row.doc_id, group); }
+    let processed = 0;
     for (const [docId, rows] of groups) {
       const doc = db.prepare("SELECT owner_id FROM docs WHERE id=? AND deleted_at IS NULL").get(docId) as { owner_id: string } | undefined;
       const decision = (db.prepare("SELECT revision FROM share_recipient_decisions WHERE doc_id=? AND user_id=?").get(docId, userId) as { revision: number } | undefined)?.revision ?? -1;
@@ -91,12 +94,17 @@ export function createPendingShareStore(db: Database.Database, options: { identi
         // It lands only for someone who accepted the owner; otherwise the
         // invite becomes a request, carrying its token for when they accept.
         if (senderState(db, userId, doc.owner_id) === "accepted") db.prepare("INSERT INTO shares(doc_id,user_id,role,invited_by,created_at,token) VALUES(?,?,?,?,?,?) ON CONFLICT(doc_id,user_id) DO UPDATE SET token=COALESCE(shares.token,excluded.token)").run(docId, userId, chosen.role, chosen.invited_by, new Date().toISOString(), chosen.token);
-        else putRequest(db, { kind: "doc", docId, recipientId: userId, senderId: doc.owner_id, role: chosen.role, invitedBy: chosen.invited_by, token: chosen.token }, false);
+        else if (!putRequest(db, { kind: "doc", docId, recipientId: userId, senderId: doc.owner_id, role: chosen.role, invitedBy: chosen.invited_by, token: chosen.token }, false)) {
+          // A full request queue is temporary. Leave the invitation in
+          // place so a later open can claim it after the sender is accepted.
+          continue;
+        }
         retainTokens(docId, userId, eligible.map(row => row.token));
       }
       for (const row of rows) db.prepare("DELETE FROM pending_shares WHERE doc_id=? AND email=?").run(docId, row.email);
+      processed += rows.length;
     }
-    return pending.length;
+    return processed;
   }).immediate();
   return {
     verifiedUserForEmail, activeEmailsForUser,
@@ -146,6 +154,14 @@ export function createPendingShareStore(db: Database.Database, options: { identi
     },
     claimPendingInvites: (email: string, userId: string) => claim(userId, email),
     claimPendingInvitesForUser: (userId: string) => claim(userId),
+    claimOnOpen(docId: string, email: string, userId: string) {
+      // Ordinary denied reads (including an Office file probed in the text
+      // store) don't need a writer lock. Recheck all proof inside claim.
+      if (!db.prepare("SELECT 1 FROM pending_shares WHERE doc_id=? LIMIT 1").get(docId)) return 0;
+      const match = db.prepare("SELECT 1 FROM pending_shares WHERE doc_id=? AND email=?");
+      if (!activeEmailsForUser(userId).some(address => match.get(docId, address))) return 0;
+      return claim(userId, email, docId);
+    },
     removeDocPending(docId: string) {
       return db.transaction(() => { db.prepare("DELETE FROM share_invite_tokens WHERE doc_id=?").run(docId); return db.prepare("DELETE FROM pending_shares WHERE doc_id=?").run(docId).changes; }).immediate();
     },

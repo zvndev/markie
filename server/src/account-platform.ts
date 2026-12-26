@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { Hono } from "hono";
+import { generateSignedCookie } from "hono/cookie";
 import { bodyLimit } from "hono/body-limit";
 import { appleConfigured, auth } from "./auth.ts";
 import { configureAccountContext } from "./account-context.ts";
@@ -17,6 +18,7 @@ import { disconnectSessions } from "./collab.ts";
 
 /** Opt-in composition only. Default deployments do not initialize this schema. */
 export function createAccountPlatform(db: Database.Database, areas: CloudAreasStore, secret: string) {
+  const authOrigin = new URL(process.env.BETTER_AUTH_URL ?? "http://localhost:8787").origin;
   const authenticate = async (request: Request): Promise<IdentityActor | null> => {
     const value = await auth.api.getSession({ headers: request.headers });
     return value ? { userId: value.user.id, email: value.user.email, emailVerified: value.user.emailVerified, sessionId: value.session.id } : null;
@@ -28,7 +30,7 @@ export function createAccountPlatform(db: Database.Database, areas: CloudAreasSt
   // The same guarded protocol for each provider (provider-identity-links.ts):
   // only the provider name, and so its routes, scopes and tables, differ.
   const linkOptions = <P extends LinkProvider>(provider: P): Omit<ProviderIdentityLinkOptions<P>, "provider"> => ({
-    db, secret, authOrigin: new URL(process.env.BETTER_AUTH_URL ?? "http://localhost:8787").origin,
+    db, secret, authOrigin,
     authenticate, consumeStepUp: (actor, proof, scope) => store.consumeStepUp(actor, proof, scope),
     beginOAuthLink: async ({ sessionToken, callbackURL, headers }) => {
       headers.set("authorization", `Bearer ${sessionToken}`);
@@ -65,6 +67,18 @@ export function createAccountPlatform(db: Database.Database, areas: CloudAreasSt
       const context = await auth.$context, session = await context.internalAdapter.createSession(uid);
       if (!session) throw new Error("Session unavailable");
       return { id: session.id, token: session.token };
+    },
+    browserCookie: async (request, token) => {
+      // Only a browser posting the code on our own sign-in origin should
+      // replace its session. Native clients still receive only their bearer.
+      const site = request.headers.get("sec-fetch-site");
+      if (request.headers.get("origin") !== authOrigin || (site && site !== "same-origin") || request.headers.has("authorization")) return null;
+      const context = await auth.$context;
+      const { name, attributes } = context.authCookies.sessionToken;
+      return generateSignedCookie(name, token, context.secret, {
+        path: "/", httpOnly: true, sameSite: "Lax", secure: attributes.secure,
+        maxAge: context.sessionConfig.expiresIn,
+      });
     },
     onIdentityVerified: (uid, email) => { if (resolveVerifiedUserForEmail(db, email) === uid) claimPendingInvitesForUser(uid); },
     onSessionsRevoked: disconnectSessions,

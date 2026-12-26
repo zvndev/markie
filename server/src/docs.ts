@@ -3,6 +3,7 @@ import { openDatabase } from "./db.ts";
 import { auth } from "./auth.ts";
 import {
   accessLevel,
+  accessOnOpen,
   canEditLevel,
   canReadLevel,
   sharedDocsFor,
@@ -358,7 +359,7 @@ docs.get("/:id", async (c) => {
   const user = await requireUser(c);
   if (!user) return c.json({ error: "unauthorized" }, 401);
   const docId = c.req.param("id");
-  const level = accessLevel(docId, user.id);
+  const level = accessOnOpen(docId, user);
   if (!canReadLevel(level)) return c.json({ error: "not found" }, 404);
   const row = db
     .prepare(

@@ -119,7 +119,8 @@ test("rolled back then forward: a share an old build wrote becomes a request aga
 });
 
 test("one sender may keep only so many requests waiting on one person, and listings are bounded", () => {
-  const db = legacyDatabase();
+  const handle = legacyDatabase();
+  const db = { exec: (sql: string) => handle.exec(sql), prepare: (sql: string) => handle.prepare(sql) };
   ensureSharePeopleSchema(db);
   for (let i = 0; i < MAX_REQUESTS_PER_SENDER + 5; i += 1) {
     db.prepare("INSERT INTO docs VALUES (?, 'cat', ?, NULL)").run(`x${i}`, `Doc ${i}.md`);
@@ -135,9 +136,13 @@ test("one sender may keep only so many requests waiting on one person, and listi
     db.prepare("INSERT INTO docs VALUES (?, ?, 'Theirs.md', NULL)").run(`y${i}`, sender);
     putRequest(db, { kind: "doc", docId: `y${i}`, recipientId: "dan", senderId: sender, role: "viewer", invitedBy: sender }, true);
   }
+  db.prepare("UPDATE share_requests SET created_at = '2000-01-01' WHERE doc_id = 'x0'").run();
   const listed = requestsFor(db, "dan");
   assert.equal(listed.requests.length, REQUESTS_LISTED);
   assert.equal(listed.total, MAX_REQUESTS_PER_SENDER + REQUESTS_LISTED);
+  assert.ok(!listed.requests.some(r => r.docId === "x0"));
+  assert.deepEqual(requestsFor(db, "dan", "x0").requests.map(r => r.docId), ["x0"]);
+  assert.deepEqual(requestsFor(db, "ben", "x0"), { requests: [], total: 0 });
 });
 
 test("request names come back as bounded plain text, links and markup gone", () => {

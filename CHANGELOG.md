@@ -8,6 +8,20 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.5] - Early access
+
+Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
+0.10.3.
+
+### Fixed
+
+- **Paste into a new Markdown document.** Markie recognizes more plain text
+  and Markdown clipboard formats. Pasting a quote, list or heading into an
+  empty document no longer adds blank lines above it, and the cursor lands
+  at the end. If Markie can't read the text, it tells you.
+- ⌘N opens the new document chooser even when Recent is empty.
+- Shared documents stay read-only for viewers in Source and Split.
+
 ## [0.10.4] - Early access
 
 Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
@@ -1192,6 +1206,7 @@ Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
   carry the correct native modules.
 
 [Unreleased]: https://github.com/zvndev/markie/compare/v0.10.3...HEAD
+[0.10.5]: https://github.com/zvndev/markie/compare/383acce50fdb127a0755ba73faec9b307e169849...e33323a73b328286881b3b5e537f5590dc653f16
 [0.10.4]: https://github.com/zvndev/markie/compare/74194dcaaf74773f50ee55cecbb7bbf59fa9fd97...e179a6c52523c75cb17e446252dce90450130a91
 [0.10.3]: https://github.com/zvndev/markie/compare/v0.10.0...v0.10.3
 [0.10.2]: https://github.com/zvndev/markie/releases/tag/v0.10.2

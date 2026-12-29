@@ -211,6 +211,7 @@ impl Workspace {
             let w = if *featured { col * 2. + 10. } else { col };
             div()
                 .id(SharedString::from(format!("new-{ext}")))
+                .debug_selector(|| format!("new-{ext}"))
                 .group(SharedString::from(format!("new-{ext}")))
                 .relative()
                 .w(px(w))

@@ -148,8 +148,21 @@ impl Editor {
             }
         }
         let pasted = Document::parse_body(&text);
+        if pasted.blocks.is_empty() {
+            return;
+        }
+        // An empty top-level paragraph is a place to type, not a blank
+        // line to keep above a pasted quote, list or heading. Only replace
+        // a whole block when the paragraph is its sole content.
+        let empty_paragraph = !self.has_selection()
+            && matches!(self.doc.blocks[self.head.block].nodes(), [Node::Paragraph { content, .. }] if content.is_empty());
+        let single_inline = pasted.blocks.len() == 1 && matches!(pasted.blocks[0].nodes(), [Node::Paragraph { .. }]);
+        let top = self.leaf(self.head).is_some_and(|l| l.frames.is_empty());
+        if (empty_paragraph && !single_inline) || (top && pasted.blocks.iter().any(Block::is_opaque)) {
+            self.insert_whole_blocks(pasted.blocks);
+            return;
+        }
         let nodes = pasted.nodes();
-        let single_inline = pasted.blocks.len() == 1 && matches!(nodes.as_slice(), [Node::Paragraph { .. }]);
         let in_cell = self.leaf(self.head).is_some_and(|l| l.in_cell());
         if single_inline || in_cell {
             let mut inlines = match nodes.as_slice() {
@@ -168,11 +181,6 @@ impl Editor {
                 inlines.push(Inline::text(trail));
             }
             self.insert_inlines(normalize_inlines(inlines));
-            return;
-        }
-        let top = self.leaf(self.head).is_some_and(|l| l.frames.is_empty());
-        if top && pasted.blocks.iter().any(|b| b.is_opaque()) {
-            self.insert_source_blocks(pasted.blocks);
             return;
         }
         self.insert_pasted_nodes(nodes);
@@ -285,9 +293,8 @@ impl Editor {
         self.head = h;
     }
 
-    /// Pasted Markdown with raw HTML in it, at the top level: whole blocks,
-    /// the HTML kept as its source.
-    fn insert_source_blocks(&mut self, blocks: Vec<Block>) {
+    /// Paste whole top-level blocks, keeping raw HTML as its source.
+    fn insert_whole_blocks(&mut self, blocks: Vec<Block>) {
         let (from, to) = self.range();
         self.transact(from.block..to.block + 1, EditKind::Replacing, |ed| {
             let at = if from != to { ed.delete_range_inner(from, to) } else { from };
@@ -314,7 +321,11 @@ impl Editor {
                 };
                 ed.doc.blocks.insert(insert_at + k, nb);
             }
-            ed.put_caret(insert_at + n - 1, vec![0], usize::MAX / 2);
+            // A container is not itself a caret position. Target the last
+            // paragraph inside it, not the first leaf after the container.
+            let last = insert_at + n - 1;
+            let path = super::block_leaves(&ed.doc.blocks[last]).pop().map_or_else(|| vec![0], |l| l.path);
+            ed.put_caret(last, path, usize::MAX / 2);
         });
         let h = self.clamp(self.head);
         self.anchor = h;

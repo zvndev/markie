@@ -20,7 +20,6 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::Editor;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -404,7 +403,7 @@ impl Workspace {
                 .pr(px(24.) - super::doc_toolbar::EDITOR_INSET.1)
                 .py(px(24.) - super::doc_toolbar::EDITOR_INSET.2)
                 .child(
-                Editor::new(&self.editor)
+                self.source_input()
                     .bordered(false)
                     .h(relative(1.))
                     .font_family(super::doc_toolbar::font_family(&theme_font))

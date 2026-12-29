@@ -136,8 +136,6 @@ pub(super) struct Collab {
     /// then).
     rich_focused: bool,
     run: u64,
-    /// Whether this module made Source read-only.
-    source_locked: bool,
     _resolve: Option<Task<()>>,
     test_session_loaded: bool,
     /// Comment threads beside the document (comments.rs).
@@ -424,14 +422,13 @@ impl Workspace {
                 cx.notify();
             }
         });
-        // Source follows: read-only for a viewer or before the room is ready,
-        // and a read-only mirror whenever a rich room is live (page.tsx).
-        let rich_live = matches!(self.collab.live.as_ref().map(|l| &l.room), Some(Room::Rich(_)));
-        let lock_source = !editable || rich_live;
-        if lock_source != self.collab.source_locked {
-            self.collab.source_locked = lock_source;
-            self.editor.update(cx, |s, cx| s.set_readonly(lock_source, cx));
-        }
+        let locked = self.source_locked();
+        self.editor.update(cx, |s, cx| s.set_readonly(locked, cx));
+    }
+
+    /// Source is a read-only mirror whenever a rich room is live.
+    pub(super) fn source_locked(&self) -> bool {
+        !self.doc_editable() || matches!(self.collab.live.as_ref().map(|l| &l.room), Some(Room::Rich(_)))
     }
 
     // ------------------------------------------------------------ the session

@@ -370,6 +370,9 @@ impl Workspace {
 
     /// Apply one command as one undo step. It leaves one cursor.
     pub(super) fn apply_source_edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_locked() || !self.editor.read(cx).is_editable() {
+            return;
+        }
         self.source_keys.next = None;
         self.source_keys.multi = false;
         self.editor.update(cx, |s, cx| {

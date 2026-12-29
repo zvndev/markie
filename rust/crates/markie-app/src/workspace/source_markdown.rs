@@ -22,7 +22,7 @@ use std::sync::LazyLock;
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
-use gpui_kit::component::input as kit;
+use gpui_kit::component::{WindowExt as _, input as kit};
 use gpui_kit::*;
 use markie_core::formats::FormatKind;
 
@@ -960,6 +960,8 @@ impl Workspace {
     /// as Markie RS can tell, one cursor.
     fn source_markdown_ready(&self, window: &Window, cx: &App) -> bool {
         !self.source_keys.multi
+            && !self.source_locked()
+            && self.editor.read(cx).is_editable()
             && self.doc.as_ref().is_some_and(|d| d.format == FormatKind::Markdown && matches!(d.kind, DocKind::Text { .. }))
             && self.editor.read(cx).focus_handle(cx).is_focused(window)
     }
@@ -977,9 +979,22 @@ impl Workspace {
             this.source_markdown_command(delete_markup, window, cx);
         }))
         .capture_action(cx.listener(|this, _: &kit::Paste, window, cx| {
-            if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                this.source_markdown_command(|t, s| paste_url_link(t, s, &clip), window, cx);
+            if !this.source_markdown_ready(window, cx) {
+                return;
             }
+            // Use the same text for the link check and insertion. Passing
+            // through to the input would read the system clipboard again.
+            cx.stop_propagation();
+            let Some(clip) = markie_editor::clipboard::read_text(cx) else {
+                window.push_notification(markie_editor::clipboard::NO_TEXT, cx);
+                return;
+            };
+            if !this.editor.read(cx).selected_range().is_empty()
+                && this.source_markdown_command(|t, s| paste_url_link(t, s, &clip), window, cx)
+            {
+                return;
+            }
+            this.editor.update(cx, |s, cx| s.replace(clip, window, cx));
         }))
         .capture_action(cx.listener(|this, _: &gpui_kit::base::input::AddCursorAbove, _, _| this.source_keys.multi = true))
         .capture_action(cx.listener(|this, _: &gpui_kit::base::input::AddCursorBelow, _, _| this.source_keys.multi = true))

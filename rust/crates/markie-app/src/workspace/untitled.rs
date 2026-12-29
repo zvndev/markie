@@ -130,6 +130,8 @@ impl Workspace {
         }
         self.split_source_latest = false;
         self.split_echo = None;
+        self.source_keys = Default::default();
+        self.pending_editor_text = None;
         self.set_preview(&text, format, cx);
         self.update_stats(&text, cx);
         self.dirty = !clean && !text.is_empty();

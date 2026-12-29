@@ -5,7 +5,6 @@
 //! row is shared with the `.wd` source (`doc_toolbar.rs`).
 
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::input::Editor;
 use gpui_kit::*;
 
 use markie_core::formats::FormatKind;
@@ -28,7 +27,7 @@ impl Workspace {
             .child(self.text_toolbar(cx))
             .child(
                 div().flex_1().min_h_0().pl(pad - doc_toolbar::EDITOR_INSET.0).pt(pad - doc_toolbar::EDITOR_INSET.2).child(
-                    Editor::new(&self.editor)
+                    self.source_input()
                         .bordered(false)
                         .h(relative(1.))
                         .font_family(doc_toolbar::font_family(&theme.mono_font_family))

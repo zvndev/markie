@@ -449,6 +449,9 @@ impl Workspace {
 
         v_flex()
             .id("recent-page")
+            // The empty state and loading skeleton replace the grid, but
+            // its focus handle still needs a home for ⌘N and the Edit menu.
+            .when(!self.shell.lists_loaded || shown == 0, |page| page.track_focus(&self.shell.recent_grid.focus))
             .size_full()
             .bg(p.background)
             .on_action(cx.listener(|this, _: &EditSelectAll, _, cx| {

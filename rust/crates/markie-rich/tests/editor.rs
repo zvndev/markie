@@ -194,6 +194,36 @@ fn delete_across_blocks() {
 }
 
 #[test]
+fn paste_quote_into_blank_markdown_then_keep_typing() {
+    let quote = (1..=19)
+        .map(|i| format!("> Section {i}: today's report at 3:18pm included \"quoted text\" and a café."))
+        .collect::<Vec<_>>()
+        .join("\n>\n");
+    let mut ed = Editor::parse("");
+    ed.paste_markdown(&quote);
+    assert_eq!(ed.block_count(), 1);
+    assert_eq!(ed.to_markdown(), quote);
+    assert_eq!(ed.head, ed.end_pos());
+    assert!(!ed.has_selection());
+    assert!(ed.undo());
+    assert_eq!(ed.to_markdown(), "");
+    assert!(ed.redo());
+    assert_eq!(ed.head, ed.end_pos());
+    ed.insert_text(" More");
+    assert_eq!(ed.to_markdown(), format!("{quote} More"));
+}
+
+#[test]
+fn paste_structured_markdown_keeps_the_first_line_and_final_caret() {
+    for md in ["# Heading", "- one\n- two", "> first\n>\n> last", "Intro\n\n> Quote\n>\n> - last"] {
+        let mut ed = Editor::parse("");
+        ed.paste_markdown(&md.replace('\n', "\r\n"));
+        assert_eq!(ed.to_markdown(), md);
+        assert_eq!(ed.head, ed.end_pos(), "{md}");
+    }
+}
+
+#[test]
 fn copy_and_paste_markdown() {
     let mut ed = Editor::parse("# Title\n\nSome **bold** text\n\n- a\n- b\n\nend\n");
     caret_after(&mut ed, "Some ");

@@ -73,6 +73,8 @@ mod darkmown;
 mod export;
 mod office;
 mod overlay;
+#[cfg(test)]
+mod paste_tests;
 mod palette;
 mod panels;
 mod projects;
@@ -488,7 +490,11 @@ impl Workspace {
         this.start_disk_poll(cx);
         let focus = this.watch_rich_focus(window, cx);
         this._subscriptions.extend(focus);
-        this.start_agent_bridge(window, cx);
+        // A deterministic GPUI test window has no external agent. Spawning
+        // the IPC listener would wake its scheduler from another thread.
+        if !cx.is_test() {
+            this.start_agent_bridge(window, cx);
+        }
         this.start_cloud_poll(cx);
         this.google_start_sync(window, cx);
         if let Some(reg) = &this.registry {
@@ -942,6 +948,8 @@ impl Workspace {
                 );
                 self.split_source_latest = false;
                 self.split_echo = None;
+                self.source_keys = Default::default();
+                self.pending_editor_text = None;
                 if let Some(old) = &self.doc {
                     self.disk.forget(&old.path);
                 }
@@ -1680,6 +1688,12 @@ impl Workspace {
 
     // ---------------------------------------------------------------- render
 
+    // GPUI Kit writes the widget's readonly value back into the input on
+    // every render. Keep it in step with the collaboration lock.
+    fn source_input(&self) -> Editor {
+        Editor::new(&self.editor).readonly(self.source_locked())
+    }
+
     /// Split: the source pane at 0.96fr with its hairline on the right, the
     /// rich pane at 1.04fr, as `markie-document-area--split` lays them out.
     fn render_split(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1689,7 +1703,7 @@ impl Workspace {
         let source = self.source_mouse(
             self.source_column.render(
                 &self.editor,
-                Editor::new(&self.editor)
+                self.source_input()
                     .bordered(false)
                     .h(relative(1.))
                     .font_family(markie_editor::MONO)
@@ -1853,7 +1867,7 @@ impl Workspace {
                 .child(self.source_mouse(
                     self.source_column.render(
                         &self.editor,
-                        Editor::new(&self.editor)
+                        self.source_input()
                             .bordered(false)
                             .h(relative(1.))
                             .font_family(markie_editor::MONO)

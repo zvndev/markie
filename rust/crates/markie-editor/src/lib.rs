@@ -18,6 +18,7 @@ pub mod collab;
 mod render;
 pub use render::MONO;
 mod chrome;
+pub mod clipboard;
 pub mod attach;
 mod behaviour;
 pub use behaviour::NOT_SHARED;
@@ -881,7 +882,13 @@ impl RichView {
         self.edit(cx, |e| e.delete_forward());
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
+        if self.read_only || self.lightbox.is_some() {
+            return;
+        }
+        let Some(text) = clipboard::read_text(cx) else {
+            self.show_notice(clipboard::NO_TEXT, cx);
+            return;
+        };
         self.edit(cx, |e| e.paste_markdown(&text));
     }
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {

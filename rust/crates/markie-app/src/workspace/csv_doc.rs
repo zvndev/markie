@@ -11,7 +11,6 @@
 //! and a CSV saved under another name is the Markdown table of the same rows.
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::Editor;
 use gpui_kit::*;
 
 use markie_core::csv::serialize;
@@ -150,7 +149,7 @@ impl Workspace {
                 .pl(pad - doc_toolbar::EDITOR_INSET.0)
                 .pt(pad - doc_toolbar::EDITOR_INSET.2)
                 .child(
-                    Editor::new(&self.editor)
+                    self.source_input()
                         .bordered(false)
                         .h(relative(1.))
                         .font_family(doc_toolbar::font_family(&theme.mono_font_family))
@@ -160,7 +159,7 @@ impl Workspace {
                 .into_any_element()
         } else {
             self.source_mouse(
-                Editor::new(&self.editor)
+                self.source_input()
                     .bordered(false)
                     .h(relative(1.))
                     .font_family(markie_editor::MONO)

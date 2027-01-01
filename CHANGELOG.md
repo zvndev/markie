@@ -8,6 +8,19 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.6] - 2027-01-01
+
+Apple Silicon Macs only. Intel Macs, Windows and Linux stay on 0.10.3.
+
+### Fixed
+
+- **Typing in new and open documents.** If your Mac beeped instead of typing
+  even though Paste still worked, Markie now returns the keyboard to the
+  editor when you open a document, switch back to Markie or click in the window.
+
+If you're updating from 0.10.3, this release also includes the paste, Recent,
+search and Word improvements from 0.10.4 and 0.10.5 below.
+
 ## [0.10.5] - Early access
 
 Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
@@ -1205,7 +1218,8 @@ Apple Silicon Macs only. Markie for Intel Macs, Windows and Linux stay on
 - Desktop navigation made dependable across platforms, and Windows installers
   carry the correct native modules.
 
-[Unreleased]: https://github.com/zvndev/markie/compare/v0.10.3...HEAD
+[Unreleased]: https://github.com/zvndev/markie/compare/v0.10.6...HEAD
+[0.10.6]: https://github.com/zvndev/markie/compare/v0.10.3...v0.10.6
 [0.10.5]: https://github.com/zvndev/markie/compare/383acce50fdb127a0755ba73faec9b307e169849...e33323a73b328286881b3b5e537f5590dc653f16
 [0.10.4]: https://github.com/zvndev/markie/compare/74194dcaaf74773f50ee55cecbb7bbf59fa9fd97...e179a6c52523c75cb17e446252dce90450130a91
 [0.10.3]: https://github.com/zvndev/markie/compare/v0.10.0...v0.10.3

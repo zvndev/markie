@@ -29,6 +29,7 @@ jobs:
       - run: cargo test --locked -p markie-export --test office_print
       - run: cargo test --locked -p markie-app --bin markie-rs cloud_office
       - run: cargo test --locked -p markie-app --bin markie-rs library::tests
+      - run: cargo test --locked -p markie-app --bin markie-rs paste_into_new_markdown
       - run: git diff --exit-code HEAD -- .
 
   # Renderer + Electron unit tests. --ignore-scripts skips the node-gyp build of

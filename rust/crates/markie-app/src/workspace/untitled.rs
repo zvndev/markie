@@ -89,7 +89,7 @@ impl Workspace {
         self.nav_capture(cx);
         self.invalidate_import();
         if !self.settle(window, cx) { return; }
-        self.leave_page_for_document();
+        self.leave_page_for_document(window);
         self.document_failure = None;
         self.doc_notes.clear();
         let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();

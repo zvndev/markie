@@ -112,14 +112,24 @@ impl Workspace {
         }
     }
 
-    /// What gets focus when the window opens: the rich editor when View
-    /// mode shows one, else the workspace.
+    /// Startup runs after the document was opened. Don't take the caret
+    /// back from its editor when the initial frame gets focus.
     pub fn startup_focus(&self, cx: &App) -> FocusHandle {
         // A launch that lands on the Recent page puts the keyboard on its cards.
         if self.shell.panel_open && self.shell.view == super::rail::LeftView::Recent {
             return self.shell.recent_grid.focus.clone();
         }
-        if self.rich_active() { self.rich.read(cx).focus_handle().clone() } else { self.focus_handle.clone() }
+        if self.rich_active() {
+            return self.rich.read(cx).focus_handle().clone();
+        }
+        if self.csv_table_active() {
+            return self.csv.read(cx).focus_handle();
+        }
+        match self.doc.as_ref().map(|doc| &doc.kind) {
+            Some(DocKind::Text { .. }) if self.mode == Mode::Source => self.editor.read(cx).focus_handle(cx),
+            Some(DocKind::Office(office)) => office.view.read(cx).focus_handle(cx),
+            _ => self.focus_handle.clone(),
+        }
     }
 
     pub(super) fn focus_rich(&self, window: &mut Window, cx: &mut Context<Self>) {

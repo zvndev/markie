@@ -60,6 +60,7 @@ mod library_rows;
 mod library_area;
 mod live_docs;
 mod nav;
+mod native_input;
 mod import_copy;
 mod cloud;
 mod cloud_drive;
@@ -373,6 +374,7 @@ impl Workspace {
             }
             // Google Docs that sync both ways: look at Google now.
             if window.is_window_active() {
+                native_input::restore_if_unclaimed(window);
                 this.google_on_focus(window, cx);
             }
         }));
@@ -956,7 +958,7 @@ impl Workspace {
                 self.doc = Some(OpenDoc { path: doc.path.clone(), format: doc.format, large, kind, untitled: false });
                 self.load_appearance();
                 // A page covers the document: opening one from it leaves the page.
-                self.leave_page_for_document();
+                self.leave_page_for_document(window);
                 self.dirty = false;
                 self.autosave.cancel();
                 self.disk_conflict = None;
@@ -2097,6 +2099,12 @@ impl Render for Workspace {
                 canvas(
                     |_, _, _| {},
                     move |_, _, window, _| {
+                        #[cfg(target_os = "macos")]
+                        window.on_mouse_event(|event: &MouseDownEvent, phase, window, _| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                                native_input::restore_if_unclaimed(window);
+                            }
+                        });
                         let this = this.clone();
                         window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && e.modifiers.control {

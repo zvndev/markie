@@ -35,6 +35,9 @@ fn paste_into_new_markdown(cx: &mut TestAppContext) {
         crate::bind_keys(cx);
         markie_editor::bind_keys(cx);
         source::bind_keys(cx);
+        cx.bind_keys(super::projects_keys());
+        super::bind_csv_keys(cx);
+        crate::menus::bind_app_actions(cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             let ws = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
             let focus = ws.read(cx).startup_focus(cx);
@@ -75,6 +78,10 @@ fn paste_into_new_markdown(cx: &mut TestAppContext) {
             }
         }).unwrap();
         let contents = |cx: &TestAppContext| cx.read(|cx| workspace.read(cx).current_text(cx));
+        cx.simulate_keystrokes(window, "t y p e");
+        assert_eq!(contents(cx), "type", "{mode}: type without a click before paste");
+        cx.simulate_keystrokes(window, "cmd-a backspace");
+        assert_eq!(contents(cx), "", "{mode}: clear typed text");
         cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
         cx.simulate_keystrokes(window, "cmd-v");
         assert_eq!(contents(cx), text, "{mode}: paste without a click");
@@ -114,10 +121,24 @@ fn paste_into_new_markdown(cx: &mut TestAppContext) {
             });
             lock(cx, true);
             assert!(!cx.read(|cx| workspace.read(cx).editor.read(cx).is_editable()), "view must keep Source locked");
+            cx.simulate_keystrokes(window, "x");
+            assert_eq!(contents(cx), text, "typing must respect the viewer lock");
             cx.write_to_clipboard(ClipboardItem::new_string("should not replace".into()));
             cx.simulate_keystrokes(window, "cmd-v");
             assert_eq!(contents(cx), text);
             lock(cx, false);
         }
     }
+
+    // A Finder launch also applies startup_focus after opening the file.
+    // The workspace must not take the caret back from the plain editor.
+    let file = dir.join("blank.txt");
+    std::fs::write(&file, "").unwrap();
+    window.update(cx, |_, w, cx| {
+        workspace.update(cx, |ws, cx| ws.open_path(&file, w, cx));
+        workspace.read(cx).startup_focus(cx).focus(w, cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(window, "t y p e");
+    assert_eq!(cx.read(|cx| workspace.read(cx).current_text(cx)), "type");
 }

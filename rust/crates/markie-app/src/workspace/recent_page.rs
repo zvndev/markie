@@ -206,7 +206,8 @@ pub(super) fn sync_mark(status: SyncStatus) -> Option<Mark> {
 
 impl Workspace {
     /// A document is opening: the Recent, Browse and Cloud pages make way for it.
-    pub(super) fn leave_page_for_document(&mut self) {
+    pub(super) fn leave_page_for_document(&mut self, window: &Window) {
+        super::native_input::restore_if_unclaimed(window);
         if matches!(self.shell.view, LeftView::Recent | LeftView::Browse | LeftView::Cloud) {
             self.shell.panel_open = false;
         }

@@ -131,6 +131,24 @@ Settings › Files › "Open with Markie" works on the public app. "Use Markie" 
 
 Run from a clean checkout of the branch at the commit to ship. Only the root `AGENT_LOG.md` may be untracked.
 
+Before packaging, check typing through AppKit, not only through GPUI's simulated keyboard.
+Run these checks on a Mac with a graphical session. The scene uses a hidden window and
+never posts an event to the system or types into the running app.
+
+```sh
+(
+  set -e
+  cd rust
+  cargo build --locked --target-dir target -p markie-app --features scene
+  for ext in md txt docx odt rtf json; do
+    SCENE_BIN="$PWD/target/debug/markie-rs" scripts/screen/scene.sh typing /dev/null dark \
+      "{\"ext\":\"$ext\",\"lost\":true}"
+  done
+)
+```
+
+Each run must report `typed=true`. The release build below must not use the scene feature.
+
 ### 1. Build, sign, notarize, ZIP, DMG, manifest
 
 ```sh

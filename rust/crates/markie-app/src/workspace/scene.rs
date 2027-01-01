@@ -69,6 +69,11 @@ pub fn start(spec: Spec, handle: AnyWindowHandle, workspace: Entity<Workspace>, 
         let timer = |ms: u64| executor.timer(Duration::from_millis(ms));
         // Let the first frames lay out and the document load.
         timer(400).await;
+        #[cfg(target_os = "macos")]
+        if spec.name == "typing" {
+            typing_scene(&spec, handle, &workspace, cx).await;
+            return;
+        }
         let _ = cx.update_window(handle, |_, window, cx| {
             workspace.update(cx, |ws, cx| {
                 ws.pick_color_mode(if spec.dark { ColorMode::Dark } else { ColorMode::Light }, window, cx);
@@ -179,6 +184,76 @@ pub fn start(spec: Spec, handle: AnyWindowHandle, workspace: Entity<Workspace>, 
         std::process::exit(code);
     })
     .detach();
+}
+
+/// Exercise AppKit's actual text client in this never-shown window. No
+/// system events, pasteboard or application activation.
+#[cfg(target_os = "macos")]
+async fn typing_scene(spec: &Spec, handle: AnyWindowHandle, ws: &Entity<Workspace>, cx: &mut AsyncApp) {
+    use objc2::{runtime::NSObjectProtocol, sel};
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
+    use objc2_foundation::{NSPoint, NSString};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let ext = super::file_ops::WRITING_TYPES.iter().map(|item| item.2)
+        .chain(super::file_ops::DATA_TYPES.iter().map(|item| item.2))
+        .find(|&s| s == arg(&spec.args, "ext")).expect("choose a document extension");
+    let native = cx.update_window(handle, |_, window, _| {
+        let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw() else { panic!() };
+        // SAFETY: GPUI owns the live view on this main thread.
+        unsafe { handle.ns_view.cast::<NSView>().as_ref() }.window().unwrap()
+    }).unwrap();
+    assert!(!native.isVisible() && !native.isKeyWindow());
+    // Releasing a real native field can leave NSWindow itself as the
+    // responder. Check both sides: preserve the field, then repair the
+    // orphaned keyboard without requiring a click inside a new document.
+    if spec.args["lost"] == true {
+        let field = objc2_app_kit::NSTextView::new(objc2::MainThreadMarker::new().unwrap());
+        native.contentView().unwrap().addSubview(&field);
+        assert!(native.makeFirstResponder(Some(&field)));
+        cx.update_window(handle, |_, window, _| super::native_input::restore_if_unclaimed(window)).unwrap();
+        let field_responder: &objc2_app_kit::NSResponder = &field;
+        assert!(std::ptr::eq(&*native.firstResponder().unwrap(), field_responder));
+        assert!(native.makeFirstResponder(None));
+        field.removeFromSuperview();
+    }
+    let before = native.firstResponder().map(|r| r.class().name().to_string_lossy().into_owned());
+    if spec.args["startup"] != true {
+        cx.update_window(handle, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.create_document(ext, window, cx));
+        }).unwrap();
+    }
+    for _ in 0..3 {
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        }).unwrap();
+    }
+    let responder = native.firstResponder().unwrap();
+    let ready = responder.respondsToSelector(sel!(insertText:replacementRange:));
+    eprintln!("markie-rs scene: {ext}: before={before:?} after={:?} text client={ready}", responder.class().name());
+    if ready {
+        // Exercise AppKit's key dispatch in-process. Never post to the
+        // event queue, which could reach another window or application.
+        for (letter, key) in [("t", 17), ("y", 16), ("p", 35), ("e", 14)] {
+            let text = NSString::from_str(letter);
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown, NSPoint::default(), NSEventModifierFlags::empty(), 0., native.windowNumber(), None, &text, &text, false, key,
+            ).unwrap();
+            native.sendEvent(&event);
+        }
+    }
+    let ok = cx.update(|cx| {
+        let workspace = ws.read(cx);
+        match workspace.doc.as_ref().map(|d| &d.kind) {
+            Some(super::DocKind::Office(doc)) => !doc.view.read(cx).editor.find_text("type").is_empty(),
+            _ => workspace.current_text(cx) == "type",
+        }
+    });
+    assert!(!native.isVisible() && !native.isKeyWindow());
+    eprintln!("markie-rs scene: {ext}: typed={ok}");
+    crate::instance::release(&markie_core::paths::data_dir());
+    std::process::exit(if ok { 0 } else { 1 });
 }
 
 impl Workspace {

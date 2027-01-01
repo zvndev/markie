@@ -133,7 +133,7 @@ impl Workspace {
         if self.pending_office.as_ref().is_some_and(|(path, _)| path == &key) {
             self.pending_office = None;
         }
-        self.leave_page_for_document();
+        self.leave_page_for_document(window);
         self.document_failure = None;
         let embedded = load_embedded_fonts(fonts, cx);
         let (view, subscription) = view_for(WordEditor::new(document), window, cx);

@@ -75,6 +75,31 @@ function read(projects: ReturnType<typeof createLiveDocsProjects>, file: string)
   return result.file;
 }
 
+// Run before other tests create and remove hundreds of files. On a busy
+// Mac, those events can delay delivery to this new watcher past its deadline.
+describe("the project watcher on disk", () => {
+  it("sees an edit made outside Markie through the real file watcher", async () => {
+    const changes: Array<{ paths: string[]; overflow: boolean }> = [];
+    const { root } = scratchProject();
+    const projects = createLiveDocsProjects({ storePath: path.join(tempDir(), "s.json"), onChange: (change: { paths: string[]; overflow: boolean }) => changes.push(change) });
+    const added = projects.add(root);
+    if (!added.ok) throw new Error("add failed");
+    projects.open({ id: added.project.id });
+    try {
+      // FSEvents can take a moment to start delivering on a fresh watch.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      fs.writeFileSync(path.join(root, "site/pages/index.skin"), "body\n  color: blue\n");
+      const started = Date.now();
+      while (Date.now() - started < 8000 && !changes.some((change) => change.overflow || change.paths.includes("site/pages/index.skin"))) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(changes.some((change) => change.overflow || change.paths.includes("site/pages/index.skin"))).toBe(true);
+    } finally {
+      projects.closeNow();
+    }
+  });
+});
+
 describe("the Live Docs project list", () => {
   it("adds a folder with site/pages or a Darkmown dependency, and refuses anything else", () => {
     const { projects } = service();
@@ -503,27 +528,6 @@ describe("the project watcher", () => {
     expect(changes).toMatchObject([{ overflow: true, watching: false }]);
     expect(watchers[0].close).toHaveBeenCalled();
     expect(projects.tree()).toMatchObject({ ok: true, project: { watching: false } });
-  });
-
-  it("sees an edit made outside Markie through the real file watcher", async () => {
-    const changes: Array<{ paths: string[]; overflow: boolean }> = [];
-    const { root } = scratchProject();
-    const projects = createLiveDocsProjects({ storePath: path.join(tempDir(), "s.json"), onChange: (change: { paths: string[]; overflow: boolean }) => changes.push(change) });
-    const added = projects.add(root);
-    if (!added.ok) throw new Error("add failed");
-    projects.open({ id: added.project.id });
-    try {
-      // FSEvents can take a moment to start delivering on a fresh watch.
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      fs.writeFileSync(path.join(root, "site/pages/index.skin"), "body\n  color: blue\n");
-      const started = Date.now();
-      while (Date.now() - started < 8000 && !changes.some((change) => change.overflow || change.paths.includes("site/pages/index.skin"))) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      expect(changes.some((change) => change.overflow || change.paths.includes("site/pages/index.skin"))).toBe(true);
-    } finally {
-      projects.closeNow();
-    }
   });
 });
 
